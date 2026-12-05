@@ -133,6 +133,41 @@ fn selecting_audio_track_updates_selection_and_keeps_playing() {
 }
 
 #[test]
+fn seek_keeps_playback_rate() {
+    let Some((dir, mkv)) = fixture() else { return };
+    let mut player = open(&mkv);
+    player.play_with_muted(true);
+    wait_for("first frame", || player.poll_frame());
+    player.set_speed(2.0);
+    wait_for("speed in info", || {
+        player.poll_frame();
+        ((player.media_info().speed - 2.0).abs() < f32::EPSILON).then_some(())
+    });
+    player.seek(Duration::from_millis(500));
+    let first = wait_for("frame after seek", || {
+        player
+            .poll_frame()
+            .map(|f| f.pts)
+            .filter(|p| *p >= Duration::from_millis(400))
+    });
+    let started = Instant::now();
+    let mut last = first;
+    while started.elapsed() < Duration::from_millis(1500) {
+        if let Some(f) = player.poll_frame() {
+            last = f.pts;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let advanced = last.saturating_sub(first).as_secs_f64();
+    let wall = started.elapsed().as_secs_f64();
+    assert!(
+        advanced > wall * 1.6,
+        "media advanced {advanced}s in {wall}s wall, expected about 2x"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn speed_change_is_reported_and_scales_clock() {
     let Some((dir, mkv)) = fixture() else { return };
     let mut player = open(&mkv);

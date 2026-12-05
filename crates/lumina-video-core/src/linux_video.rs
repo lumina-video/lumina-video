@@ -1228,6 +1228,10 @@ impl ZeroCopyGStreamerDecoder {
         url: &str,
         mode: PipelineMode,
     ) -> Result<Self, VideoError> {
+        let media = crate::media_info::MediaInfoHandle::new();
+        let demux = Arc::new(parking_lot::Mutex::new(None));
+        crate::linux_media::attach_text_sink(&pipeline, media.clone());
+        crate::linux_media::capture_adaptive_demux(&pipeline, Arc::clone(&demux));
         pipeline
             .set_state(gst::State::Paused)
             .map_err(|e| VideoError::DecoderInit(format!("Failed to start pipeline: {e:?}")))?;
@@ -1242,12 +1246,8 @@ impl ZeroCopyGStreamerDecoder {
         let mut duration = None;
         let mut init_buffering_percent = 100i32;
 
-        let media = crate::media_info::MediaInfoHandle::new();
         let mut tracker = crate::linux_media::MediaTracker::new(media.clone());
         tracker.set_toc_pad(appsink.static_pad("sink"));
-        let demux = Arc::new(parking_lot::Mutex::new(None));
-        crate::linux_media::attach_text_sink(&pipeline, media.clone());
-        crate::linux_media::capture_adaptive_demux(&pipeline, Arc::clone(&demux));
         let variants = crate::linux_media::fetch_variants(url);
         if !variants.is_empty() {
             media.update(|m| m.variants = variants);
@@ -2074,10 +2074,14 @@ impl ZeroCopyGStreamerDecoder {
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT
         };
 
-        if let Err(e) = self
-            .pipeline
-            .seek_simple(flags, gst::ClockTime::from_nseconds(position_ns))
-        {
+        if let Err(e) = self.pipeline.seek(
+            self.speed as f64,
+            flags,
+            gst::SeekType::Set,
+            gst::ClockTime::from_nseconds(position_ns),
+            gst::SeekType::None,
+            gst::ClockTime::NONE,
+        ) {
             self.seeking = false;
             self.seek_target = None;
             return Err(VideoError::SeekFailed(format!("Seek failed: {e:?}")));
@@ -2584,7 +2588,11 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
     fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
         self.tracker.select_subtitle(&self.pipeline, index)?;
         if index.is_some() {
-            let position = self.position;
+            let position = self
+                .pipeline
+                .query_position::<gst::ClockTime>()
+                .map(|p| Duration::from_nanos(p.nseconds()))
+                .unwrap_or(self.position);
             self.seek_internal(position)?;
         }
         Ok(())
