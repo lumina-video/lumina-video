@@ -426,6 +426,9 @@ pub struct ZeroCopyGStreamerDecoder {
     /// True if playing a local file (not HTTP stream).
     /// Used to skip buffering waits since local files have use-buffering=false.
     is_local_file: bool,
+    tracker: crate::linux_media::MediaTracker,
+    demux: Arc<parking_lot::Mutex<Option<gst::Element>>>,
+    speed: f32,
 }
 
 impl ZeroCopyGStreamerDecoder {
@@ -1219,6 +1222,16 @@ impl ZeroCopyGStreamerDecoder {
         let mut duration = None;
         let mut init_buffering_percent = 100i32;
 
+        let media = crate::media_info::MediaInfoHandle::new();
+        let mut tracker = crate::linux_media::MediaTracker::new(media.clone());
+        let demux = Arc::new(parking_lot::Mutex::new(None));
+        crate::linux_media::attach_text_sink(&pipeline, media.clone());
+        crate::linux_media::capture_adaptive_demux(&pipeline, Arc::clone(&demux));
+        let variants = crate::linux_media::fetch_variants(url);
+        if !variants.is_empty() {
+            media.update(|m| m.variants = variants);
+        }
+
         // Wait for async state change
         for msg in bus.iter_timed(gst::ClockTime::from_seconds(10)) {
             match msg.view() {
@@ -1256,6 +1269,7 @@ impl ZeroCopyGStreamerDecoder {
                 }
                 _ => {}
             }
+            tracker.on_message(&pipeline, &msg);
         }
 
         // Log negotiated appsink caps once after PAUSED to confirm DMABuf path
@@ -1382,6 +1396,9 @@ impl ZeroCopyGStreamerDecoder {
             samples_since_resume: 0,
             last_seek_time: None,
             is_local_file,
+            tracker,
+            demux,
+            speed: 1.0,
         })
     }
 
@@ -2123,6 +2140,7 @@ impl ZeroCopyGStreamerDecoder {
         &mut self,
         msg: &gst::Message,
     ) -> Option<Result<Option<VideoFrame>, VideoError>> {
+        self.tracker.on_message(&self.pipeline, msg);
         match msg.view() {
             gst::MessageView::Error(err) => {
                 let error = VideoError::DecodeFailed(format!("Pipeline error: {}", err.error()));
@@ -2531,6 +2549,68 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
     fn hw_accel_type(&self) -> HwAccelType {
         // Return VA-API since we're using VA-API for decoding
         HwAccelType::Vaapi
+    }
+
+    fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        Some(self.tracker.handle().clone())
+    }
+
+    fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
+        self.tracker.select_audio(&self.pipeline, index)
+    }
+
+    fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        self.tracker.select_subtitle(&self.pipeline, index)?;
+        if index.is_some() {
+            let position = self.position;
+            self.seek_internal(position)?;
+        }
+        Ok(())
+    }
+
+    fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        let demux =
+            self.demux.lock().clone().ok_or_else(|| {
+                VideoError::UnsupportedFormat("stream is not adaptive".to_string())
+            })?;
+        let bitrate = match index {
+            None => None,
+            Some(i) => Some(
+                self.tracker
+                    .handle()
+                    .snapshot()
+                    .variants
+                    .iter()
+                    .find(|v| v.index == i)
+                    .map(|v| v.bitrate)
+                    .ok_or_else(|| VideoError::Generic(format!("no variant {i}")))?,
+            ),
+        };
+        crate::linux_media::pin_variant_bitrate(&demux, bitrate);
+        self.tracker.handle().update(|m| m.selected_variant = index);
+        Ok(())
+    }
+
+    fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
+        if !(0.25..=4.0).contains(&speed) {
+            return Err(VideoError::Generic(format!("speed {speed} out of range")));
+        }
+        let position = self.pipeline.query_position::<gst::ClockTime>().unwrap_or(
+            gst::ClockTime::from_nseconds(self.position.as_nanos() as u64),
+        );
+        self.pipeline
+            .seek(
+                speed as f64,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::SeekType::Set,
+                position,
+                gst::SeekType::None,
+                gst::ClockTime::NONE,
+            )
+            .map_err(|e| VideoError::Generic(format!("speed change failed: {e:?}")))?;
+        self.speed = speed;
+        self.tracker.handle().update(|m| m.speed = speed);
+        Ok(())
     }
 }
 

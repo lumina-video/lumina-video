@@ -64,6 +64,8 @@ fn is_avfoundation_supported_container(url: &str) -> bool {
 /// EOS detected → Ended
 /// ```
 pub struct CorePlayer {
+    media_info: Option<crate::media_info::MediaInfoHandle>,
+    speed: f32,
     /// Current playback state
     state: VideoState,
     /// Video metadata (populated after init)
@@ -105,6 +107,8 @@ impl CorePlayer {
         let scheduler = FrameScheduler::with_audio_handle(audio_handle.clone());
         Self {
             state: VideoState::Loading,
+            media_info: None,
+            speed: 1.0,
             metadata: None,
             frame_queue: Arc::new(FrameQueue::with_default_capacity()),
             decode_thread: None,
@@ -140,6 +144,8 @@ impl CorePlayer {
 
         Self {
             state: VideoState::Ready,
+            media_info: None,
+            speed: 1.0,
             metadata: Some(metadata),
             frame_queue,
             decode_thread: Some(decode_thread),
@@ -317,6 +323,7 @@ impl CorePlayer {
         match result {
             Ok(decoder) => {
                 let metadata = decoder.metadata().clone();
+                self.media_info = decoder.media_info();
                 self.metadata = Some(metadata.clone());
 
                 let uses_native_audio = decoder.handles_audio_internally();
@@ -731,6 +738,47 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.set_muted(muted);
         }
+    }
+
+    pub fn media_info(&self) -> crate::media_info::MediaInfo {
+        self.media_info
+            .as_ref()
+            .map(|m| m.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn embedded_subtitle_at(&self, position: Duration) -> Option<String> {
+        self.media_info.as_ref().and_then(|m| m.cue_at(position))
+    }
+
+    pub fn select_audio_track(&mut self, index: u32) {
+        if let Some(ref thread) = self.decode_thread {
+            thread.select_audio(index);
+        }
+    }
+
+    pub fn select_subtitle_track(&mut self, index: Option<u32>) {
+        if let Some(ref thread) = self.decode_thread {
+            thread.select_subtitle(index);
+        }
+    }
+
+    pub fn select_variant(&mut self, index: Option<u32>) {
+        if let Some(ref thread) = self.decode_thread {
+            thread.select_variant(index);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        if let Some(ref thread) = self.decode_thread {
+            thread.set_speed(speed);
+            self.speed = speed;
+            self.scheduler.set_rate(speed);
+        }
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
     }
 
     /// Sets volume and syncs to the decode thread.

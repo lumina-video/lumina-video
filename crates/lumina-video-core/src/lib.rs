@@ -16,6 +16,7 @@
 // === Universal modules (compile on all targets including wasm32) ===
 
 pub mod audio;
+pub mod media_info;
 pub mod subtitles;
 pub mod video;
 
@@ -51,6 +52,8 @@ pub mod video_decoder;
 
 #[cfg(target_os = "linux")]
 pub mod linux_video;
+#[cfg(target_os = "linux")]
+pub mod linux_media;
 #[cfg(target_os = "linux")]
 pub mod linux_video_gst;
 
