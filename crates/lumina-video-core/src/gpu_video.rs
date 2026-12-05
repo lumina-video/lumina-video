@@ -1,0 +1,569 @@
+use std::borrow::Cow;
+
+use crate::video::{CpuFrame, DecodedFrame, PixelFormat};
+
+const COPY_ALIGN: u32 = 256;
+
+#[derive(Debug)]
+pub enum GpuVideoError {
+    Unsupported(String),
+    Import(String),
+}
+
+impl std::fmt::Display for GpuVideoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GpuVideoError::Unsupported(m) => write!(f, "unsupported frame: {m}"),
+            GpuVideoError::Import(m) => write!(f, "frame import failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuVideoError {}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorParams {
+    pub full_range: bool,
+    pub bt601: bool,
+    pub crop: [f32; 4],
+}
+
+impl Default for ColorParams {
+    fn default() -> Self {
+        Self {
+            full_range: false,
+            bt601: false,
+            crop: [1.0, 1.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl ColorParams {
+    fn bytes(self) -> [u8; 32] {
+        let words = [
+            if self.full_range { 1.0f32 } else { 0.0 },
+            if self.bt601 { 1.0f32 } else { 0.0 },
+            0.0,
+            0.0,
+            self.crop[0],
+            self.crop[1],
+            self.crop[2],
+            self.crop[3],
+        ];
+        let mut out = [0u8; 32];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        out
+    }
+}
+
+pub struct VideoTexture {
+    planes: [wgpu::Texture; 3],
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    zero_copy: bool,
+}
+
+impl VideoTexture {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn format(&self) -> PixelFormat {
+        self.format
+    }
+
+    pub fn is_zero_copy(&self) -> bool {
+        self.zero_copy
+    }
+
+    pub fn planes(&self) -> &[wgpu::Texture; 3] {
+        &self.planes
+    }
+}
+
+pub struct VideoRenderer {
+    pipeline_yuv420p: wgpu::RenderPipeline,
+    pipeline_nv12: wgpu::RenderPipeline,
+    pipeline_rgb: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params: wgpu::Buffer,
+    dummy: wgpu::Texture,
+}
+
+fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    match format {
+        PixelFormat::Yuv420p => [(w, h), (cw, ch), (cw, ch)],
+        PixelFormat::Nv12 => [(w, h), (cw, ch), (1, 1)],
+        _ => [(w, h), (1, 1), (1, 1)],
+    }
+}
+
+fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
+    use wgpu::TextureFormat as F;
+    match format {
+        PixelFormat::Yuv420p => [F::R8Unorm, F::R8Unorm, F::R8Unorm],
+        PixelFormat::Nv12 => [F::R8Unorm, F::Rg8Unorm, F::R8Unorm],
+        PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
+        PixelFormat::Rgba | PixelFormat::Rgb24 => [F::Rgba8Unorm, F::R8Unorm, F::R8Unorm],
+    }
+}
+
+fn pad_rows(data: &[u8], stride: usize, row_bytes: usize, rows: u32) -> (u32, Cow<'_, [u8]>) {
+    let aligned = (row_bytes as u32).div_ceil(COPY_ALIGN) * COPY_ALIGN;
+    if stride == aligned as usize && data.len() >= stride * rows as usize {
+        return (aligned, Cow::Borrowed(data));
+    }
+    let mut out = vec![0u8; aligned as usize * rows as usize];
+    for r in 0..rows as usize {
+        let start = r * stride;
+        if start >= data.len() {
+            break;
+        }
+        let end = (start + row_bytes).min(data.len());
+        let dst = r * aligned as usize;
+        out[dst..dst + (end - start)].copy_from_slice(&data[start..end]);
+    }
+    (aligned, Cow::Owned(out))
+}
+
+fn rgb24_to_rgba(data: &[u8], stride: usize, w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![255u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let s = y * stride + x * 3;
+            let d = (y * w as usize + x) * 4;
+            if s + 2 < data.len() {
+                out[d] = data[s];
+                out[d + 1] = data[s + 1];
+                out[d + 2] = data[s + 2];
+            } else {
+                out[d] = 0;
+                out[d + 1] = 0;
+                out[d + 2] = 0;
+            }
+        }
+    }
+    out
+}
+
+impl VideoRenderer {
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lumina_video_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("video.wgsl"))),
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lumina_video_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lumina_video_params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lumina_video_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(32),
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lumina_video_pipeline_layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let make = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lumina_video_dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            pipeline_yuv420p: make("fs_yuv420p"),
+            pipeline_nv12: make("fs_nv12"),
+            pipeline_rgb: make("fs_rgb"),
+            layout,
+            sampler,
+            params,
+            dummy,
+        }
+    }
+
+    pub fn set_color_params(&self, queue: &wgpu::Queue, params: ColorParams) {
+        queue.write_buffer(&self.params, 0, &params.bytes());
+    }
+
+    fn bind(&self, device: &wgpu::Device, planes: &[wgpu::Texture; 3]) -> wgpu::BindGroup {
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let (y, u, v) = (view(&planes[0]), view(&planes[1]), view(&planes[2]));
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lumina_video_bind_group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&u),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&v),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    fn from_planes(
+        &self,
+        device: &wgpu::Device,
+        planes: [wgpu::Texture; 3],
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        zero_copy: bool,
+    ) -> VideoTexture {
+        let bind_group = self.bind(device, &planes);
+        VideoTexture {
+            planes,
+            bind_group,
+            width,
+            height,
+            format,
+            zero_copy,
+        }
+    }
+
+    fn allocate(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> VideoTexture {
+        let sizes = plane_sizes(format, width, height);
+        let formats = plane_formats(format);
+        let planes: [wgpu::Texture; 3] = std::array::from_fn(|i| {
+            if i >= format.num_planes().max(1) {
+                return self.dummy.clone();
+            }
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("lumina_video_plane"),
+                size: wgpu::Extent3d {
+                    width: sizes[i].0.max(1),
+                    height: sizes[i].1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: formats[i],
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        self.from_planes(device, planes, width, height, format, false)
+    }
+
+    fn upload_cpu(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &CpuFrame,
+        reuse: Option<VideoTexture>,
+    ) -> VideoTexture {
+        let reusable = reuse.filter(|t| {
+            !t.zero_copy
+                && t.width == frame.width
+                && t.height == frame.height
+                && t.format == frame.format
+        });
+        let tex = reusable
+            .unwrap_or_else(|| self.allocate(device, frame.width, frame.height, frame.format));
+        let sizes = plane_sizes(frame.format, frame.width, frame.height);
+        let bytes_per_texel = |i: usize| match (frame.format, i) {
+            (PixelFormat::Nv12, 1) => 2usize,
+            (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb24, 0) => 4,
+            _ => 1,
+        };
+        let rgb24_converted: Option<Vec<u8>> = (frame.format == PixelFormat::Rgb24)
+            .then(|| frame.plane(0))
+            .flatten()
+            .map(|p| rgb24_to_rgba(&p.data, p.stride, frame.width, frame.height));
+        for i in 0..frame.format.num_planes() {
+            let Some(plane) = frame.plane(i) else {
+                continue;
+            };
+            let (w, h) = sizes[i];
+            let (stride, data): (usize, &[u8]) = match &rgb24_converted {
+                Some(rgba) => (w as usize * 4, rgba),
+                None => (plane.stride, &plane.data),
+            };
+            let row_bytes = w as usize * bytes_per_texel(i);
+            let (bpr, padded) = pad_rows(data, stride, row_bytes, h);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex.planes[i],
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &padded,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        tex
+    }
+
+    pub fn import_frame(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &DecodedFrame,
+        reuse: Option<VideoTexture>,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        match frame {
+            DecodedFrame::Cpu(cpu) => Ok(self.upload_cpu(device, queue, cpu, reuse)),
+            #[cfg(target_os = "linux")]
+            DecodedFrame::Linux(surface) => match self.import_dmabuf(device, surface) {
+                Ok(t) => Ok(t),
+                Err(e) => match &surface.cpu_fallback {
+                    Some(cpu) => {
+                        tracing::debug!("dmabuf import failed, using cpu copy: {e}");
+                        Ok(self.upload_cpu(device, queue, cpu, reuse))
+                    }
+                    None => Err(e),
+                },
+            },
+            #[allow(unreachable_patterns)]
+            _ => Err(GpuVideoError::Unsupported(
+                "no importer for this surface on this platform".into(),
+            )),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_dmabuf(
+        &self,
+        device: &wgpu::Device,
+        surface: &crate::video::LinuxGpuSurface,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        use crate::zero_copy::linux as zc;
+        let err = |e: crate::zero_copy::ZeroCopyError| GpuVideoError::Import(e.to_string());
+        let modifier = if surface.modifier == zc::drm_modifiers::DRM_FORMAT_MOD_INVALID {
+            zc::drm_modifiers::DRM_FORMAT_MOD_LINEAR
+        } else {
+            surface.modifier
+        };
+        let handles: Vec<_> = surface
+            .planes
+            .iter()
+            .map(|p| zc::DmaBufPlaneHandle {
+                fd: p.fd,
+                offset: p.offset,
+                stride: p.stride,
+                size: p.size,
+            })
+            .collect();
+        let dummy = || self.dummy.clone();
+        let planes: [wgpu::Texture; 3] = match surface.format {
+            PixelFormat::Rgba | PixelFormat::Bgra => {
+                let fmt = if surface.format == PixelFormat::Rgba {
+                    wgpu::TextureFormat::Rgba8Unorm
+                } else {
+                    wgpu::TextureFormat::Bgra8Unorm
+                };
+                let handle = zc::DmaBufHandle::single_plane(
+                    surface.primary_fd(),
+                    surface.primary_size(),
+                    surface.primary_offset(),
+                    surface.primary_stride(),
+                    surface.modifier,
+                );
+                let t = unsafe {
+                    zc::import_dmabuf(device, handle, surface.width, surface.height, fmt)
+                }
+                .map_err(err)?;
+                [t, dummy(), dummy()]
+            }
+            PixelFormat::Nv12 | PixelFormat::Yuv420p => {
+                let textures = if surface.is_single_fd {
+                    unsafe {
+                        zc::import_dmabuf_single_fd_multi_plane(
+                            device,
+                            surface.primary_fd(),
+                            &handles,
+                            surface.width,
+                            surface.height,
+                            surface.format,
+                            modifier,
+                        )
+                    }
+                } else {
+                    let handle = zc::DmaBufHandle::new(handles, modifier);
+                    unsafe {
+                        zc::import_dmabuf_multi_plane(
+                            device,
+                            handle,
+                            surface.width,
+                            surface.height,
+                            surface.format,
+                        )
+                    }
+                }
+                .map_err(err)?;
+                let mut it = textures.into_iter();
+                match (surface.format, it.next(), it.next(), it.next()) {
+                    (PixelFormat::Nv12, Some(y), Some(uv), _) => [y, uv, dummy()],
+                    (PixelFormat::Yuv420p, Some(y), Some(u), Some(v)) => [y, u, v],
+                    _ => return Err(GpuVideoError::Import("missing planes".into())),
+                }
+            }
+            PixelFormat::Rgb24 => {
+                return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
+            }
+        };
+        Ok(self.from_planes(
+            device,
+            planes,
+            surface.width,
+            surface.height,
+            surface.format,
+            true,
+        ))
+    }
+
+    pub fn draw_placed(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        texture: &VideoTexture,
+        color: ColorParams,
+        mode: crate::media_info::AspectMode,
+        pixel_aspect: f32,
+        target_width: f32,
+        target_height: f32,
+    ) {
+        let (rect, crop) = crate::media_info::place_video(
+            texture.width,
+            texture.height,
+            pixel_aspect,
+            target_width,
+            target_height,
+            mode,
+        );
+        self.set_color_params(queue, ColorParams { crop, ..color });
+        pass.set_viewport(rect.x, rect.y, rect.width, rect.height, 0.0, 1.0);
+        self.draw(pass, texture);
+        pass.set_viewport(0.0, 0.0, target_width, target_height, 0.0, 1.0);
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, texture: &VideoTexture) {
+        let pipeline = match texture.format {
+            PixelFormat::Yuv420p => &self.pipeline_yuv420p,
+            PixelFormat::Nv12 => &self.pipeline_nv12,
+            PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => &self.pipeline_rgb,
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &texture.bind_group, &[]);
+        pass.draw(0..6, 0..1);
+    }
+}

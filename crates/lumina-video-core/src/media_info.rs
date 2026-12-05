@@ -1,0 +1,598 @@
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+const MAX_STORED_CUES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioTrack {
+    pub index: u32,
+    pub id: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bitrate: Option<u32>,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleKind {
+    Text,
+    Bitmap,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleTrackInfo {
+    pub index: u32,
+    pub id: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    pub kind: SubtitleKind,
+    pub forced: bool,
+    pub sdh: bool,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chapter {
+    pub start: Duration,
+    pub end: Option<Duration>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub index: u32,
+    pub bitrate: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub codecs: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MediaInfo {
+    pub audio_tracks: Vec<AudioTrack>,
+    pub subtitle_tracks: Vec<SubtitleTrackInfo>,
+    pub chapters: Vec<Chapter>,
+    pub variants: Vec<Variant>,
+    pub selected_audio: Option<u32>,
+    pub selected_subtitle: Option<u32>,
+    pub selected_variant: Option<u32>,
+    pub speed: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddedCue {
+    pub start: Duration,
+    pub end: Duration,
+    pub text: String,
+    pub stream: Option<String>,
+}
+
+#[derive(Default)]
+struct MediaState {
+    info: MediaInfo,
+    cues: Vec<EmbeddedCue>,
+}
+
+#[derive(Clone)]
+pub struct MediaInfoHandle {
+    inner: Arc<Mutex<MediaState>>,
+}
+
+impl Default for MediaInfoHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MediaInfoHandle {
+    fn state(&self) -> MutexGuard<'_, MediaState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn new() -> Self {
+        let mut state = MediaState::default();
+        state.info.speed = 1.0;
+        Self {
+            inner: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    pub fn snapshot(&self) -> MediaInfo {
+        self.state().info.clone()
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut MediaInfo)) {
+        f(&mut self.state().info);
+    }
+
+    pub fn push_cue(&self, cue: EmbeddedCue) {
+        let mut state = self.state();
+        if state
+            .cues
+            .iter()
+            .any(|c| c.start == cue.start && c.text == cue.text && c.stream == cue.stream)
+        {
+            return;
+        }
+        state.cues.push(cue);
+        if state.cues.len() > MAX_STORED_CUES {
+            let drop = state.cues.len() - MAX_STORED_CUES;
+            state.cues.drain(..drop);
+        }
+    }
+
+    pub fn clear_cues(&self) {
+        self.state().cues.clear();
+    }
+
+    pub fn cue_at(&self, position: Duration) -> Option<String> {
+        let state = self.state();
+        if state.info.selected_subtitle.is_none() && !state.info.subtitle_tracks.is_empty() {
+            return None;
+        }
+        let selected_id = state
+            .info
+            .selected_subtitle
+            .and_then(|i| state.info.subtitle_tracks.iter().find(|t| t.index == i))
+            .map(|t| t.id.as_str());
+        let active: Vec<&str> = state
+            .cues
+            .iter()
+            .filter(|c| c.start <= position && position < c.end)
+            .filter(|c| match (&c.stream, selected_id) {
+                (Some(s), Some(sel)) => s == sel,
+                _ => true,
+            })
+            .map(|c| c.text.as_str())
+            .collect();
+        if active.is_empty() {
+            None
+        } else {
+            Some(active.join("\n"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AspectMode {
+    #[default]
+    Fit,
+    Fill,
+    Stretch,
+}
+
+impl AspectMode {
+    pub fn next(self) -> Self {
+        match self {
+            AspectMode::Fit => AspectMode::Fill,
+            AspectMode::Fill => AspectMode::Stretch,
+            AspectMode::Stretch => AspectMode::Fit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn fit_rect(
+    video_width: u32,
+    video_height: u32,
+    pixel_aspect: f32,
+    dest_width: f32,
+    dest_height: f32,
+    mode: AspectMode,
+) -> PlacedRect {
+    let full = PlacedRect {
+        x: 0.0,
+        y: 0.0,
+        width: dest_width,
+        height: dest_height,
+    };
+    if mode == AspectMode::Stretch || video_width == 0 || video_height == 0 || dest_height <= 0.0 {
+        return full;
+    }
+    let par = if pixel_aspect > 0.0 {
+        pixel_aspect
+    } else {
+        1.0
+    };
+    let video_ratio = video_width as f32 * par / video_height as f32;
+    let dest_ratio = dest_width / dest_height;
+    let width_limited = match mode {
+        AspectMode::Fit => video_ratio >= dest_ratio,
+        _ => video_ratio < dest_ratio,
+    };
+    let (w, h) = if width_limited {
+        (dest_width, dest_width / video_ratio)
+    } else {
+        (dest_height * video_ratio, dest_height)
+    };
+    PlacedRect {
+        x: (dest_width - w) / 2.0,
+        y: (dest_height - h) / 2.0,
+        width: w,
+        height: h,
+    }
+}
+
+pub fn place_video(
+    video_width: u32,
+    video_height: u32,
+    pixel_aspect: f32,
+    dest_width: f32,
+    dest_height: f32,
+    mode: AspectMode,
+) -> (PlacedRect, [f32; 4]) {
+    let full = PlacedRect {
+        x: 0.0,
+        y: 0.0,
+        width: dest_width,
+        height: dest_height,
+    };
+    let identity = [1.0, 1.0, 0.0, 0.0];
+    match mode {
+        AspectMode::Stretch => (full, identity),
+        AspectMode::Fit => (
+            fit_rect(
+                video_width,
+                video_height,
+                pixel_aspect,
+                dest_width,
+                dest_height,
+                mode,
+            ),
+            identity,
+        ),
+        AspectMode::Fill => {
+            let placed = fit_rect(
+                video_width,
+                video_height,
+                pixel_aspect,
+                dest_width,
+                dest_height,
+                mode,
+            );
+            let visible_w = (dest_width / placed.width).min(1.0);
+            let visible_h = (dest_height / placed.height).min(1.0);
+            (
+                full,
+                [
+                    visible_w,
+                    visible_h,
+                    (1.0 - visible_w) / 2.0,
+                    (1.0 - visible_h) / 2.0,
+                ],
+            )
+        }
+    }
+}
+
+fn parse_attributes(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else { break };
+        let key = rest[..eq].trim().trim_start_matches(',').trim().to_string();
+        let after = &rest[eq + 1..];
+        let (value, remainder) = if let Some(stripped) = after.strip_prefix('"') {
+            match stripped.find('"') {
+                Some(end) => (stripped[..end].to_string(), &stripped[end + 1..]),
+                None => (stripped.to_string(), ""),
+            }
+        } else {
+            match after.find(',') {
+                Some(end) => (after[..end].to_string(), &after[end..]),
+                None => (after.to_string(), ""),
+            }
+        };
+        out.push((key, value));
+        rest = remainder.trim_start_matches(',');
+    }
+    out
+}
+
+fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn finish_variants(mut found: Vec<Variant>) -> Vec<Variant> {
+    found.sort_by(|a, b| b.height.cmp(&a.height).then(b.bitrate.cmp(&a.bitrate)));
+    found.dedup_by(|a, b| a.bitrate == b.bitrate && a.height == b.height);
+    for (i, v) in found.iter_mut().enumerate() {
+        v.index = i as u32;
+    }
+    found
+}
+
+pub fn parse_hls_master(playlist: &str) -> Vec<Variant> {
+    let mut found = Vec::new();
+    for line in playlist.lines() {
+        let Some(attrs) = line.trim().strip_prefix("#EXT-X-STREAM-INF:") else {
+            continue;
+        };
+        let attrs = parse_attributes(attrs);
+        let bitrate = attribute(&attrs, "BANDWIDTH")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        if bitrate == 0 {
+            continue;
+        }
+        let (width, height) = attribute(&attrs, "RESOLUTION")
+            .and_then(|r| r.split_once('x'))
+            .map(|(w, h)| (w.parse().ok(), h.parse().ok()))
+            .unwrap_or((None, None));
+        found.push(Variant {
+            index: 0,
+            bitrate,
+            width,
+            height,
+            codecs: attribute(&attrs, "CODECS").map(str::to_string),
+        });
+    }
+    finish_variants(found)
+}
+
+pub fn parse_dash_manifest(mpd: &str) -> Vec<Variant> {
+    let mut found = Vec::new();
+    let mut rest = mpd;
+    while let Some(start) = rest.find("<Representation") {
+        let tag_rest = &rest[start + "<Representation".len()..];
+        let Some(end) = tag_rest.find('>') else { break };
+        let tag = tag_rest[..end].trim_end_matches('/');
+        let mut attrs = Vec::new();
+        let mut cursor = tag;
+        while let Some(eq) = cursor.find("=\"") {
+            let key = cursor[..eq].trim().to_string();
+            let value_rest = &cursor[eq + 2..];
+            let Some(close) = value_rest.find('"') else {
+                break;
+            };
+            attrs.push((key, value_rest[..close].to_string()));
+            cursor = &value_rest[close + 1..];
+        }
+        let width = attribute(&attrs, "width").and_then(|v| v.parse::<u32>().ok());
+        let height = attribute(&attrs, "height").and_then(|v| v.parse::<u32>().ok());
+        let bitrate = attribute(&attrs, "bandwidth").and_then(|v| v.parse::<u64>().ok());
+        if let (Some(_), Some(_), Some(bitrate)) = (width, height, bitrate) {
+            found.push(Variant {
+                index: 0,
+                bitrate,
+                width,
+                height,
+                codecs: attribute(&attrs, "codecs").map(str::to_string),
+            });
+        }
+        rest = &tag_rest[end..];
+    }
+    finish_variants(found)
+}
+
+pub fn parse_variants(url: &str, body: &str) -> Vec<Variant> {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    if path.ends_with(".mpd") {
+        parse_dash_manifest(body)
+    } else {
+        parse_hls_master(body)
+    }
+}
+
+pub fn is_adaptive_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
+
+pub fn subtitle_flags_from_title(title: &str) -> (bool, bool) {
+    let lower = title.to_ascii_lowercase();
+    let forced = lower.contains("forced");
+    let sdh = lower.contains("sdh")
+        || lower.contains("hearing impaired")
+        || lower.contains("hard of hearing")
+        || lower.contains("[cc]");
+    (forced, sdh)
+}
+
+pub fn strip_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MASTER: &str = "#EXTM3U\n\
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e,mp4a.40.2\"\n360p.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2800000,AVERAGE-BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n720p.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n1080p.m3u8\n";
+
+    #[test]
+    fn hls_master_lists_variants_best_first() {
+        let v = parse_hls_master(MASTER);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].height, Some(1080));
+        assert_eq!(v[0].index, 0);
+        assert_eq!(v[1].bitrate, 2_800_000);
+        assert_eq!(v[1].codecs.as_deref(), Some("avc1.64001f,mp4a.40.2"));
+        assert_eq!(v[2].width, Some(640));
+        assert_eq!(v[2].index, 2);
+    }
+
+    #[test]
+    fn hls_without_variants_is_empty() {
+        assert!(parse_hls_master("#EXTM3U\n#EXTINF:4,\nseg.ts\n").is_empty());
+    }
+
+    #[test]
+    fn dash_manifest_lists_video_representations_only() {
+        let mpd = r#"<MPD><Period>
+<AdaptationSet mimeType="video/mp4">
+<Representation id="v1" bandwidth="1000000" width="854" height="480" codecs="avc1.4d401f"/>
+<Representation id="v2" bandwidth="4000000" width="1920" height="1080" codecs="avc1.640028"/>
+</AdaptationSet>
+<AdaptationSet mimeType="audio/mp4">
+<Representation id="a1" bandwidth="128000" codecs="mp4a.40.2"/>
+</AdaptationSet></Period></MPD>"#;
+        let v = parse_dash_manifest(mpd);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].height, Some(1080));
+        assert_eq!(v[1].bitrate, 1_000_000);
+    }
+
+    #[test]
+    fn variants_pick_parser_by_extension() {
+        assert_eq!(parse_variants("http://x/a.m3u8?t=1", MASTER).len(), 3);
+        assert!(parse_variants("http://x/a.mpd", MASTER).is_empty());
+        assert!(is_adaptive_url("http://x/master.m3u8?api_key=1"));
+        assert!(!is_adaptive_url("http://x/movie.mkv"));
+    }
+
+    #[test]
+    fn aspect_modes_place_video() {
+        let fit = fit_rect(1920, 800, 1.0, 1920.0, 1080.0, AspectMode::Fit);
+        assert_eq!(fit.width, 1920.0);
+        assert!((fit.height - 800.0).abs() < 0.5);
+        assert!((fit.y - 140.0).abs() < 0.5);
+
+        let fill = fit_rect(1920, 800, 1.0, 1920.0, 1080.0, AspectMode::Fill);
+        assert_eq!(fill.height, 1080.0);
+        assert!(fill.width > 1920.0);
+        assert!(fill.x < 0.0);
+
+        let stretch = fit_rect(1920, 800, 1.0, 1280.0, 1024.0, AspectMode::Stretch);
+        assert_eq!(
+            (stretch.x, stretch.width, stretch.height),
+            (0.0, 1280.0, 1024.0)
+        );
+
+        let pillar = fit_rect(720, 480, 1.0, 1920.0, 1080.0, AspectMode::Fit);
+        assert_eq!(pillar.height, 1080.0);
+        assert!(pillar.x > 0.0);
+    }
+
+    #[test]
+    fn pixel_aspect_widens_anamorphic_video() {
+        let r = fit_rect(720, 480, 1.2, 1000.0, 1000.0, AspectMode::Fit);
+        assert!((r.width - 1000.0).abs() < 0.01);
+        assert!((r.height - 1000.0 * 480.0 / (720.0 * 1.2)).abs() < 0.5);
+    }
+
+    #[test]
+    fn fill_crops_texture_instead_of_leaving_the_viewport() {
+        let (rect, crop) = place_video(1920, 800, 1.0, 1920.0, 1080.0, AspectMode::Fill);
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert!((crop[0] - (1920.0 / 1080.0) / 2.4).abs() < 1e-4, "{crop:?}");
+        assert!(crop[0] < 1.0 && (crop[1] - 1.0).abs() < 1e-6);
+        assert!((crop[2] - (1.0 - crop[0]) / 2.0).abs() < 1e-6);
+
+        let (rect, crop) = place_video(1920, 800, 1.0, 1920.0, 1080.0, AspectMode::Fit);
+        assert!(rect.y > 0.0);
+        assert_eq!(crop, [1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn aspect_cycles() {
+        assert_eq!(AspectMode::Fit.next().next().next(), AspectMode::Fit);
+    }
+
+    #[test]
+    fn subtitle_title_flags() {
+        assert_eq!(subtitle_flags_from_title("English Forced"), (true, false));
+        assert_eq!(subtitle_flags_from_title("English SDH"), (false, true));
+        assert_eq!(subtitle_flags_from_title("English"), (false, false));
+    }
+
+    #[test]
+    fn markup_is_stripped() {
+        assert_eq!(strip_markup("<i>Hello</i> &amp; bye"), "Hello & bye");
+        assert_eq!(strip_markup("<span foreground=\"#fff\">x</span>"), "x");
+    }
+
+    #[test]
+    fn cue_store_returns_active_cues_and_dedupes() {
+        let h = MediaInfoHandle::new();
+        let cue = |s: u64, e: u64, t: &str| EmbeddedCue {
+            start: Duration::from_secs(s),
+            end: Duration::from_secs(e),
+            text: t.into(),
+            stream: None,
+        };
+        h.push_cue(cue(1, 3, "one"));
+        h.push_cue(cue(1, 3, "one"));
+        h.push_cue(cue(2, 4, "two"));
+        assert_eq!(h.cue_at(Duration::from_millis(500)), None);
+        assert_eq!(
+            h.cue_at(Duration::from_millis(1500)).as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            h.cue_at(Duration::from_millis(2500)).as_deref(),
+            Some("one\ntwo")
+        );
+        assert_eq!(h.cue_at(Duration::from_secs(4)), None);
+        h.clear_cues();
+        assert_eq!(h.cue_at(Duration::from_millis(2500)), None);
+    }
+
+    #[test]
+    fn cues_of_unselected_streams_are_hidden() {
+        let h = MediaInfoHandle::new();
+        let track = |index: u32, id: &str| SubtitleTrackInfo {
+            index,
+            id: id.into(),
+            language: None,
+            title: None,
+            codec: None,
+            kind: SubtitleKind::Text,
+            forced: false,
+            sdh: false,
+            default: false,
+        };
+        h.update(|m| {
+            m.subtitle_tracks = vec![track(0, "a"), track(1, "b")];
+            m.selected_subtitle = Some(1);
+        });
+        let cue = |stream: &str, text: &str| EmbeddedCue {
+            start: Duration::ZERO,
+            end: Duration::from_secs(5),
+            text: text.into(),
+            stream: Some(stream.into()),
+        };
+        h.push_cue(cue("a", "hello"));
+        h.push_cue(cue("b", "bonjour"));
+        assert_eq!(h.cue_at(Duration::from_secs(1)).as_deref(), Some("bonjour"));
+        h.update(|m| m.selected_subtitle = Some(0));
+        assert_eq!(h.cue_at(Duration::from_secs(1)).as_deref(), Some("hello"));
+    }
+}
