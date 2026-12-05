@@ -211,6 +211,58 @@ pub fn fit_rect(
     }
 }
 
+pub fn place_video(
+    video_width: u32,
+    video_height: u32,
+    pixel_aspect: f32,
+    dest_width: f32,
+    dest_height: f32,
+    mode: AspectMode,
+) -> (PlacedRect, [f32; 4]) {
+    let full = PlacedRect {
+        x: 0.0,
+        y: 0.0,
+        width: dest_width,
+        height: dest_height,
+    };
+    let identity = [1.0, 1.0, 0.0, 0.0];
+    match mode {
+        AspectMode::Stretch => (full, identity),
+        AspectMode::Fit => (
+            fit_rect(
+                video_width,
+                video_height,
+                pixel_aspect,
+                dest_width,
+                dest_height,
+                mode,
+            ),
+            identity,
+        ),
+        AspectMode::Fill => {
+            let placed = fit_rect(
+                video_width,
+                video_height,
+                pixel_aspect,
+                dest_width,
+                dest_height,
+                mode,
+            );
+            let visible_w = (dest_width / placed.width).min(1.0);
+            let visible_h = (dest_height / placed.height).min(1.0);
+            (
+                full,
+                [
+                    visible_w,
+                    visible_h,
+                    (1.0 - visible_w) / 2.0,
+                    (1.0 - visible_h) / 2.0,
+                ],
+            )
+        }
+    }
+}
+
 fn parse_attributes(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = line;
@@ -438,6 +490,22 @@ mod tests {
         let r = fit_rect(720, 480, 1.2, 1000.0, 1000.0, AspectMode::Fit);
         assert!((r.width - 1000.0).abs() < 0.01);
         assert!((r.height - 1000.0 * 480.0 / (720.0 * 1.2)).abs() < 0.5);
+    }
+
+    #[test]
+    fn fill_crops_texture_instead_of_leaving_the_viewport() {
+        let (rect, crop) = place_video(1920, 800, 1.0, 1920.0, 1080.0, AspectMode::Fill);
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert!((crop[0] - (1920.0 / 1080.0) / 2.4).abs() < 1e-4, "{crop:?}");
+        assert!(crop[0] < 1.0 && (crop[1] - 1.0).abs() < 1e-6);
+        assert!((crop[2] - (1.0 - crop[0]) / 2.0).abs() < 1e-6);
+
+        let (rect, crop) = place_video(1920, 800, 1.0, 1920.0, 1080.0, AspectMode::Fit);
+        assert!(rect.y > 0.0);
+        assert_eq!(crop, [1.0, 1.0, 0.0, 0.0]);
     }
 
     #[test]

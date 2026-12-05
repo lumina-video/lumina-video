@@ -8,6 +8,7 @@ struct ColorParams {
     bt601: f32,
     pad0: f32,
     pad1: f32,
+    uv: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: ColorParams;
@@ -39,7 +40,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     var output: VertexOutput;
     let pos = QUAD_POSITIONS[vertex_index];
     output.position = vec4<f32>(pos.x, pos.y, 0.0, 1.0);
-    output.tex_coord = QUAD_TEX_COORDS[vertex_index];
+    output.tex_coord = QUAD_TEX_COORDS[vertex_index] * params.uv.xy + params.uv.zw;
     return output;
 }
 

@@ -25,6 +25,7 @@ impl std::error::Error for GpuVideoError {}
 pub struct ColorParams {
     pub full_range: bool,
     pub bt601: bool,
+    pub crop: [f32; 4],
 }
 
 impl Default for ColorParams {
@@ -32,19 +33,24 @@ impl Default for ColorParams {
         Self {
             full_range: false,
             bt601: false,
+            crop: [1.0, 1.0, 0.0, 0.0],
         }
     }
 }
 
 impl ColorParams {
-    fn bytes(self) -> [u8; 16] {
+    fn bytes(self) -> [u8; 32] {
         let words = [
             if self.full_range { 1.0f32 } else { 0.0 },
             if self.bt601 { 1.0f32 } else { 0.0 },
             0.0,
             0.0,
+            self.crop[0],
+            self.crop[1],
+            self.crop[2],
+            self.crop[3],
         ];
-        let mut out = [0u8; 16];
+        let mut out = [0u8; 32];
         for (i, w) in words.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
         }
@@ -165,7 +171,7 @@ impl VideoRenderer {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lumina_video_params"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -184,11 +190,11 @@ impl VideoRenderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(16),
+                        min_binding_size: std::num::NonZeroU64::new(32),
                     },
                     count: None,
                 },
@@ -523,6 +529,31 @@ impl VideoRenderer {
             surface.format,
             true,
         ))
+    }
+
+    pub fn draw_placed(
+        &self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        texture: &VideoTexture,
+        color: ColorParams,
+        mode: crate::media_info::AspectMode,
+        pixel_aspect: f32,
+        target_width: f32,
+        target_height: f32,
+    ) {
+        let (rect, crop) = crate::media_info::place_video(
+            texture.width,
+            texture.height,
+            pixel_aspect,
+            target_width,
+            target_height,
+            mode,
+        );
+        self.set_color_params(queue, ColorParams { crop, ..color });
+        pass.set_viewport(rect.x, rect.y, rect.width, rect.height, 0.0, 1.0);
+        self.draw(pass, texture);
+        pass.set_viewport(0.0, 0.0, target_width, target_height, 0.0, 1.0);
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, texture: &VideoTexture) {

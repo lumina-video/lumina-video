@@ -128,6 +128,7 @@ fn cpu_nv12_frame_renders_expected_colour_on_callers_device() {
         ColorParams {
             full_range: false,
             bt601: true,
+            ..ColorParams::default()
         },
     );
     let (w, h) = (64u32, 64u32);
@@ -190,6 +191,7 @@ fn decoded_video_reaches_texture_on_callers_device() {
         ColorParams {
             full_range: false,
             bt601: true,
+            ..ColorParams::default()
         },
     );
 
