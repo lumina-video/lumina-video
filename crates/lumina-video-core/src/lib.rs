@@ -16,6 +16,7 @@
 // === Universal modules (compile on all targets including wasm32) ===
 
 pub mod audio;
+pub mod media_info;
 pub mod subtitles;
 pub mod video;
 
@@ -50,6 +51,8 @@ pub mod macos_video;
 pub mod video_decoder;
 
 #[cfg(target_os = "linux")]
+pub mod linux_media;
+#[cfg(target_os = "linux")]
 pub mod linux_video;
 #[cfg(target_os = "linux")]
 pub mod linux_video_gst;
@@ -76,6 +79,14 @@ pub mod windows_video;
     all(target_os = "windows", feature = "windows-native-video")
 ))]
 pub mod zero_copy;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+pub mod gpu_video;
 
 // === Vendored runtime (Linux only) ===
 

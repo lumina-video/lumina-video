@@ -1196,6 +1196,32 @@ pub trait VideoDecoderBackend: Send {
     fn current_time(&self) -> Option<Duration> {
         None // Default - decoder doesn't track playback position
     }
+
+    fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        None
+    }
+
+    fn select_audio_track(&mut self, _index: u32) -> Result<(), VideoError> {
+        Err(VideoError::UnsupportedFormat(
+            "audio track selection".to_string(),
+        ))
+    }
+
+    fn select_subtitle_track(&mut self, _index: Option<u32>) -> Result<(), VideoError> {
+        Err(VideoError::UnsupportedFormat(
+            "subtitle track selection".to_string(),
+        ))
+    }
+
+    fn select_variant(&mut self, _index: Option<u32>) -> Result<(), VideoError> {
+        Err(VideoError::UnsupportedFormat(
+            "variant selection".to_string(),
+        ))
+    }
+
+    fn set_speed(&mut self, _speed: f32) -> Result<(), VideoError> {
+        Err(VideoError::UnsupportedFormat("playback speed".to_string()))
+    }
 }
 
 /// Implementation for boxed trait objects to enable decoder fallback patterns.
@@ -1276,6 +1302,26 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn android_player_id(&self) -> u64 {
         (**self).android_player_id()
+    }
+
+    fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        (**self).media_info()
+    }
+
+    fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
+        (**self).select_audio_track(index)
+    }
+
+    fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        (**self).select_subtitle_track(index)
+    }
+
+    fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        (**self).select_variant(index)
+    }
+
+    fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
+        (**self).set_speed(speed)
     }
 }
 

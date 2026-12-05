@@ -4,7 +4,7 @@
 //! enabling smooth playback by decoupling decoding from rendering.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -35,6 +35,10 @@ pub enum DecodeCommand {
     SetMuted(bool),
     /// Set volume level (sent to platform decoder: AVPlayer on iOS/macOS, ExoPlayer on Android).
     SetVolume(f32),
+    SelectAudio(u32),
+    SelectSubtitle(Option<u32>),
+    SelectVariant(Option<u32>),
+    SetSpeed(f32),
 }
 
 /// A thread-safe queue of decoded video frames.
@@ -285,6 +289,7 @@ pub struct DecodeThread {
     frame_rate: Arc<Mutex<Option<f32>>>,
     /// Shared buffering percentage (0-100, updated by decode thread)
     buffering_percent: Arc<std::sync::atomic::AtomicI32>,
+    accepted_speed: Arc<AtomicU32>,
 }
 
 impl DecodeThread {
@@ -325,9 +330,13 @@ impl DecodeThread {
         let fps = Arc::clone(&frame_rate);
         let buf = Arc::clone(&buffering_percent);
         let audio = audio_handle.clone();
+        let accepted_speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let speed_ack = Arc::clone(&accepted_speed);
 
         let handle = thread::spawn(move || {
-            decode_loop(decoder, queue, command_rx, stop, dur, dims, fps, buf, audio);
+            decode_loop(
+                decoder, queue, command_rx, stop, dur, dims, fps, buf, audio, speed_ack,
+            );
         });
 
         Self {
@@ -339,6 +348,7 @@ impl DecodeThread {
             dimensions,
             frame_rate,
             buffering_percent,
+            accepted_speed,
         }
     }
 
@@ -381,6 +391,26 @@ impl DecodeThread {
     /// Sets the volume level (sent to platform decoder: AVPlayer on iOS/macOS, ExoPlayer on Android).
     pub fn set_volume(&self, volume: f32) {
         let _ = self.command_tx.send(DecodeCommand::SetVolume(volume));
+    }
+
+    pub fn select_audio(&self, index: u32) {
+        let _ = self.command_tx.send(DecodeCommand::SelectAudio(index));
+    }
+
+    pub fn select_subtitle(&self, index: Option<u32>) {
+        let _ = self.command_tx.send(DecodeCommand::SelectSubtitle(index));
+    }
+
+    pub fn select_variant(&self, index: Option<u32>) {
+        let _ = self.command_tx.send(DecodeCommand::SelectVariant(index));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
+    }
+
+    pub fn accepted_speed(&self) -> f32 {
+        f32::from_bits(self.accepted_speed.load(Ordering::Acquire))
     }
 
     /// Returns a reference to the frame queue.
@@ -435,6 +465,7 @@ fn process_decode_command<D: VideoDecoderBackend>(
     cmd: DecodeCommand,
     decoder: &mut D,
     frame_queue: &FrameQueue,
+    accepted_speed: &AtomicU32,
 ) -> CommandResult {
     match cmd {
         DecodeCommand::Stop => return CommandResult::Stop,
@@ -471,6 +502,26 @@ fn process_decode_command<D: VideoDecoderBackend>(
                 tracing::error!("Failed to set volume: {}", e);
             }
         }
+        DecodeCommand::SelectAudio(index) => {
+            if let Err(e) = decoder.select_audio_track(index) {
+                tracing::warn!("Audio track selection failed: {}", e);
+            }
+        }
+        DecodeCommand::SelectSubtitle(index) => {
+            if let Err(e) = decoder.select_subtitle_track(index) {
+                tracing::warn!("Subtitle track selection failed: {}", e);
+            }
+        }
+        DecodeCommand::SelectVariant(index) => {
+            frame_queue.flush();
+            if let Err(e) = decoder.select_variant(index) {
+                tracing::warn!("Variant selection failed: {}", e);
+            }
+        }
+        DecodeCommand::SetSpeed(speed) => match decoder.set_speed(speed) {
+            Ok(()) => accepted_speed.store(speed.to_bits(), Ordering::Release),
+            Err(e) => tracing::warn!("Speed change failed: {}", e),
+        },
     }
     CommandResult::Continue(None)
 }
@@ -487,6 +538,7 @@ fn decode_loop<D: VideoDecoderBackend>(
     shared_frame_rate: Arc<Mutex<Option<f32>>>,
     shared_buffering: Arc<std::sync::atomic::AtomicI32>,
     audio_handle: Option<AudioHandle>,
+    accepted_speed: Arc<AtomicU32>,
 ) {
     let mut playing = false;
     let mut last_metadata_check = std::time::Instant::now();
@@ -626,7 +678,7 @@ fn decode_loop<D: VideoDecoderBackend>(
 
         // Process commands (non-blocking)
         while let Ok(cmd) = command_rx.try_recv() {
-            match process_decode_command(cmd, &mut decoder, &frame_queue) {
+            match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
@@ -671,7 +723,7 @@ fn decode_loop<D: VideoDecoderBackend>(
                 Ok(cmd) => cmd,
                 Err(_) => continue,
             };
-            match process_decode_command(cmd, &mut decoder, &frame_queue) {
+            match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
@@ -831,7 +883,12 @@ fn process_audio_command(
             CommandResult::Seeking
         }
         // SetMuted and SetVolume are handled by the video decoder thread
-        DecodeCommand::SetMuted(_) | DecodeCommand::SetVolume(_) => CommandResult::Continue(None),
+        DecodeCommand::SetMuted(_)
+        | DecodeCommand::SetVolume(_)
+        | DecodeCommand::SelectAudio(_)
+        | DecodeCommand::SelectSubtitle(_)
+        | DecodeCommand::SelectVariant(_)
+        | DecodeCommand::SetSpeed(_) => CommandResult::Continue(None),
     }
 }
 
@@ -1171,6 +1228,7 @@ pub struct FrameScheduler {
     /// Last time get_next_frame() was called (for rendering gap detection).
     /// A gap > RENDERING_GAP_THRESHOLD indicates the app was backgrounded.
     last_get_next_frame_time: Option<std::time::Instant>,
+    rate: f32,
 }
 
 impl FrameScheduler {
@@ -1219,7 +1277,33 @@ impl FrameScheduler {
             initial_pts_bias_applied: false,
             deferred_epoch_pts: None,
             last_get_next_frame_time: None,
+            rate: 1.0,
         }
+    }
+
+    fn scaled(&self, elapsed: Duration) -> Duration {
+        if (self.rate - 1.0).abs() < f32::EPSILON {
+            elapsed
+        } else {
+            elapsed.mul_f32(self.rate)
+        }
+    }
+
+    pub fn set_rate(&mut self, rate: f32) -> bool {
+        if !rate.is_finite() {
+            return false;
+        }
+        let rate = rate.clamp(0.25, 4.0);
+        if let Some(start) = self.playback_start_time {
+            self.playback_start_position += self.scaled(start.elapsed());
+            self.playback_start_time = Some(std::time::Instant::now());
+        }
+        self.rate = rate;
+        true
+    }
+
+    pub fn rate(&self) -> f32 {
+        self.rate
     }
 
     /// Creates a new frame scheduler with audio handle for sync tracking.
@@ -1457,7 +1541,7 @@ impl FrameScheduler {
         self.smoothed_drift_us = 0.0;
         if let Some(start) = self.playback_start_time.take() {
             // Calculate wall-clock position
-            let wall_clock_pos = self.playback_start_position + start.elapsed();
+            let wall_clock_pos = self.playback_start_position + self.scaled(start.elapsed());
 
             // Use frame PTS if wall-clock has run away (e.g., after loops)
             if let Some(ref frame) = self.current_frame {
@@ -1530,7 +1614,7 @@ impl FrameScheduler {
         // Use wall-clock for smooth updates, but don't exceed the last frame's PTS
         // This prevents position from running ahead of actual video playback
         let wall_clock_pos = match self.playback_start_time {
-            Some(start) => self.playback_start_position + start.elapsed(),
+            Some(start) => self.playback_start_position + self.scaled(start.elapsed()),
             None => return self.current_position,
         };
 
@@ -2570,7 +2654,8 @@ impl FrameScheduler {
         }
         // Only update position if we have a valid playback start time
         if let Some(start_time) = self.playback_start_time {
-            self.current_position = self.playback_start_position + start_time.elapsed();
+            self.current_position =
+                self.playback_start_position + self.scaled(start_time.elapsed());
         }
         self.stalled = true;
 
@@ -2629,7 +2714,8 @@ impl FrameScheduler {
             return;
         }
         if let Some(start_time) = self.playback_start_time {
-            self.current_position = self.playback_start_position + start_time.elapsed();
+            self.current_position =
+                self.playback_start_position + self.scaled(start_time.elapsed());
         }
         self.playback_start_time = None;
         self.audio_stalled = true;
@@ -2696,6 +2782,18 @@ mod tests {
         };
         let cpu_frame = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
         VideoFrame::new(pts, DecodedFrame::Cpu(cpu_frame))
+    }
+
+    #[test]
+    fn set_rate_rejects_non_finite() {
+        let mut s = FrameScheduler::new();
+        assert!(s.set_rate(2.0));
+        assert!(!s.set_rate(f32::NAN));
+        assert!(!s.set_rate(f32::INFINITY));
+        assert!(!s.set_rate(f32::NEG_INFINITY));
+        assert_eq!(s.rate(), 2.0);
+        s.start();
+        let _ = s.position();
     }
 
     #[test]

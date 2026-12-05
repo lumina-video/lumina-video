@@ -346,6 +346,39 @@ pub enum PipelineMode {
 // Zero-Copy GStreamer Decoder
 // =============================================================================
 
+static AUDIO_SINK_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_audio_sink(factory_name: Option<&str>) {
+    *AUDIO_SINK_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = factory_name.map(str::to_string);
+}
+
+fn audio_sink_override() -> Option<String> {
+    AUDIO_SINK_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn zero_copy_unavailable_reason() -> Option<String> {
+    zero_copy_unavailable_reason_with(|name| gst::ElementFactory::find(name).is_some())
+}
+
+fn zero_copy_unavailable_reason_with(has_element: impl Fn(&str) -> bool) -> Option<String> {
+    if has_element("vapostproc") {
+        return None;
+    }
+    let hint = if has_element("nvh264dec") {
+        "NVIDIA NVDEC decoders are present but they output CUDA memory, not DMABuf; using NVDEC with CPU download"
+    } else {
+        "no VA-API post-processor; using software or CPU download"
+    };
+    Some(format!(
+        "vapostproc is not available (the VA driver may be hidden from GStreamer): {hint}"
+    ))
+}
+
 /// Buffering threshold for resuming playback after buffering stall.
 const BUFFER_HIGH_THRESHOLD: i32 = 100;
 
@@ -408,6 +441,9 @@ pub struct ZeroCopyGStreamerDecoder {
     /// True if playing a local file (not HTTP stream).
     /// Used to skip buffering waits since local files have use-buffering=false.
     is_local_file: bool,
+    tracker: crate::linux_media::MediaTracker,
+    demux: Arc<parking_lot::Mutex<Option<gst::Element>>>,
+    speed: f32,
 }
 
 impl ZeroCopyGStreamerDecoder {
@@ -503,6 +539,9 @@ impl ZeroCopyGStreamerDecoder {
     /// On GStreamer 1.24+, vapostproc outputs format=DMA_DRM with drm-format field
     /// containing the actual format and DRM modifier (e.g., NV12:0x0100000000000002).
     fn try_zero_copy_pipeline(url: &str) -> Result<Self, VideoError> {
+        if let Some(reason) = zero_copy_unavailable_reason() {
+            return Err(VideoError::DecoderInit(reason));
+        }
         let pipeline = gst::Pipeline::new();
 
         // Use uridecodebin which auto-detects container and codec
@@ -1010,8 +1049,13 @@ impl ZeroCopyGStreamerDecoder {
         let pulse_audio = std::env::var("EGUI_VID_PULSE_AUDIO").is_ok();
         let pipewire_audio = std::env::var("EGUI_VID_PIPEWIRE_AUDIO").is_ok();
         let fake_audio = std::env::var("EGUI_VID_FAKE_AUDIO").is_ok();
+        let override_sink = audio_sink_override();
 
-        let audiosink = if pulse_audio {
+        let audiosink = if let Some(name) = override_sink {
+            gst::ElementFactory::make(&name)
+                .build()
+                .map_err(|e| VideoError::DecoderInit(format!("Failed to create {name}: {e}")))?
+        } else if pulse_audio {
             // PulseAudio - has seek freeze bug on HTTP streams, use only if explicitly requested
             tracing::warn!(
                 "EGUI_VID_PULSE_AUDIO: using pulsesink (may freeze after seek on HTTP streams)"
@@ -1184,6 +1228,10 @@ impl ZeroCopyGStreamerDecoder {
         url: &str,
         mode: PipelineMode,
     ) -> Result<Self, VideoError> {
+        let media = crate::media_info::MediaInfoHandle::new();
+        let demux = Arc::new(parking_lot::Mutex::new(None));
+        crate::linux_media::attach_text_sink(&pipeline, media.clone());
+        crate::linux_media::capture_adaptive_demux(&pipeline, Arc::clone(&demux));
         pipeline
             .set_state(gst::State::Paused)
             .map_err(|e| VideoError::DecoderInit(format!("Failed to start pipeline: {e:?}")))?;
@@ -1197,6 +1245,13 @@ impl ZeroCopyGStreamerDecoder {
         let mut height = 0u32;
         let mut duration = None;
         let mut init_buffering_percent = 100i32;
+
+        let mut tracker = crate::linux_media::MediaTracker::new(media.clone());
+        tracker.set_toc_pad(appsink.static_pad("sink"));
+        let variants = crate::linux_media::fetch_variants(url);
+        if !variants.is_empty() {
+            media.update(|m| m.variants = variants);
+        }
 
         // Wait for async state change
         for msg in bus.iter_timed(gst::ClockTime::from_seconds(10)) {
@@ -1235,6 +1290,7 @@ impl ZeroCopyGStreamerDecoder {
                 }
                 _ => {}
             }
+            tracker.on_message(&pipeline, &msg);
         }
 
         // Log negotiated appsink caps once after PAUSED to confirm DMABuf path
@@ -1361,6 +1417,9 @@ impl ZeroCopyGStreamerDecoder {
             samples_since_resume: 0,
             last_seek_time: None,
             is_local_file,
+            tracker,
+            demux,
+            speed: 1.0,
         })
     }
 
@@ -1820,7 +1879,13 @@ impl ZeroCopyGStreamerDecoder {
 
         let pts = buffer
             .pts()
-            .map(|t| Duration::from_nanos(t.nseconds()))
+            .map(|t| {
+                let stream_time = sample
+                    .segment()
+                    .and_then(|s| s.downcast_ref::<gst::format::Time>())
+                    .and_then(|s| s.to_stream_time(t));
+                Duration::from_nanos(stream_time.unwrap_or(t).nseconds())
+            })
             .unwrap_or(self.position);
 
         // Try zero-copy path if in DMABuf mode
@@ -2015,10 +2080,14 @@ impl ZeroCopyGStreamerDecoder {
             gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT
         };
 
-        if let Err(e) = self
-            .pipeline
-            .seek_simple(flags, gst::ClockTime::from_nseconds(position_ns))
-        {
+        if let Err(e) = self.pipeline.seek(
+            self.speed as f64,
+            flags,
+            gst::SeekType::Set,
+            gst::ClockTime::from_nseconds(position_ns),
+            gst::SeekType::None,
+            gst::ClockTime::NONE,
+        ) {
             self.seeking = false;
             self.seek_target = None;
             return Err(VideoError::SeekFailed(format!("Seek failed: {e:?}")));
@@ -2102,6 +2171,7 @@ impl ZeroCopyGStreamerDecoder {
         &mut self,
         msg: &gst::Message,
     ) -> Option<Result<Option<VideoFrame>, VideoError>> {
+        self.tracker.on_message(&self.pipeline, msg);
         match msg.view() {
             gst::MessageView::Error(err) => {
                 let error = VideoError::DecodeFailed(format!("Pipeline error: {}", err.error()));
@@ -2285,6 +2355,7 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
 
     #[allow(clippy::manual_is_multiple_of)]
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+        self.tracker.refresh_chapters();
         if let Some(error) = self.pending_error.take() {
             self.seeking = false;
             self.seek_target = None;
@@ -2510,5 +2581,94 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
     fn hw_accel_type(&self) -> HwAccelType {
         // Return VA-API since we're using VA-API for decoding
         HwAccelType::Vaapi
+    }
+
+    fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        Some(self.tracker.handle().clone())
+    }
+
+    fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
+        self.tracker.select_audio(&self.pipeline, index)
+    }
+
+    fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        self.tracker.select_subtitle(&self.pipeline, index)?;
+        if index.is_some() {
+            let position = self
+                .pipeline
+                .query_position::<gst::ClockTime>()
+                .map(|p| Duration::from_nanos(p.nseconds()))
+                .unwrap_or(self.position);
+            self.seek_internal(position)?;
+        }
+        Ok(())
+    }
+
+    fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        let demux =
+            self.demux.lock().clone().ok_or_else(|| {
+                VideoError::UnsupportedFormat("stream is not adaptive".to_string())
+            })?;
+        let bitrate = match index {
+            None => None,
+            Some(i) => Some(
+                self.tracker
+                    .handle()
+                    .snapshot()
+                    .variants
+                    .iter()
+                    .find(|v| v.index == i)
+                    .map(|v| v.bitrate)
+                    .ok_or_else(|| VideoError::Generic(format!("no variant {i}")))?,
+            ),
+        };
+        crate::linux_media::pin_variant_bitrate(&demux, bitrate);
+        self.tracker.handle().update(|m| m.selected_variant = index);
+        Ok(())
+    }
+
+    fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
+        if !(0.25..=4.0).contains(&speed) {
+            return Err(VideoError::Generic(format!("speed {speed} out of range")));
+        }
+        let position = self.pipeline.query_position::<gst::ClockTime>().unwrap_or(
+            gst::ClockTime::from_nseconds(self.position.as_nanos() as u64),
+        );
+        self.pipeline
+            .seek(
+                speed as f64,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::SeekType::Set,
+                position,
+                gst::SeekType::None,
+                gst::ClockTime::NONE,
+            )
+            .map_err(|e| VideoError::Generic(format!("speed change failed: {e:?}")))?;
+        self.speed = speed;
+        self.tracker.handle().update(|m| m.speed = speed);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod zero_copy_probe_tests {
+    use super::zero_copy_unavailable_reason_with;
+
+    #[test]
+    fn reports_missing_vapostproc_on_nvidia() {
+        let reason = zero_copy_unavailable_reason_with(|n| n == "nvh264dec").unwrap();
+        assert!(reason.contains("vapostproc"));
+        assert!(reason.contains("NVDEC"));
+    }
+
+    #[test]
+    fn reports_missing_vapostproc_without_nvidia() {
+        let reason = zero_copy_unavailable_reason_with(|_| false).unwrap();
+        assert!(reason.contains("no VA-API"));
+    }
+
+    #[test]
+    fn allows_zero_copy_with_vapostproc() {
+        assert!(zero_copy_unavailable_reason_with(|n| n == "vapostproc").is_none());
     }
 }
