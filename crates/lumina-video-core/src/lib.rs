@@ -51,9 +51,9 @@ pub mod macos_video;
 pub mod video_decoder;
 
 #[cfg(target_os = "linux")]
-pub mod linux_video;
-#[cfg(target_os = "linux")]
 pub mod linux_media;
+#[cfg(target_os = "linux")]
+pub mod linux_video;
 #[cfg(target_os = "linux")]
 pub mod linux_video_gst;
 

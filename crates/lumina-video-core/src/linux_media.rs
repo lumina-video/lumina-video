@@ -31,6 +31,8 @@ pub struct MediaTracker {
     streams: Vec<StreamEntry>,
     selection: Selection,
     collection_seen: bool,
+    collection: Option<gst::StreamCollection>,
+    toc_pad: Option<gst::Pad>,
 }
 
 fn tag_string<'a, T: gst::tags::Tag<'a, TagType = &'a str>>(
@@ -70,6 +72,34 @@ impl MediaTracker {
             streams: Vec::new(),
             selection: Selection::default(),
             collection_seen: false,
+            collection: None,
+            toc_pad: None,
+        }
+    }
+
+    pub fn set_toc_pad(&mut self, pad: Option<gst::Pad>) {
+        self.toc_pad = pad;
+    }
+
+    pub fn refresh_chapters(&self) {
+        if !self.media.snapshot().chapters.is_empty() {
+            return;
+        }
+        let Some(event) = self
+            .toc_pad
+            .as_ref()
+            .and_then(|p| p.sticky_event::<gst::event::Toc>(0))
+        else {
+            return;
+        };
+        let (toc, _) = event.toc();
+        let mut chapters = Vec::new();
+        for entry in toc.entries() {
+            collect_chapters(&entry, &mut chapters);
+        }
+        chapters.sort_by_key(|c| c.start);
+        if !chapters.is_empty() {
+            self.media.update(|m| m.chapters = chapters);
         }
     }
 
@@ -78,9 +108,20 @@ impl MediaTracker {
     }
 
     pub fn on_message(&mut self, pipeline: &gst::Pipeline, msg: &gst::Message) {
+        self.refresh_chapters();
         match msg.view() {
             gst::MessageView::StreamCollection(c) => {
-                self.on_collection(pipeline, &c.stream_collection());
+                let collection = c.stream_collection();
+                self.collection = Some(collection.clone());
+                self.on_collection(pipeline, &collection);
+            }
+            gst::MessageView::StreamsSelected(_)
+            | gst::MessageView::StreamStart(_)
+            | gst::MessageView::Tag(_)
+            | gst::MessageView::AsyncDone(_) => {
+                if let Some(collection) = self.collection.clone() {
+                    self.on_collection(pipeline, &collection);
+                }
             }
             gst::MessageView::Toc(t) => {
                 let (toc, _) = t.toc();
@@ -175,18 +216,21 @@ impl MediaTracker {
             }
         }
         self.streams = streams;
-        if !self.collection_seen {
-            self.collection_seen = true;
+        let first = !self.collection_seen;
+        self.collection_seen = true;
+        if first {
             self.selection.video = first_video;
             self.selection.audio = audio.first().map(|a| a.id.clone());
             self.selection.subtitle = None;
-            self.media.update(|m| {
-                m.audio_tracks = audio;
-                m.subtitle_tracks = subs;
+        }
+        self.media.update(|m| {
+            m.audio_tracks = audio;
+            m.subtitle_tracks = subs;
+            if first {
                 m.selected_audio = Some(0);
                 m.selected_subtitle = None;
-            });
-        }
+            }
+        });
     }
 
     fn apply_selection(&self, pipeline: &gst::Pipeline) {
@@ -240,7 +284,6 @@ impl MediaTracker {
                 self.selection.subtitle = Some(info.id);
             }
         }
-        self.media.clear_cues();
         self.media.update(|m| m.selected_subtitle = index);
         self.apply_selection(pipeline);
         Ok(())
@@ -293,7 +336,15 @@ pub fn attach_text_sink(pipeline: &gst::Pipeline, media: MediaInfoHandle) {
                             .duration()
                             .map(|d| start + Duration::from_nanos(d.nseconds()))
                             .unwrap_or(start + Duration::from_secs(4));
-                        media.push_cue(EmbeddedCue { start, end, text });
+                        media.push_cue(EmbeddedCue {
+                            start,
+                            end,
+                            text,
+                            stream: sink
+                                .static_pad("sink")
+                                .and_then(|p| p.stream_id())
+                                .map(|s| s.to_string()),
+                        });
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .build(),

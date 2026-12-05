@@ -346,6 +346,21 @@ pub enum PipelineMode {
 // Zero-Copy GStreamer Decoder
 // =============================================================================
 
+static AUDIO_SINK_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_audio_sink(factory_name: Option<&str>) {
+    *AUDIO_SINK_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = factory_name.map(str::to_string);
+}
+
+fn audio_sink_override() -> Option<String> {
+    AUDIO_SINK_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 fn zero_copy_unavailable_reason() -> Option<String> {
     zero_copy_unavailable_reason_with(|name| gst::ElementFactory::find(name).is_some())
 }
@@ -1034,8 +1049,13 @@ impl ZeroCopyGStreamerDecoder {
         let pulse_audio = std::env::var("EGUI_VID_PULSE_AUDIO").is_ok();
         let pipewire_audio = std::env::var("EGUI_VID_PIPEWIRE_AUDIO").is_ok();
         let fake_audio = std::env::var("EGUI_VID_FAKE_AUDIO").is_ok();
+        let override_sink = audio_sink_override();
 
-        let audiosink = if pulse_audio {
+        let audiosink = if let Some(name) = override_sink {
+            gst::ElementFactory::make(&name)
+                .build()
+                .map_err(|e| VideoError::DecoderInit(format!("Failed to create {name}: {e}")))?
+        } else if pulse_audio {
             // PulseAudio - has seek freeze bug on HTTP streams, use only if explicitly requested
             tracing::warn!(
                 "EGUI_VID_PULSE_AUDIO: using pulsesink (may freeze after seek on HTTP streams)"
@@ -1224,6 +1244,7 @@ impl ZeroCopyGStreamerDecoder {
 
         let media = crate::media_info::MediaInfoHandle::new();
         let mut tracker = crate::linux_media::MediaTracker::new(media.clone());
+        tracker.set_toc_pad(appsink.static_pad("sink"));
         let demux = Arc::new(parking_lot::Mutex::new(None));
         crate::linux_media::attach_text_sink(&pipeline, media.clone());
         crate::linux_media::capture_adaptive_demux(&pipeline, Arc::clone(&demux));
@@ -2324,6 +2345,7 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
 
     #[allow(clippy::manual_is_multiple_of)]
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+        self.tracker.refresh_chapters();
         if let Some(error) = self.pending_error.take() {
             self.seeking = false;
             self.seek_target = None;

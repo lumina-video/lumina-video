@@ -68,6 +68,7 @@ pub struct EmbeddedCue {
     pub start: Duration,
     pub end: Duration,
     pub text: String,
+    pub stream: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,7 +114,7 @@ impl MediaInfoHandle {
         if state
             .cues
             .iter()
-            .any(|c| c.start == cue.start && c.text == cue.text)
+            .any(|c| c.start == cue.start && c.text == cue.text && c.stream == cue.stream)
         {
             return;
         }
@@ -130,10 +131,22 @@ impl MediaInfoHandle {
 
     pub fn cue_at(&self, position: Duration) -> Option<String> {
         let state = self.state();
+        if state.info.selected_subtitle.is_none() && !state.info.subtitle_tracks.is_empty() {
+            return None;
+        }
+        let selected_id = state
+            .info
+            .selected_subtitle
+            .and_then(|i| state.info.subtitle_tracks.iter().find(|t| t.index == i))
+            .map(|t| t.id.as_str());
         let active: Vec<&str> = state
             .cues
             .iter()
             .filter(|c| c.start <= position && position < c.end)
+            .filter(|c| match (&c.stream, selected_id) {
+                (Some(s), Some(sel)) => s == sel,
+                _ => true,
+            })
             .map(|c| c.text.as_str())
             .collect();
         if active.is_empty() {
@@ -533,6 +546,7 @@ mod tests {
             start: Duration::from_secs(s),
             end: Duration::from_secs(e),
             text: t.into(),
+            stream: None,
         };
         h.push_cue(cue(1, 3, "one"));
         h.push_cue(cue(1, 3, "one"));
@@ -549,5 +563,36 @@ mod tests {
         assert_eq!(h.cue_at(Duration::from_secs(4)), None);
         h.clear_cues();
         assert_eq!(h.cue_at(Duration::from_millis(2500)), None);
+    }
+
+    #[test]
+    fn cues_of_unselected_streams_are_hidden() {
+        let h = MediaInfoHandle::new();
+        let track = |index: u32, id: &str| SubtitleTrackInfo {
+            index,
+            id: id.into(),
+            language: None,
+            title: None,
+            codec: None,
+            kind: SubtitleKind::Text,
+            forced: false,
+            sdh: false,
+            default: false,
+        };
+        h.update(|m| {
+            m.subtitle_tracks = vec![track(0, "a"), track(1, "b")];
+            m.selected_subtitle = Some(1);
+        });
+        let cue = |stream: &str, text: &str| EmbeddedCue {
+            start: Duration::ZERO,
+            end: Duration::from_secs(5),
+            text: text.into(),
+            stream: Some(stream.into()),
+        };
+        h.push_cue(cue("a", "hello"));
+        h.push_cue(cue("b", "bonjour"));
+        assert_eq!(h.cue_at(Duration::from_secs(1)).as_deref(), Some("bonjour"));
+        h.update(|m| m.selected_subtitle = Some(0));
+        assert_eq!(h.cue_at(Duration::from_secs(1)).as_deref(), Some("hello"));
     }
 }
