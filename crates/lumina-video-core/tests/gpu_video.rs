@@ -3,7 +3,8 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use lumina_video_core::gpu_video::{ColorParams, VideoRenderer};
+use lumina_video_core::gpu_video::{ColorParams, Placement, VideoRenderer};
+use lumina_video_core::media_info::AspectMode;
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoState};
 
@@ -35,6 +36,20 @@ fn render_pixel(
     renderer: &VideoRenderer,
     texture: &lumina_video_core::gpu_video::VideoTexture,
 ) -> [u8; 4] {
+    let data = render_target(device, queue, |pass| renderer.draw(pass, texture));
+    pixel_at(&data, SIZE / 2, SIZE / 2)
+}
+
+fn pixel_at(data: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * SIZE + x) * 4) as usize;
+    [data[at], data[at + 1], data[at + 2], data[at + 3]]
+}
+
+fn render_target(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+) -> Vec<u8> {
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -74,7 +89,7 @@ fn render_pixel(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        renderer.draw(&mut pass, texture);
+        draw(&mut pass);
     }
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -108,8 +123,7 @@ fn render_pixel(
         .expect("poll");
     rx.recv().unwrap().unwrap();
     let data = slice.get_mapped_range().expect("mapped");
-    let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
-    [data[at], data[at + 1], data[at + 2], data[at + 3]]
+    data.to_vec()
 }
 
 fn close(a: [u8; 4], want: [u8; 3], tol: i32) -> bool {
@@ -122,7 +136,7 @@ fn cpu_nv12_frame_renders_expected_colour_on_callers_device() {
         eprintln!("no lavapipe adapter, skipping");
         return;
     };
-    let renderer = VideoRenderer::new(&device, TARGET);
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
     renderer.set_color_params(
         &queue,
         ColorParams {
@@ -151,6 +165,78 @@ fn cpu_nv12_frame_renders_expected_colour_on_callers_device() {
         .expect("import");
     let px = render_pixel(&device, &queue, &renderer, &tex);
     assert!(close(px, [255, 0, 0], 12), "got {px:?}");
+}
+
+#[test]
+fn srgb_target_is_refused() {
+    let Some((device, _queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    assert!(VideoRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).is_err());
+    assert!(VideoRenderer::new(&device, wgpu::TextureFormat::Bgra8UnormSrgb).is_err());
+    assert!(VideoRenderer::new(&device, wgpu::TextureFormat::Bgra8Unorm).is_ok());
+}
+
+#[test]
+fn two_placed_draws_in_one_submission_keep_their_own_crops() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let (w, h) = (64u32, 64u32);
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let rgba: [u8; 4] = match y {
+            0..=15 => [255, 0, 0, 255],
+            16..=47 => [0, 0, 255, 255],
+            _ => [0, 255, 0, 255],
+        };
+        for x in 0..w {
+            let at = ((y * w + x) * 4) as usize;
+            data[at..at + 4].copy_from_slice(&rgba);
+        }
+    }
+    let plane = Plane {
+        data,
+        stride: (w * 4) as usize,
+    };
+    let frame = DecodedFrame::Cpu(CpuFrame::new(PixelFormat::Rgba, w, h, vec![plane]));
+    let tex = renderer
+        .import_frame(&device, &queue, &frame, None)
+        .expect("import");
+    let placement = |mode| Placement {
+        mode,
+        pixel_aspect: 1.0,
+        target_width: 64.0,
+        target_height: 32.0,
+    };
+    let data = render_target(&device, &queue, |pass| {
+        renderer.draw_placed(
+            &queue,
+            pass,
+            &tex,
+            ColorParams::default(),
+            placement(AspectMode::Fill),
+        );
+        renderer.draw_placed(
+            &queue,
+            pass,
+            &tex,
+            ColorParams::default(),
+            placement(AspectMode::Fit),
+        );
+    });
+    let outside = pixel_at(&data, 2, 2);
+    let inside_top = pixel_at(&data, 32, 2);
+    let inside_bottom = pixel_at(&data, 32, 29);
+    assert!(close(outside, [0, 0, 255], 6), "fill region {outside:?}");
+    assert!(close(inside_top, [255, 0, 0], 6), "fit top {inside_top:?}");
+    assert!(
+        close(inside_bottom, [0, 255, 0], 6),
+        "fit bottom {inside_bottom:?}"
+    );
 }
 
 fn generate(path: &std::path::Path, colour: &str) -> bool {
@@ -185,7 +271,7 @@ fn decoded_video_reaches_texture_on_callers_device() {
         eprintln!("ffmpeg not available, skipping");
         return;
     }
-    let renderer = VideoRenderer::new(&device, TARGET);
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
     renderer.set_color_params(
         &queue,
         ColorParams {

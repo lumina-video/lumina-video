@@ -94,6 +94,7 @@ impl VideoTexture {
 }
 
 pub struct VideoRenderer {
+    device: wgpu::Device,
     pipeline_yuv420p: wgpu::RenderPipeline,
     pipeline_nv12: wgpu::RenderPipeline,
     pipeline_rgb: wgpu::RenderPipeline,
@@ -162,7 +163,21 @@ fn rgb24_to_rgba(data: &[u8], stride: usize, w: u32, h: u32) -> Vec<u8> {
 }
 
 impl VideoRenderer {
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    /// Builds the renderer for a colour target.
+    ///
+    /// Shaders write gamma encoded values, so `*Srgb` targets would be encoded twice.
+    /// They are refused with [`GpuVideoError::Unsupported`]; render to the matching
+    /// non sRGB format (or a view of it) instead.
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<Self, GpuVideoError> {
+        if target_format.is_srgb() {
+            return Err(GpuVideoError::Unsupported(format!(
+                "sRGB target {target_format:?}: shaders write gamma encoded values, use {:?}",
+                target_format.remove_srgb_suffix()
+            )));
+        }
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lumina_video_shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("video.wgsl"))),
@@ -263,7 +278,8 @@ impl VideoRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        Self {
+        Ok(Self {
+            device: device.clone(),
             pipeline_yuv420p: make("fs_yuv420p"),
             pipeline_nv12: make("fs_nv12"),
             pipeline_rgb: make("fs_rgb"),
@@ -271,7 +287,7 @@ impl VideoRenderer {
             sampler,
             params,
             dummy,
-        }
+        })
     }
 
     pub fn set_color_params(&self, queue: &wgpu::Queue, params: ColorParams) {
@@ -279,6 +295,15 @@ impl VideoRenderer {
     }
 
     fn bind(&self, device: &wgpu::Device, planes: &[wgpu::Texture; 3]) -> wgpu::BindGroup {
+        self.bind_with(device, planes, &self.params)
+    }
+
+    fn bind_with(
+        &self,
+        device: &wgpu::Device,
+        planes: &[wgpu::Texture; 3],
+        params: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let (y, u, v) = (view(&planes[0]), view(&planes[1]), view(&planes[2]));
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -287,7 +312,7 @@ impl VideoRenderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params.as_entire_binding(),
+                    resource: params.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -541,7 +566,7 @@ impl VideoRenderer {
 
     pub fn draw_placed(
         &self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
         texture: &VideoTexture,
         color: ColorParams,
@@ -561,20 +586,37 @@ impl VideoRenderer {
             target_height,
             mode,
         );
-        self.set_color_params(queue, ColorParams { crop, ..color });
+        let params = wgpu::util::DeviceExt::create_buffer_init(
+            &self.device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("lumina_video_draw_params"),
+                contents: &ColorParams { crop, ..color }.bytes(),
+                usage: wgpu::BufferUsages::UNIFORM,
+            },
+        );
+        let bind_group = self.bind_with(&self.device, &texture.planes, &params);
         pass.set_viewport(rect.x, rect.y, rect.width, rect.height, 0.0, 1.0);
-        self.draw(pass, texture);
+        self.draw_with(pass, texture, &bind_group);
         pass.set_viewport(0.0, 0.0, target_width, target_height, 0.0, 1.0);
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, texture: &VideoTexture) {
+        self.draw_with(pass, texture, &texture.bind_group);
+    }
+
+    fn draw_with(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        texture: &VideoTexture,
+        bind_group: &wgpu::BindGroup,
+    ) {
         let pipeline = match texture.format {
             PixelFormat::Yuv420p => &self.pipeline_yuv420p,
             PixelFormat::Nv12 => &self.pipeline_nv12,
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => &self.pipeline_rgb,
         };
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &texture.bind_group, &[]);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..6, 0..1);
     }
 }
