@@ -49,6 +49,7 @@ pub struct Variant {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub codecs: Option<String>,
+    pub uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -318,10 +319,16 @@ fn finish_variants(mut found: Vec<Variant>) -> Vec<Variant> {
 
 pub fn parse_hls_master(playlist: &str) -> Vec<Variant> {
     let mut found = Vec::new();
-    for line in playlist.lines() {
+    let mut lines = playlist.lines();
+    while let Some(line) = lines.next() {
         let Some(attrs) = line.trim().strip_prefix("#EXT-X-STREAM-INF:") else {
             continue;
         };
+        let uri = lines
+            .by_ref()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string);
         let attrs = parse_attributes(attrs);
         let bitrate = attribute(&attrs, "BANDWIDTH")
             .and_then(|v| v.parse::<u64>().ok())
@@ -339,6 +346,7 @@ pub fn parse_hls_master(playlist: &str) -> Vec<Variant> {
             width,
             height,
             codecs: attribute(&attrs, "CODECS").map(str::to_string),
+            uri,
         });
     }
     finish_variants(found)
@@ -372,6 +380,7 @@ pub fn parse_dash_manifest(mpd: &str) -> Vec<Variant> {
                 width,
                 height,
                 codecs: attribute(&attrs, "codecs").map(str::to_string),
+                uri: None,
             });
         }
         rest = &tag_rest[end..];
@@ -385,7 +394,17 @@ pub fn parse_variants(url: &str, body: &str) -> Vec<Variant> {
     if path.ends_with(".mpd") {
         parse_dash_manifest(body)
     } else {
-        parse_hls_master(body)
+        let mut variants = parse_hls_master(body);
+        if let Ok(base) = url::Url::parse(url) {
+            for v in &mut variants {
+                v.uri = v
+                    .uri
+                    .as_deref()
+                    .and_then(|u| base.join(u).ok())
+                    .map(String::from);
+            }
+        }
+        variants
     }
 }
 
@@ -444,6 +463,20 @@ mod tests {
         assert_eq!(v[1].codecs.as_deref(), Some("avc1.64001f,mp4a.40.2"));
         assert_eq!(v[2].width, Some(640));
         assert_eq!(v[2].index, 2);
+    }
+
+    #[test]
+    fn hls_variants_carry_uris_resolved_against_the_master() {
+        let v = parse_variants("http://host/a/master.m3u8?t=1", MASTER);
+        assert_eq!(v[0].uri.as_deref(), Some("http://host/a/1080p.m3u8"));
+        assert_eq!(v[2].uri.as_deref(), Some("http://host/a/360p.m3u8"));
+    }
+
+    #[test]
+    fn hls_variant_uri_skips_comment_lines() {
+        let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n#EXT-X-MEDIA-SEQUENCE:0\n\nlow.m3u8\n";
+        let v = parse_hls_master(body);
+        assert_eq!(v[0].uri.as_deref(), Some("low.m3u8"));
     }
 
     #[test]

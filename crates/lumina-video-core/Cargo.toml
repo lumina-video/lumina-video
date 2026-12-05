@@ -96,6 +96,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_UI_Shell_PropertiesSystem",
 ], optional = true }
 rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-all"], optional = true }
 profiling = { version = "1.0", optional = true }

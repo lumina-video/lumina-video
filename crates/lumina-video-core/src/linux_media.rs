@@ -364,36 +364,14 @@ pub fn attach_text_sink(pipeline: &gst::Pipeline, media: MediaInfoHandle) {
     });
 }
 
-pub const VARIANT_FETCH_DEADLINE: Duration = Duration::from_secs(5);
+pub const VARIANT_FETCH_DEADLINE: Duration = crate::network::VARIANT_FETCH_DEADLINE;
 
 pub fn fetch_variants(url: &str) -> Vec<crate::media_info::Variant> {
-    fetch_variants_within(url, VARIANT_FETCH_DEADLINE)
+    crate::network::fetch_variants(url)
 }
 
 pub fn fetch_variants_within(url: &str, deadline: Duration) -> Vec<crate::media_info::Variant> {
-    if !crate::media_info::is_adaptive_url(url) || !url.starts_with("http") {
-        return Vec::new();
-    }
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return Vec::new();
-    };
-    let fetch = async { tokio::time::timeout(deadline, crate::network::http_req(url)).await };
-    match runtime.block_on(fetch) {
-        Ok(Ok(resp)) => {
-            crate::media_info::parse_variants(url, &String::from_utf8_lossy(&resp.bytes))
-        }
-        Ok(Err(e)) => {
-            tracing::debug!("variant fetch failed: {e}");
-            Vec::new()
-        }
-        Err(_) => {
-            tracing::debug!("variant fetch timed out");
-            Vec::new()
-        }
-    }
+    crate::network::fetch_variants_within(url, deadline)
 }
 
 pub fn pin_variant_bitrate(demux: &gst::Element, bitrate: Option<u64>) {
