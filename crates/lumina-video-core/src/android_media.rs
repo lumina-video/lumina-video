@@ -171,8 +171,8 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) {
 pub fn push_cue_event(media: &MediaInfoHandle, stream: Option<&str>, start_ms: i64, text: &str) {
     let start = Duration::from_millis(start_ms.max(0) as u64);
     let text = strip_markup(text);
+    media.end_cues_at(stream, start);
     if text.is_empty() {
-        media.end_cues_at(stream, start);
         return;
     }
     media.push_cue(EmbeddedCue {
@@ -321,6 +321,19 @@ X\t\n";
             media.cue_at(Duration::from_millis(6000)).as_deref(),
             Some("Bonjour")
         );
+    }
+
+    #[test]
+    fn replayed_cue_after_seek_back_is_not_killed() {
+        let media = MediaInfoHandle::new();
+        push_cue_event(&media, None, 1000, "one");
+        push_cue_event(&media, None, 3000, "");
+        push_cue_event(&media, None, 1000, "one");
+        assert_eq!(
+            media.cue_at(Duration::from_millis(2000)).as_deref(),
+            Some("one")
+        );
+        assert_eq!(media.cue_at(Duration::from_millis(3500)), None);
     }
 
     #[test]

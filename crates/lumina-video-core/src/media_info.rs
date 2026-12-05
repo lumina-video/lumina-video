@@ -127,7 +127,7 @@ impl MediaInfoHandle {
 
     pub fn end_cues_at(&self, stream: Option<&str>, at: Duration) {
         for cue in self.state().cues.iter_mut() {
-            if cue.start <= at && at < cue.end && cue.stream.as_deref() == stream {
+            if cue.start < at && at < cue.end && cue.stream.as_deref() == stream {
                 cue.end = at;
             }
         }
