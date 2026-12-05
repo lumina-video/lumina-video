@@ -219,13 +219,14 @@ impl MediaTracker {
             self.selection.audio = audio.first().map(|a| a.id.clone());
             self.selection.subtitle = None;
         }
+        let selected_audio = selected_audio_index(&audio, self.selection.audio.as_deref());
         self.media.update(|m| {
             m.audio_tracks = audio;
             m.subtitle_tracks = subs;
             if first {
-                m.selected_audio = Some(0);
                 m.selected_subtitle = None;
             }
+            m.selected_audio = selected_audio;
         });
     }
 
@@ -284,6 +285,11 @@ impl MediaTracker {
         self.apply_selection(pipeline);
         Ok(())
     }
+}
+
+pub fn selected_audio_index(audio: &[AudioTrack], selected_id: Option<&str>) -> Option<u32> {
+    let id = selected_id?;
+    audio.iter().find(|a| a.id == id).map(|a| a.index)
 }
 
 pub fn attach_text_sink(pipeline: &gst::Pipeline, media: MediaInfoHandle) {
@@ -358,7 +364,13 @@ pub fn attach_text_sink(pipeline: &gst::Pipeline, media: MediaInfoHandle) {
     });
 }
 
+pub const VARIANT_FETCH_DEADLINE: Duration = Duration::from_secs(5);
+
 pub fn fetch_variants(url: &str) -> Vec<crate::media_info::Variant> {
+    fetch_variants_within(url, VARIANT_FETCH_DEADLINE)
+}
+
+pub fn fetch_variants_within(url: &str, deadline: Duration) -> Vec<crate::media_info::Variant> {
     if !crate::media_info::is_adaptive_url(url) || !url.starts_with("http") {
         return Vec::new();
     }
@@ -368,10 +380,19 @@ pub fn fetch_variants(url: &str) -> Vec<crate::media_info::Variant> {
     else {
         return Vec::new();
     };
-    match runtime.block_on(crate::network::http_req(url)) {
-        Ok(resp) => crate::media_info::parse_variants(url, &String::from_utf8_lossy(&resp.bytes)),
-        Err(e) => {
+    let fetch = async {
+        tokio::time::timeout(deadline, crate::network::http_req(url)).await
+    };
+    match runtime.block_on(fetch) {
+        Ok(Ok(resp)) => {
+            crate::media_info::parse_variants(url, &String::from_utf8_lossy(&resp.bytes))
+        }
+        Ok(Err(e)) => {
             tracing::debug!("variant fetch failed: {e}");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("variant fetch timed out");
             Vec::new()
         }
     }
@@ -404,4 +425,52 @@ pub fn capture_adaptive_demux(pipeline: &gst::Pipeline, slot: Arc<Mutex<Option<g
             *slot.lock() = Some(element.clone());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(index: u32, id: &str) -> AudioTrack {
+        AudioTrack {
+            index,
+            id: id.into(),
+            language: None,
+            title: None,
+            codec: None,
+            channels: None,
+            sample_rate: None,
+            bitrate: None,
+            default: index == 0,
+        }
+    }
+
+    #[test]
+    fn selected_audio_follows_id_across_reorder() {
+        let first = [track(0, "a"), track(1, "b")];
+        assert_eq!(selected_audio_index(&first, Some("b")), Some(1));
+        let reordered = [track(0, "b"), track(1, "a")];
+        assert_eq!(selected_audio_index(&reordered, Some("b")), Some(0));
+        assert_eq!(selected_audio_index(&reordered, Some("gone")), None);
+        assert_eq!(selected_audio_index(&reordered, None), None);
+    }
+
+    #[test]
+    fn variant_fetch_gives_up_on_silent_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepter = std::thread::spawn(move || {
+            let held = listener.accept();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let variants = fetch_variants_within(
+            &format!("http://127.0.0.1:{port}/master.m3u8"),
+            Duration::from_millis(300),
+        );
+        assert!(variants.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = accepter.join();
+    }
 }
