@@ -153,10 +153,8 @@ impl MediaTracker {
             let caps = stream.caps();
             let language = tags
                 .as_ref()
-                .and_then(|t| tag_string::<gst::tags::LanguageCode>(t));
-            let title = tags
-                .as_ref()
-                .and_then(|t| tag_string::<gst::tags::Title>(t));
+                .and_then(tag_string::<gst::tags::LanguageCode>);
+            let title = tags.as_ref().and_then(tag_string::<gst::tags::Title>);
             if kind.contains(gst::StreamType::VIDEO) {
                 if first_video.is_none() {
                     first_video = Some(id.clone());
@@ -168,9 +166,7 @@ impl MediaTracker {
                     id: id.clone(),
                     language,
                     title,
-                    codec: tags
-                        .as_ref()
-                        .and_then(|t| tag_string::<gst::tags::AudioCodec>(t)),
+                    codec: tags.as_ref().and_then(tag_string::<gst::tags::AudioCodec>),
                     channels: caps.as_ref().and_then(|c| caps_u32(c, "channels")),
                     sample_rate: caps.as_ref().and_then(|c| caps_u32(c, "rate")),
                     bitrate: tags
@@ -197,7 +193,7 @@ impl MediaTracker {
                     title,
                     codec: tags
                         .as_ref()
-                        .and_then(|t| tag_string::<gst::tags::SubtitleCodec>(t)),
+                        .and_then(tag_string::<gst::tags::SubtitleCodec>),
                     kind: if bitmap {
                         SubtitleKind::Bitmap
                     } else {

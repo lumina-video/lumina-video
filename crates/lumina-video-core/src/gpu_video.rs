@@ -28,6 +28,14 @@ pub struct ColorParams {
     pub crop: [f32; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    pub mode: crate::media_info::AspectMode,
+    pub pixel_aspect: f32,
+    pub target_width: f32,
+    pub target_height: f32,
+}
+
 impl Default for ColorParams {
     fn default() -> Self {
         Self {
@@ -301,7 +309,7 @@ impl VideoRenderer {
         })
     }
 
-    fn from_planes(
+    fn with_planes(
         &self,
         device: &wgpu::Device,
         planes: [wgpu::Texture; 3],
@@ -351,7 +359,7 @@ impl VideoRenderer {
                 view_formats: &[],
             })
         });
-        self.from_planes(device, planes, width, height, format, false)
+        self.with_planes(device, planes, width, height, format, false)
     }
 
     fn upload_cpu(
@@ -521,7 +529,7 @@ impl VideoRenderer {
                 return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
             }
         };
-        Ok(self.from_planes(
+        Ok(self.with_planes(
             device,
             planes,
             surface.width,
@@ -537,11 +545,14 @@ impl VideoRenderer {
         pass: &mut wgpu::RenderPass<'_>,
         texture: &VideoTexture,
         color: ColorParams,
-        mode: crate::media_info::AspectMode,
-        pixel_aspect: f32,
-        target_width: f32,
-        target_height: f32,
+        placement: Placement,
     ) {
+        let Placement {
+            mode,
+            pixel_aspect,
+            target_width,
+            target_height,
+        } = placement;
         let (rect, crop) = crate::media_info::place_video(
             texture.width,
             texture.height,
