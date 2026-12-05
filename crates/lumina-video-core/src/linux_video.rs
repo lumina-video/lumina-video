@@ -1879,7 +1879,13 @@ impl ZeroCopyGStreamerDecoder {
 
         let pts = buffer
             .pts()
-            .map(|t| Duration::from_nanos(t.nseconds()))
+            .map(|t| {
+                let stream_time = sample
+                    .segment()
+                    .and_then(|s| s.downcast_ref::<gst::format::Time>())
+                    .and_then(|s| s.to_stream_time(t));
+                Duration::from_nanos(stream_time.unwrap_or(t).nseconds())
+            })
             .unwrap_or(self.position);
 
         // Try zero-copy path if in DMABuf mode
