@@ -518,12 +518,10 @@ fn process_decode_command<D: VideoDecoderBackend>(
                 tracing::warn!("Variant selection failed: {}", e);
             }
         }
-        DecodeCommand::SetSpeed(speed) => {
-            match decoder.set_speed(speed) {
-                Ok(()) => accepted_speed.store(speed.to_bits(), Ordering::Release),
-                Err(e) => tracing::warn!("Speed change failed: {}", e),
-            }
-        }
+        DecodeCommand::SetSpeed(speed) => match decoder.set_speed(speed) {
+            Ok(()) => accepted_speed.store(speed.to_bits(), Ordering::Release),
+            Err(e) => tracing::warn!("Speed change failed: {}", e),
+        },
     }
     CommandResult::Continue(None)
 }

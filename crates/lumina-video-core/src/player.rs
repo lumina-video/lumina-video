@@ -917,10 +917,8 @@ mod tests {
     fn with_decoder_keeps_media_info() {
         let info = MediaInfoHandle::new();
         info.update(|m| m.selected_audio = Some(3));
-        let player = CorePlayer::with_decoder(
-            "fake://",
-            Box::new(FakeDecoder::new(Some(info), None)),
-        );
+        let player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(Some(info), None)));
         assert_eq!(player.media_info().selected_audio, Some(3));
     }
 

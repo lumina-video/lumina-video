@@ -380,9 +380,7 @@ pub fn fetch_variants_within(url: &str, deadline: Duration) -> Vec<crate::media_
     else {
         return Vec::new();
     };
-    let fetch = async {
-        tokio::time::timeout(deadline, crate::network::http_req(url)).await
-    };
+    let fetch = async { tokio::time::timeout(deadline, crate::network::http_req(url)).await };
     match runtime.block_on(fetch) {
         Ok(Ok(resp)) => {
             crate::media_info::parse_variants(url, &String::from_utf8_lossy(&resp.bytes))
