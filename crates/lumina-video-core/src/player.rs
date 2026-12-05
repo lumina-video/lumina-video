@@ -138,13 +138,14 @@ impl CorePlayer {
         let audio_handle = AudioHandle::new();
         let scheduler = FrameScheduler::with_audio_handle(audio_handle.clone());
         let metadata = decoder.metadata().clone();
+        let media_info = decoder.media_info();
         let frame_queue = Arc::new(FrameQueue::with_default_capacity());
 
         let decode_thread = DecodeThread::new(decoder, Arc::clone(&frame_queue));
 
         Self {
             state: VideoState::Ready,
-            media_info: None,
+            media_info,
             speed: 1.0,
             metadata: Some(metadata),
             frame_queue,
@@ -599,6 +600,7 @@ impl CorePlayer {
     ///
     /// Returns `None` if no frame is ready. Updates internal position tracking.
     pub fn poll_frame(&mut self) -> Option<VideoFrame> {
+        self.sync_speed();
         let frame = self.scheduler.get_next_frame(&self.frame_queue);
         if let Some(ref f) = frame {
             match self.state {
@@ -639,6 +641,7 @@ impl CorePlayer {
 
     /// Syncs metadata from the decode thread (dynamic values like lazy macOS AVPlayer metadata).
     pub fn sync_metadata_from_decode_thread(&mut self) {
+        self.sync_speed();
         let Some(ref thread) = self.decode_thread else {
             return;
         };
@@ -770,10 +773,21 @@ impl CorePlayer {
     }
 
     pub fn set_speed(&mut self, speed: f32) {
+        if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+            return;
+        }
         if let Some(ref thread) = self.decode_thread {
             thread.set_speed(speed);
-            self.speed = speed;
-            self.scheduler.set_rate(speed);
+        }
+    }
+
+    pub fn sync_speed(&mut self) {
+        let Some(ref thread) = self.decode_thread else {
+            return;
+        };
+        let accepted = thread.accepted_speed();
+        if accepted != self.speed && self.scheduler.set_rate(accepted) {
+            self.speed = accepted;
         }
     }
 
@@ -814,5 +828,137 @@ impl CorePlayer {
 impl Drop for CorePlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_info::MediaInfoHandle;
+    use crate::video::{
+        CpuFrame, DecodedFrame, PixelFormat, Plane, VideoDecoderBackend, VideoError, VideoMetadata,
+    };
+    use std::time::Instant;
+
+    struct FakeDecoder {
+        metadata: VideoMetadata,
+        info: Option<MediaInfoHandle>,
+        max_speed: Option<f32>,
+    }
+
+    impl FakeDecoder {
+        fn new(info: Option<MediaInfoHandle>, max_speed: Option<f32>) -> Self {
+            Self {
+                metadata: VideoMetadata {
+                    width: 10,
+                    height: 10,
+                    duration: Some(Duration::from_secs(10)),
+                    frame_rate: 25.0,
+                    codec: "fake".into(),
+                    pixel_aspect_ratio: 1.0,
+                    start_time: None,
+                },
+                info,
+                max_speed,
+            }
+        }
+    }
+
+    impl VideoDecoderBackend for FakeDecoder {
+        fn open(_url: &str) -> Result<Self, VideoError> {
+            Ok(Self::new(None, None))
+        }
+
+        fn decode_next(&mut self) -> Result<Option<crate::video::VideoFrame>, VideoError> {
+            let plane = Plane {
+                data: vec![128; 100],
+                stride: 10,
+            };
+            let cpu = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
+            Ok(Some(crate::video::VideoFrame::new(
+                Duration::ZERO,
+                DecodedFrame::Cpu(cpu),
+            )))
+        }
+
+        fn seek(&mut self, _position: Duration) -> Result<(), VideoError> {
+            Ok(())
+        }
+
+        fn metadata(&self) -> &VideoMetadata {
+            &self.metadata
+        }
+
+        fn media_info(&self) -> Option<MediaInfoHandle> {
+            self.info.clone()
+        }
+
+        fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
+            match self.max_speed {
+                Some(max) if speed <= max => Ok(()),
+                _ => Err(VideoError::Generic("rejected".into())),
+            }
+        }
+    }
+
+    fn settle(player: &mut CorePlayer, want: f32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            player.sync_speed();
+            if player.speed() == want {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn with_decoder_keeps_media_info() {
+        let info = MediaInfoHandle::new();
+        info.update(|m| m.selected_audio = Some(3));
+        let player = CorePlayer::with_decoder(
+            "fake://",
+            Box::new(FakeDecoder::new(Some(info), None)),
+        );
+        assert_eq!(player.media_info().selected_audio, Some(3));
+    }
+
+    #[test]
+    fn set_speed_applies_only_after_decoder_accepts() {
+        let mut player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(None, Some(2.0))));
+        player.set_speed(2.0);
+        assert!(settle(&mut player, 2.0));
+        assert_eq!(player.scheduler().rate(), 2.0);
+
+        player.set_speed(3.0);
+        std::thread::sleep(Duration::from_millis(500));
+        player.sync_speed();
+        assert_eq!(player.speed(), 2.0);
+        assert_eq!(player.scheduler().rate(), 2.0);
+    }
+
+    #[test]
+    fn set_speed_without_backend_support_keeps_rate() {
+        let mut player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(None, None)));
+        player.set_speed(2.0);
+        std::thread::sleep(Duration::from_millis(500));
+        player.sync_speed();
+        assert_eq!(player.speed(), 1.0);
+        assert_eq!(player.scheduler().rate(), 1.0);
+    }
+
+    #[test]
+    fn set_speed_rejects_invalid_requests() {
+        let mut player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(None, Some(10.0))));
+        player.set_speed(f32::NAN);
+        player.set_speed(5.0);
+        std::thread::sleep(Duration::from_millis(500));
+        player.sync_speed();
+        assert_eq!(player.speed(), 1.0);
+        assert_eq!(player.scheduler().rate(), 1.0);
     }
 }

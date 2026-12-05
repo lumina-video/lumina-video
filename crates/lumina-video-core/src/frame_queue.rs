@@ -4,7 +4,7 @@
 //! enabling smooth playback by decoupling decoding from rendering.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -289,6 +289,7 @@ pub struct DecodeThread {
     frame_rate: Arc<Mutex<Option<f32>>>,
     /// Shared buffering percentage (0-100, updated by decode thread)
     buffering_percent: Arc<std::sync::atomic::AtomicI32>,
+    accepted_speed: Arc<AtomicU32>,
 }
 
 impl DecodeThread {
@@ -329,9 +330,13 @@ impl DecodeThread {
         let fps = Arc::clone(&frame_rate);
         let buf = Arc::clone(&buffering_percent);
         let audio = audio_handle.clone();
+        let accepted_speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let speed_ack = Arc::clone(&accepted_speed);
 
         let handle = thread::spawn(move || {
-            decode_loop(decoder, queue, command_rx, stop, dur, dims, fps, buf, audio);
+            decode_loop(
+                decoder, queue, command_rx, stop, dur, dims, fps, buf, audio, speed_ack,
+            );
         });
 
         Self {
@@ -343,6 +348,7 @@ impl DecodeThread {
             dimensions,
             frame_rate,
             buffering_percent,
+            accepted_speed,
         }
     }
 
@@ -403,6 +409,10 @@ impl DecodeThread {
         let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
     }
 
+    pub fn accepted_speed(&self) -> f32 {
+        f32::from_bits(self.accepted_speed.load(Ordering::Acquire))
+    }
+
     /// Returns a reference to the frame queue.
     pub fn frame_queue(&self) -> &Arc<FrameQueue> {
         &self.frame_queue
@@ -455,6 +465,7 @@ fn process_decode_command<D: VideoDecoderBackend>(
     cmd: DecodeCommand,
     decoder: &mut D,
     frame_queue: &FrameQueue,
+    accepted_speed: &AtomicU32,
 ) -> CommandResult {
     match cmd {
         DecodeCommand::Stop => return CommandResult::Stop,
@@ -508,8 +519,9 @@ fn process_decode_command<D: VideoDecoderBackend>(
             }
         }
         DecodeCommand::SetSpeed(speed) => {
-            if let Err(e) = decoder.set_speed(speed) {
-                tracing::warn!("Speed change failed: {}", e);
+            match decoder.set_speed(speed) {
+                Ok(()) => accepted_speed.store(speed.to_bits(), Ordering::Release),
+                Err(e) => tracing::warn!("Speed change failed: {}", e),
             }
         }
     }
@@ -528,6 +540,7 @@ fn decode_loop<D: VideoDecoderBackend>(
     shared_frame_rate: Arc<Mutex<Option<f32>>>,
     shared_buffering: Arc<std::sync::atomic::AtomicI32>,
     audio_handle: Option<AudioHandle>,
+    accepted_speed: Arc<AtomicU32>,
 ) {
     let mut playing = false;
     let mut last_metadata_check = std::time::Instant::now();
@@ -667,7 +680,7 @@ fn decode_loop<D: VideoDecoderBackend>(
 
         // Process commands (non-blocking)
         while let Ok(cmd) = command_rx.try_recv() {
-            match process_decode_command(cmd, &mut decoder, &frame_queue) {
+            match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
@@ -712,7 +725,7 @@ fn decode_loop<D: VideoDecoderBackend>(
                 Ok(cmd) => cmd,
                 Err(_) => continue,
             };
-            match process_decode_command(cmd, &mut decoder, &frame_queue) {
+            match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
@@ -1278,13 +1291,17 @@ impl FrameScheduler {
         }
     }
 
-    pub fn set_rate(&mut self, rate: f32) {
+    pub fn set_rate(&mut self, rate: f32) -> bool {
+        if !rate.is_finite() {
+            return false;
+        }
         let rate = rate.clamp(0.25, 4.0);
         if let Some(start) = self.playback_start_time {
             self.playback_start_position += self.scaled(start.elapsed());
             self.playback_start_time = Some(std::time::Instant::now());
         }
         self.rate = rate;
+        true
     }
 
     pub fn rate(&self) -> f32 {
@@ -2767,6 +2784,18 @@ mod tests {
         };
         let cpu_frame = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
         VideoFrame::new(pts, DecodedFrame::Cpu(cpu_frame))
+    }
+
+    #[test]
+    fn set_rate_rejects_non_finite() {
+        let mut s = FrameScheduler::new();
+        assert!(s.set_rate(2.0));
+        assert!(!s.set_rate(f32::NAN));
+        assert!(!s.set_rate(f32::INFINITY));
+        assert!(!s.set_rate(f32::NEG_INFINITY));
+        assert_eq!(s.rate(), 2.0);
+        s.start();
+        let _ = s.position();
     }
 
     #[test]

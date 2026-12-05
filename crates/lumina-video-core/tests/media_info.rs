@@ -139,7 +139,10 @@ fn speed_change_is_reported_and_scales_clock() {
     player.play_with_muted(true);
     wait_for("first frame", || player.poll_frame());
     player.set_speed(2.0);
-    assert_eq!(player.speed(), 2.0);
+    wait_for("speed accepted", || {
+        player.poll_frame();
+        (player.speed() == 2.0).then_some(())
+    });
     wait_for("speed in info", || {
         player.poll_frame();
         ((player.media_info().speed - 2.0).abs() < f32::EPSILON).then_some(())
