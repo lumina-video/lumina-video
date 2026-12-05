@@ -77,6 +77,14 @@ pub mod windows_video;
 ))]
 pub mod zero_copy;
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+pub mod gpu_video;
+
 // === Vendored runtime (Linux only) ===
 
 #[cfg(all(target_os = "linux", feature = "vendored-runtime"))]
