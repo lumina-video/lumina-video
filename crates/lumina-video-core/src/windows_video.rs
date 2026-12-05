@@ -140,39 +140,38 @@ fn get_mf_guard(debug: bool) -> Result<Arc<MfGuard>, VideoError> {
 /// CoInitializeEx is called when the guard is created.
 /// CoUninitialize is called when the guard is dropped.
 struct ComGuard {
-    /// Debug flag for logging.
+    cookie: CO_MTA_USAGE_COOKIE,
     debug: bool,
 }
 
 impl ComGuard {
-    /// Creates a new COM guard, calling CoInitializeEx.
     fn new(debug: bool) -> Result<Self, VideoError> {
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).map_err(|e| {
+        let cookie = unsafe {
+            CoIncrementMTAUsage().map_err(|e| {
                 VideoError::DecoderInit(format!("COM initialization failed: {}", e))
-            })?;
-        }
+            })?
+        };
         if debug {
-            debug!("COM initialized for this thread");
+            debug!("COM multithreaded apartment usage taken");
         }
-        Ok(Self { debug })
+        Ok(Self { cookie, debug })
     }
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
         unsafe {
-            CoUninitialize();
+            let _ = CoDecrementMTAUsage(self.cookie);
         }
         if self.debug {
-            debug!("COM uninitialized for this thread");
+            debug!("COM multithreaded apartment usage released");
         }
     }
 }
 use windows::{
     core::{Interface, HSTRING, PCWSTR},
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{HANDLE, HMODULE},
         Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
         Graphics::Direct3D11::{
             D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
@@ -229,7 +228,9 @@ use windows::{
         },
         Security::SECURITY_ATTRIBUTES,
         System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT},
-        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+        System::Com::{
+            CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE,
+        },
     },
 };
 
@@ -439,7 +440,7 @@ impl WindowsVideoDecoder {
             D3D11CreateDevice(
                 None, // Default adapter
                 D3D_DRIVER_TYPE_HARDWARE,
-                None, // No software rasterizer
+                HMODULE::default(),
                 flags,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
@@ -474,11 +475,15 @@ impl WindowsVideoDecoder {
         }
 
         let mut reset_token: u32 = 0;
-        let manager: IMFDXGIDeviceManager = unsafe {
-            MFCreateDXGIDeviceManager(&mut reset_token).map_err(|e| {
+        let mut manager_slot: Option<IMFDXGIDeviceManager> = None;
+        unsafe {
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager_slot).map_err(|e| {
                 VideoError::DecoderInit(format!("MFCreateDXGIDeviceManager failed: {}", e))
-            })?
-        };
+            })?;
+        }
+        let manager = manager_slot.ok_or_else(|| {
+            VideoError::DecoderInit("MFCreateDXGIDeviceManager returned null".to_string())
+        })?;
 
         unsafe {
             manager
@@ -506,10 +511,14 @@ impl WindowsVideoDecoder {
         }
 
         // Create attributes for source reader
-        let attributes: IMFAttributes = unsafe {
-            MFCreateAttributes(4)
-                .map_err(|e| VideoError::DecoderInit(format!("MFCreateAttributes failed: {}", e)))?
-        };
+        let mut attributes_slot: Option<IMFAttributes> = None;
+        unsafe {
+            MFCreateAttributes(&mut attributes_slot, 4)
+                .map_err(|e| VideoError::DecoderInit(format!("MFCreateAttributes failed: {}", e)))?;
+        }
+        let attributes = attributes_slot.ok_or_else(|| {
+            VideoError::DecoderInit("MFCreateAttributes returned null".to_string())
+        })?;
 
         // Enable hardware transforms
         unsafe {
@@ -576,12 +585,7 @@ impl WindowsVideoDecoder {
                 .map_err(|e| VideoError::DecoderInit(format!("GetNativeMediaType failed: {}", e)))?
         };
 
-        let mut frame_size: u64 = 0;
-        unsafe {
-            native_type
-                .GetUINT64(&MF_MT_FRAME_SIZE, &mut frame_size)
-                .ok();
-        }
+        let frame_size: u64 = unsafe { native_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
 
         // Try NV12 first (native HW decoder format)
         if Self::try_set_output_format(reader, &MFVideoFormat_NV12, frame_size, debug_logging) {
@@ -681,22 +685,12 @@ impl WindowsVideoDecoder {
         };
 
         // Extract frame size
-        let mut frame_size: u64 = 0;
-        unsafe {
-            media_type
-                .GetUINT64(&MF_MT_FRAME_SIZE, &mut frame_size)
-                .ok();
-        }
+        let frame_size: u64 = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0) };
         let width = (frame_size >> 32) as u32;
         let height = (frame_size & 0xFFFFFFFF) as u32;
 
         // Extract frame rate
-        let mut frame_rate: u64 = 0;
-        unsafe {
-            media_type
-                .GetUINT64(&MF_MT_FRAME_RATE, &mut frame_rate)
-                .ok();
-        }
+        let frame_rate: u64 = unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0) };
         let fps_num = (frame_rate >> 32) as f32;
         let fps_den = (frame_rate & 0xFFFFFFFF) as f32;
         let frame_rate = if fps_den > 0.0 {
@@ -706,12 +700,11 @@ impl WindowsVideoDecoder {
         };
 
         // Extract pixel aspect ratio
-        let mut par: u64 = 0;
-        unsafe {
+        let par: u64 = unsafe {
             media_type
-                .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, &mut par)
-                .ok();
-        }
+                .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
+                .unwrap_or(0)
+        };
         let par_num = (par >> 32) as f32;
         let par_den = (par & 0xFFFFFFFF) as f32;
         let pixel_aspect_ratio = if par_den > 0.0 {
@@ -730,6 +723,7 @@ impl WindowsVideoDecoder {
             frame_rate,
             codec: "h264".to_string(), // TODO: Extract actual codec
             pixel_aspect_ratio,
+            start_time: None,
         };
 
         if debug_logging {
@@ -747,18 +741,11 @@ impl WindowsVideoDecoder {
         // MF_PD_DURATION GUID: {6C990D33-BB8E-477A-8598-0D5D96FCD88A}
         let mf_pd_duration = windows::core::GUID::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
 
-        let mut var = PROPVARIANT::default();
         unsafe {
-            // Use GetPresentationAttribute with MF_SOURCE_READER_MEDIASOURCE to get duration
-            if reader
-                .GetPresentationAttribute(
-                    MF_SOURCE_READER_MEDIASOURCE.0 as u32,
-                    &mf_pd_duration,
-                    &mut var,
-                )
-                .is_ok()
-            {
-                // Duration is stored as a 64-bit value in 100-nanosecond units
+            if let Ok(mut var) = reader.GetPresentationAttribute(
+                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                &mf_pd_duration,
+            ) {
                 let duration_100ns = var.Anonymous.Anonymous.Anonymous.hVal.max(0) as u64;
                 let _ = PropVariantClear(&mut var);
                 return Some(Duration::from_nanos(duration_100ns * 100));
@@ -788,7 +775,7 @@ impl WindowsVideoDecoder {
         }
 
         // Check for end of stream (use imported constant)
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             self.eof.store(true, Ordering::SeqCst);
             if self.debug_logging {
                 debug!("End of stream reached");
@@ -797,7 +784,7 @@ impl WindowsVideoDecoder {
         }
 
         // Check for stream tick (no data yet) (use imported constant)
-        if flags & MF_SOURCE_READERF_STREAMTICK.0 != 0 {
+        if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
             if self.debug_logging {
                 debug!("Stream tick, no frame yet");
             }
@@ -805,7 +792,7 @@ impl WindowsVideoDecoder {
         }
 
         // Check for media type change (HLS/adaptive streams may change resolution)
-        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 {
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
             if self.debug_logging {
                 info!("Media type changed, reconfiguring decoder");
             }
@@ -908,15 +895,12 @@ impl WindowsVideoDecoder {
         // Get the D3D11 texture and subresource index from DXGI buffer
         let (texture, subresource_index): (ID3D11Texture2D, u32) = unsafe {
             let mut resource: Option<ID3D11Texture2D> = None;
-            let mut subresource: u32 = 0;
             dxgi_buffer
                 .GetResource(&ID3D11Texture2D::IID, &mut resource as *mut _ as *mut _)
                 .map_err(|e| VideoError::DecodeFailed(format!("GetResource failed: {}", e)))?;
-            dxgi_buffer
-                .GetSubresourceIndex(&mut subresource)
-                .map_err(|e| {
-                    VideoError::DecodeFailed(format!("GetSubresourceIndex failed: {}", e))
-                })?;
+            let subresource = dxgi_buffer.GetSubresourceIndex().map_err(|e| {
+                VideoError::DecodeFailed(format!("GetSubresourceIndex failed: {}", e))
+            })?;
 
             let tex = resource.ok_or_else(|| {
                 VideoError::DecodeFailed("DXGI buffer resource is null".to_string())
@@ -1274,9 +1258,9 @@ impl WindowsVideoDecoder {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_STAGING,
-            BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_FLAG(0),
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ,
-            MiscFlags: windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_FLAG(0),
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
         };
 
         let staging: ID3D11Texture2D = unsafe {
@@ -1598,64 +1582,52 @@ impl WindowsVideoDecoder {
 
         // Read all required audio attributes
         let sample_rate = unsafe {
-            let mut val: u32 = 0;
             resolved_type
-                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, &mut val)
+                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
                 .map_err(|e| {
                     VideoError::DecoderInit(format!("Failed to get sample rate: {}", e))
-                })?;
-            val
+                })?
         };
 
         let channels = unsafe {
-            let mut val: u32 = 0;
             resolved_type
-                .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, &mut val)
+                .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
                 .map_err(|e| {
                     VideoError::DecoderInit(format!("Failed to get channel count: {}", e))
-                })?;
-            val as u16
+                })? as u16
         };
 
         let bits_per_sample = unsafe {
-            let mut val: u32 = 0;
             resolved_type
-                .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, &mut val)
+                .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
                 .map_err(|e| {
                     VideoError::DecoderInit(format!("Failed to get bits per sample: {}", e))
-                })?;
-            val as u16
+                })? as u16
         };
 
         let block_align = unsafe {
-            let mut val: u32 = 0;
             resolved_type
-                .GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, &mut val)
+                .GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)
                 .map_err(|e| {
                     VideoError::DecoderInit(format!("Failed to get block alignment: {}", e))
-                })?;
-            val as u16
+                })? as u16
         };
 
         let avg_bytes_per_sec = unsafe {
-            let mut val: u32 = 0;
             resolved_type
-                .GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &mut val)
+                .GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
                 .map_err(|e| {
                     VideoError::DecoderInit(format!("Failed to get avg bytes per sec: {}", e))
-                })?;
-            val
+                })?
         };
 
         // Check if the resolved format is float (MFAudioFormat_Float) vs integer PCM.
         // We request PCM, but check the resolved type to be defensive.
         let is_float = unsafe {
-            let mut subtype = windows::core::GUID::default();
-            if resolved_type.GetGUID(&MF_MT_SUBTYPE, &mut subtype).is_ok() {
-                subtype == MFAudioFormat_Float
-            } else {
-                false
-            }
+            resolved_type
+                .GetGUID(&MF_MT_SUBTYPE)
+                .map(|subtype| subtype == MFAudioFormat_Float)
+                .unwrap_or(false)
         };
 
         let format = AudioFormatInfo {
@@ -1720,7 +1692,7 @@ impl WindowsVideoDecoder {
         }
 
         // Handle MF reader flags
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             self.audio_eof.store(true, Ordering::SeqCst);
             if self.debug_logging {
                 debug!("Audio end of stream reached");
@@ -1728,19 +1700,19 @@ impl WindowsVideoDecoder {
             return Ok(None);
         }
 
-        if flags & MF_SOURCE_READERF_STREAMTICK.0 != 0 {
+        if flags & MF_SOURCE_READERF_STREAMTICK.0 as u32 != 0 {
             if self.debug_logging {
                 debug!("Audio stream tick (gap in stream)");
             }
             return Ok(None);
         }
 
-        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 != 0 {
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
             warn!("Audio media type changed mid-stream");
             // Could re-read format here, but for now just log
         }
 
-        if flags & MF_SOURCE_READERF_NEWSTREAM.0 != 0 {
+        if flags & MF_SOURCE_READERF_NEWSTREAM.0 as u32 != 0 {
             if self.debug_logging {
                 info!("New audio stream detected");
             }
@@ -2006,7 +1978,7 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
         }
 
         // Convert Duration to 100ns units for Media Foundation
-        let position_100ns = position.as_nanos() as i64 / 100;
+        let position_100ns = (position.as_nanos() / 100) as i64;
 
         // Create PROPVARIANT for seek position.
         // Media Foundation expects VT_I8 (64-bit signed integer) in 100ns units.
@@ -2016,16 +1988,12 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
         //
         // We use default() for safe initialization, then set fields explicitly
         // to avoid UB from uninitialized union fields.
-        let mut prop_variant =
-            windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
+        let mut prop_variant = PROPVARIANT::default();
 
         unsafe {
-            // Access the inner union fields through the Anonymous chain.
-            // This is the documented structure of PROPVARIANT:
-            // PROPVARIANT { Anonymous: PROPVARIANT_0 { Anonymous: PROPVARIANT_0_0 { vt, ..., Anonymous: PROPVARIANT_0_0_0 { hVal, ... } } } }
-            prop_variant.Anonymous.Anonymous.vt = windows::Win32::System::Variant::VT_I8;
-            // hVal is the LARGE_INTEGER field for VT_I8, which is equivalent to i64
-            prop_variant.Anonymous.Anonymous.Anonymous.hVal = position_100ns;
+            let inner = &mut *prop_variant.Anonymous.Anonymous;
+            inner.vt = windows::Win32::System::Variant::VT_I8;
+            inner.Anonymous.hVal = position_100ns;
         }
 
         unsafe {
@@ -2061,11 +2029,6 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
 
     fn hw_accel_type(&self) -> HwAccelType {
         self.hw_accel
-    }
-
-    /// Windows Media Foundation handles audio internally with its own A/V sync.
-    fn handles_audio_internally(&self) -> bool {
-        true
     }
 }
 
@@ -2116,9 +2079,11 @@ impl Drop for WindowsVideoDecoder {
     }
 }
 
-// Note: WindowsVideoDecoder is NOT Send because COM objects are thread-affine.
-// The decoder must be created and used on the same thread (the decode thread).
-// Use DecodeThread::new_from_factory to ensure proper thread confinement.
+// SAFETY: every COM object held is created under the process wide multithreaded
+// apartment (ComGuard holds an MTA usage cookie), so the interfaces are
+// free threaded. The decoder is moved once from the init thread to the decode
+// thread and only ever used by one thread at a time.
+unsafe impl Send for WindowsVideoDecoder {}
 
 #[cfg(test)]
 mod tests {
