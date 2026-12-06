@@ -49,6 +49,7 @@ wgpu = { version = "30" }
 # macOS native AVFoundation/VideoToolbox decoder + zero-copy
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
+dispatch2 = "0.3"
 cpal = { workspace = true }
 ffmpeg-next = { workspace = true }
 objc2-io-surface = { version = "0.3" }
@@ -113,6 +114,11 @@ tokio = { workspace = true }
 default = []
 vendored-runtime = []
 windows-native-video = ["windows", "rodio"]
+
+[[test]]
+name = "macos_media_info"
+path = "tests/macos_media_info/main.rs"
+harness = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-clippy\"))"] }
