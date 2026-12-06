@@ -1,7 +1,4 @@
-#![cfg(target_os = "macos")]
-
-mod common;
-
+use super::common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -163,10 +160,29 @@ fn build_hls(dir: &Path) -> bool {
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=6"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6"])
-        .args(["-filter_complex", "[0:v]split=2[a][b];[b]scale=320:180[small]"])
-        .args(["-map", "[a]", "-map", "[small]", "-map", "1:a", "-map", "1:a"])
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-sc_threshold", "0"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+        ])
+        .args([
+            "-filter_complex",
+            "[0:v]split=2[a][b];[b]scale=320:180[small]",
+        ])
+        .args([
+            "-map", "[a]", "-map", "[small]", "-map", "1:a", "-map", "1:a",
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "25",
+            "-sc_threshold",
+            "0",
+        ])
         .args(["-b:v:0", "1500k", "-b:v:1", "400k", "-c:a", "aac"])
         .args(["-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod"])
         .args(["-hls_segment_type", "fmp4"])
@@ -275,7 +291,7 @@ fn plain_file_has_no_variants(mov: &Path) {
 
 type Case = (&'static str, Box<dyn Fn()>);
 
-fn main() {
+pub fn main() {
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
         return;

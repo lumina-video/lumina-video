@@ -5,14 +5,16 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
 use objc2_av_foundation::{
-    AVAsset, AVMediaCharacteristicContainsOnlyForcedSubtitles,
-    AVMediaCharacteristicDescribesMusicAndSoundForAccessibility, AVMediaCharacteristicAudible,
-    AVMediaCharacteristicLegible, AVMediaCharacteristicTranscribesSpokenDialogForAccessibility,
-    AVMediaSelectionGroup, AVMediaSelectionOption, AVMediaTypeAudio, AVMetadataCommonKeyTitle,
-    AVPlayerItem, AVPlayerItemLegibleOutput, AVPlayerItemLegibleOutputPushDelegate,
+    AVAsset, AVMediaCharacteristicAudible, AVMediaCharacteristicContainsOnlyForcedSubtitles,
+    AVMediaCharacteristicDescribesMusicAndSoundForAccessibility, AVMediaCharacteristicLegible,
+    AVMediaCharacteristicTranscribesSpokenDialogForAccessibility, AVMediaSelectionGroup,
+    AVMediaSelectionOption, AVMediaTypeAudio, AVMetadataCommonKeyTitle, AVPlayerItem,
+    AVPlayerItemLegibleOutput, AVPlayerItemLegibleOutputPushDelegate,
     AVPlayerItemOutputPushDelegate,
 };
-use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMFormatDescription, CMTime};
+use objc2_core_media::{
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMFormatDescription, CMTime,
+};
 use objc2_foundation::{NSArray, NSAttributedString, NSLocale, NSObject, NSObjectProtocol};
 
 use crate::media_info::{
@@ -117,7 +119,9 @@ impl Group {
         let group = unsafe { asset.mediaSelectionGroupForMediaCharacteristic(characteristic) }?;
         let all = unsafe { group.options() }.to_vec();
         let forced = |o: &AVMediaSelectionOption| {
-            has_characteristic(o, unsafe { AVMediaCharacteristicContainsOnlyForcedSubtitles })
+            has_characteristic(o, unsafe {
+                AVMediaCharacteristicContainsOnlyForcedSubtitles
+            })
         };
         let options = all
             .iter()
@@ -218,10 +222,13 @@ fn audio_details(asset: &AVAsset) -> Vec<AudioDetails> {
             if let Some(first) = descriptions.firstObject() {
                 let description =
                     unsafe { &*(Retained::as_ptr(&first) as *const CMFormatDescription) };
-                let asbd = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(description) };
+                let asbd =
+                    unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(description) };
                 if let Some(asbd) = unsafe { asbd.as_ref() } {
-                    details.channels = (asbd.mChannelsPerFrame > 0).then_some(asbd.mChannelsPerFrame);
-                    details.sample_rate = (asbd.mSampleRate > 0.0).then_some(asbd.mSampleRate as u32);
+                    details.channels =
+                        (asbd.mChannelsPerFrame > 0).then_some(asbd.mChannelsPerFrame);
+                    details.sample_rate =
+                        (asbd.mSampleRate > 0.0).then_some(asbd.mSampleRate as u32);
                 }
             }
             details
@@ -236,7 +243,8 @@ fn load_chapters(asset: &AVAsset) -> Vec<Chapter> {
     };
     let preferred = NSLocale::preferredLanguages();
     #[allow(deprecated)]
-    let mut groups = unsafe { asset.chapterMetadataGroupsBestMatchingPreferredLanguages(&preferred) };
+    let mut groups =
+        unsafe { asset.chapterMetadataGroupsBestMatchingPreferredLanguages(&preferred) };
     if groups.is_empty() {
         #[allow(deprecated)]
         {
@@ -377,20 +385,20 @@ impl AppleMediaTracker {
                         SubtitleKind::Text
                     },
                     forced: title_forced
-                        || has_characteristic(
-                            option,
-                            unsafe { AVMediaCharacteristicContainsOnlyForcedSubtitles },
-                        ),
+                        || has_characteristic(option, unsafe {
+                            AVMediaCharacteristicContainsOnlyForcedSubtitles
+                        }),
                     sdh: title_sdh
-                        || has_characteristic(
-                            option,
-                            unsafe { AVMediaCharacteristicTranscribesSpokenDialogForAccessibility },
-                        )
-                        || has_characteristic(
-                            option,
-                            unsafe { AVMediaCharacteristicDescribesMusicAndSoundForAccessibility },
-                        ),
-                    default: default.as_ref().map(|o| o.isEqual(Some(option))).unwrap_or(false),
+                        || has_characteristic(option, unsafe {
+                            AVMediaCharacteristicTranscribesSpokenDialogForAccessibility
+                        })
+                        || has_characteristic(option, unsafe {
+                            AVMediaCharacteristicDescribesMusicAndSoundForAccessibility
+                        }),
+                    default: default
+                        .as_ref()
+                        .map(|o| o.isEqual(Some(option)))
+                        .unwrap_or(false),
                 }
             })
             .collect()

@@ -43,8 +43,18 @@ pub fn rich_mp4(dir: &Path) -> PathBuf {
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "lavfi", "-i", "testsrc=s=320x240:r=25:d=8"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=8"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=8",
+        ])
         .arg("-i")
         .arg(&srt_en)
         .arg("-i")
@@ -57,10 +67,30 @@ pub fn rich_mp4(dir: &Path) -> PathBuf {
         .args(["-map_metadata", "5", "-map_chapters", "5"])
         .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "10"])
         .args(["-c:a", "aac", "-c:s", "mov_text"])
-        .args(["-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=English Stereo"])
-        .args(["-metadata:s:a:1", "language=fra", "-metadata:s:a:1", "title=Francais"])
-        .args(["-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English"])
-        .args(["-metadata:s:s:1", "language=fra", "-metadata:s:s:1", "title=Francais Forced"])
+        .args([
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:0",
+            "title=English Stereo",
+        ])
+        .args([
+            "-metadata:s:a:1",
+            "language=fra",
+            "-metadata:s:a:1",
+            "title=Francais",
+        ])
+        .args([
+            "-metadata:s:s:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "title=English",
+        ])
+        .args([
+            "-metadata:s:s:1",
+            "language=fra",
+            "-metadata:s:s:1",
+            "title=Francais Forced",
+        ])
         .args(["-disposition:a:0", "default", "-disposition:s:1", "forced"])
         .arg(&out)
         .status()

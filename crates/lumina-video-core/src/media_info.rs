@@ -614,7 +614,10 @@ mod tests {
         h.push_cue(cue(1, 9, "one", "a"));
         h.push_cue(cue(1, 9, "other", "b"));
         h.end_cues_at(Duration::from_secs(3), Some("a"));
-        assert_eq!(h.cue_at(Duration::from_secs(2)).as_deref(), Some("one\nother"));
+        assert_eq!(
+            h.cue_at(Duration::from_secs(2)).as_deref(),
+            Some("one\nother")
+        );
         assert_eq!(h.cue_at(Duration::from_secs(4)).as_deref(), Some("other"));
         h.end_cues_at(Duration::from_secs(1), Some("b"));
         assert_eq!(h.cue_at(Duration::from_secs(4)).as_deref(), Some("other"));

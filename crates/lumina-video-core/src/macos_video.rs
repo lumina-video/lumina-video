@@ -1578,7 +1578,9 @@ impl VideoDecoderBackend for MacOSVideoDecoder {
     }
 
     fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
-        self.tracker.lock().select_subtitle(&self.player_item, index)?;
+        self.tracker
+            .lock()
+            .select_subtitle(&self.player_item, index)?;
         if index.is_some() {
             let position = self.current_time().unwrap_or(Duration::ZERO);
             self.seek(position)?;

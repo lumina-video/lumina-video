@@ -32,7 +32,7 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 | HLS variants listed, quality cap | Verified on the Mac (master playlist on loopback; the cap is `preferredPeakBitRate` and `preferredMaximumResolution`, playback at the cap was not measured) | Compiles only |
 | Speed 0.25 to 4, kept across seek and pause | Verified on the Mac | Compiles only |
 
-Image based subtitles are listed as bitmap and are not selectable. The macOS checks live in `crates/lumina-video-core/tests/macos_media_info.rs` and need `ffmpeg` on the machine. No iOS simulator run has been done for this feature.
+Image based subtitles are listed as bitmap and are not selectable. The macOS checks live in `crates/lumina-video-core/tests/macos_media_info/` and need `ffmpeg` on the machine. No iOS simulator run has been done for this feature.
 
 ## Windows
 

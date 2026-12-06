@@ -117,7 +117,7 @@ windows-native-video = ["windows", "rodio"]
 
 [[test]]
 name = "macos_media_info"
-path = "tests/macos_media_info.rs"
+path = "tests/macos_media_info/main.rs"
 harness = false
 
 [lints.rust]
