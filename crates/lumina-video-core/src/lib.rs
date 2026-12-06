@@ -44,6 +44,8 @@ pub mod triple_buffer;
 // === Platform decoders ===
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod apple_media;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod audio_decoder;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos_video;
