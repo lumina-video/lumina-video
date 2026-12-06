@@ -45,22 +45,28 @@ fn hardware_av1_available() -> bool {
 }
 
 pub fn open_matroska_video(url: &str) -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
-    let ids = video_codec_ids(url)?;
-    let Some(first) = ids.first() else {
-        return Err(VideoError::UnsupportedFormat(
-            "no video track in container".into(),
-        ));
-    };
-    if HARDWARE_CODECS.contains(&first.as_str()) {
+    let file = mkv::open(url).map_err(|e| VideoError::OpenFailed(e.0))?;
+    let first = file
+        .tracks()
+        .iter()
+        .find(|t| t.track_type() == TrackType::Video)
+        .map(|t| t.codec_id().to_string())
+        .ok_or_else(|| VideoError::UnsupportedFormat("no video track in container".into()))?;
+    let first = first.as_str();
+    if HARDWARE_CODECS.contains(&first) {
         #[cfg(target_os = "macos")]
-        return Ok(Box::new(crate::mkv_video::MkvVideoDecoder::new(url)?));
+        return Ok(Box::new(crate::mkv_video::MkvVideoDecoder::from_file(
+            file,
+        )?));
     }
     if first == "V_AV1" {
         #[cfg(target_os = "macos")]
         if hardware_av1_available() {
-            return Ok(Box::new(crate::mkv_video::MkvVideoDecoder::new(url)?));
+            return Ok(Box::new(crate::mkv_video::MkvVideoDecoder::from_file(
+                file,
+            )?));
         }
-        return Ok(Box::new(crate::av1_video::Av1Decoder::new(url)?));
+        return Ok(Box::new(crate::av1_video::Av1Decoder::from_file(file)?));
     }
     Err(unsupported_codec_error(first))
 }

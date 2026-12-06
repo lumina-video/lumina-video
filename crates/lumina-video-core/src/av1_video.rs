@@ -39,6 +39,10 @@ unsafe impl Send for Av1Decoder {}
 impl Av1Decoder {
     pub fn new(url: &str) -> Result<Self, VideoError> {
         let file = mkv::open(url).map_err(|e| VideoError::DecoderInit(e.0))?;
+        Self::from_file(file)
+    }
+
+    pub fn from_file(file: MkvFile) -> Result<Self, VideoError> {
         let track = mkv::first_track(&file, TrackType::Video, &["V_AV1"])
             .ok_or_else(|| VideoError::UnsupportedFormat("no AV1 video track".into()))?;
         let video = track

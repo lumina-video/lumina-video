@@ -485,7 +485,11 @@ fn probe_reorder_depth(file: &mut MkvFile, track: u64) -> usize {
 
 impl MkvVideoDecoder {
     pub fn new(url: &str) -> Result<Self, VideoError> {
-        let mut file = mkv::open(url).map_err(|e| VideoError::DecoderInit(e.0))?;
+        let file = mkv::open(url).map_err(|e| VideoError::DecoderInit(e.0))?;
+        Self::from_file(file)
+    }
+
+    pub fn from_file(mut file: MkvFile) -> Result<Self, VideoError> {
         let track = mkv::first_track(&file, TrackType::Video, VIDEO_CODECS).ok_or_else(|| {
             let ids: Vec<&str> = file.tracks().iter().map(|t| t.codec_id()).collect();
             VideoError::DecoderInit(format!("no VideoToolbox decodable video track in {ids:?}"))
