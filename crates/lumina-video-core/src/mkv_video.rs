@@ -186,14 +186,12 @@ extern "C" {
 
 struct PixelBuffer(*mut c_void);
 
-// SAFETY: a CVPixelBuffer is immutable once produced and CoreFoundation retain counts are atomic.
 unsafe impl Send for PixelBuffer {}
 unsafe impl Sync for PixelBuffer {}
 
 impl Drop for PixelBuffer {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: the pointer was retained when this wrapper was made.
             unsafe { CFRelease(self.0) };
         }
     }
@@ -214,8 +212,6 @@ extern "C" fn on_frame(
     pts: CMTime,
     _duration: CMTime,
 ) {
-    // SAFETY: refcon is the Arc<Shared> pointer handed to the session and kept alive until
-    // the session is invalidated in Drop.
     let shared = unsafe { &*(refcon as *const Shared) };
     if status != 0 {
         *shared.error.lock() = Some(status);
@@ -224,7 +220,6 @@ extern "C" fn on_frame(
     if image.is_null() {
         return;
     }
-    // SAFETY: image is a valid CVPixelBufferRef for the duration of the callback.
     unsafe { CFRetain(image) };
     let nanos = if pts.timescale > 0 {
         (pts.value as i128 * 1_000_000_000 / pts.timescale as i128).max(0) as u64
@@ -292,12 +287,10 @@ fn vpcc_box(_track: &TrackEntry) -> Vec<u8> {
 
 fn cf_string(s: &str) -> *const c_void {
     let c = CString::new(s).unwrap_or_default();
-    // SAFETY: c is a valid NUL terminated string; 0x0800_0100 is kCFStringEncodingUTF8.
     unsafe { CFStringCreateWithCString(ptr::null(), c.as_ptr(), 0x0800_0100) }
 }
 
 fn new_dict() -> *mut c_void {
-    // SAFETY: the callback tables are CoreFoundation statics.
     unsafe {
         CFDictionaryCreateMutable(
             ptr::null(),
@@ -323,7 +316,6 @@ fn format_description(
                 avcc_sets(private).ok_or_else(|| VideoError::DecoderInit("bad avcC".into()))?;
             let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
             let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
-            // SAFETY: pointers and sizes describe slices that outlive the call.
             let status = unsafe {
                 CMVideoFormatDescriptionCreateFromH264ParameterSets(
                     ptr::null(),
@@ -343,7 +335,6 @@ fn format_description(
                 hvcc_sets(private).ok_or_else(|| VideoError::DecoderInit("bad hvcC".into()))?;
             let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
             let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
-            // SAFETY: pointers and sizes describe slices that outlive the call.
             let status = unsafe {
                 CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                     ptr::null(),
@@ -361,7 +352,6 @@ fn format_description(
         }
         "V_VP9" => {
             let vpcc = vpcc_box(track);
-            // SAFETY: all CF objects created here are released below.
             let status = unsafe {
                 VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_VP9);
                 let atoms = new_dict();
@@ -403,7 +393,6 @@ fn format_description(
 }
 
 fn destination_attributes() -> *mut c_void {
-    // SAFETY: every value is released after being stored (the dictionary retains them).
     unsafe {
         let dict = new_dict();
         let format = BGRA;
@@ -435,8 +424,6 @@ pub struct MkvVideoDecoder {
     flushed: bool,
 }
 
-// SAFETY: the decoder is moved to the decode thread and used from one thread at a time. The
-// session pointer is only touched through &mut self.
 unsafe impl Send for MkvVideoDecoder {}
 
 fn probe_reorder_depth(file: &mut MkvFile, track: u64) -> usize {
@@ -478,7 +465,6 @@ impl MkvVideoDecoder {
         };
         let attributes = destination_attributes();
         let mut session: *mut c_void = ptr::null_mut();
-        // SAFETY: format and attributes are valid CF objects, record outlives the call.
         let status = unsafe {
             VTDecompressionSessionCreate(
                 ptr::null(),
@@ -489,10 +475,8 @@ impl MkvVideoDecoder {
                 &mut session,
             )
         };
-        // SAFETY: attributes was created above and the session retains what it needs.
         unsafe { CFRelease(attributes) };
         if status != 0 || session.is_null() {
-            // SAFETY: balances Arc::into_raw above and releases the format description.
             unsafe {
                 drop(Arc::from_raw(refcon));
                 CFRelease(format);
@@ -552,8 +536,6 @@ impl MkvVideoDecoder {
             return Ok(());
         }
         let mut block: *mut c_void = ptr::null_mut();
-        // SAFETY: the block references self.frame.data, which is not touched until the
-        // asynchronous wait below has returned.
         let status = unsafe {
             CMBlockBufferCreateWithMemoryBlock(
                 ptr::null(),
@@ -582,7 +564,6 @@ impl MkvVideoDecoder {
         };
         let size = data.len();
         let mut sample: *mut c_void = ptr::null_mut();
-        // SAFETY: block and format are valid, timing and size outlive the call.
         let status = unsafe {
             CMSampleBufferCreate(
                 ptr::null(),
@@ -599,7 +580,6 @@ impl MkvVideoDecoder {
                 &mut sample,
             )
         };
-        // SAFETY: the sample buffer retains the block buffer.
         unsafe { CFRelease(block) };
         if status != 0 || sample.is_null() {
             return Err(VideoError::DecodeFailed(format!(
@@ -607,7 +587,6 @@ impl MkvVideoDecoder {
             )));
         }
         let mut info = 0u32;
-        // SAFETY: session and sample are valid; the wait completes before sample is released.
         let (decode_status, wait_status) = unsafe {
             let s = VTDecompressionSessionDecodeFrame(
                 self.session,
@@ -658,8 +637,6 @@ impl MkvVideoDecoder {
 
     fn make_frame(&self, pts: u64, buffer: PixelBuffer) -> VideoFrame {
         let pts = Duration::from_nanos(pts);
-        // SAFETY: the buffer is a retained CVPixelBuffer; the IOSurface it owns stays valid
-        // for as long as the buffer, which the surface keeps alive through its owner.
         let io_surface = unsafe { CVPixelBufferGetIOSurface(buffer.0) };
         if io_surface.is_null() {
             return VideoFrame::new(
@@ -676,7 +653,6 @@ impl MkvVideoDecoder {
             );
         }
         let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(buffer);
-        // SAFETY: io_surface comes from CVPixelBufferGetIOSurface and owner keeps its buffer alive.
         let surface = unsafe {
             MacOSGpuSurface::new(
                 io_surface,
@@ -693,7 +669,6 @@ impl MkvVideoDecoder {
 
 impl Drop for MkvVideoDecoder {
     fn drop(&mut self) {
-        // SAFETY: session, format and refcon were created in new and are released once here.
         unsafe {
             VTDecompressionSessionWaitForAsynchronousFrames(self.session);
             VTDecompressionSessionInvalidate(self.session);
@@ -727,7 +702,6 @@ impl VideoDecoderBackend for MkvVideoDecoder {
             if !more {
                 if !self.flushed {
                     self.flushed = true;
-                    // SAFETY: the session is valid.
                     unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
                     self.collect();
                 }
@@ -745,7 +719,6 @@ impl VideoDecoderBackend for MkvVideoDecoder {
         self.file
             .seek_keyframe(ticks)
             .map_err(|e| VideoError::SeekFailed(e.0))?;
-        // SAFETY: the session is valid.
         unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
         self.shared.frames.lock().clear();
         *self.shared.error.lock() = None;

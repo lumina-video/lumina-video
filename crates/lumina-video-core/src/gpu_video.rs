@@ -412,11 +412,10 @@ impl VideoRenderer {
             .then(|| frame.plane(0))
             .flatten()
             .map(|p| rgb24_to_rgba(&p.data, p.stride, frame.width, frame.height));
-        for i in 0..frame.format.num_planes() {
+        for (i, &(w, h)) in sizes.iter().enumerate().take(frame.format.num_planes()) {
             let Some(plane) = frame.plane(i) else {
                 continue;
             };
-            let (w, h) = sizes[i];
             let (stride, data): (usize, &[u8]) = match &rgb24_converted {
                 Some(rgba) => (w as usize * 4, rgba),
                 None => (plane.stride, &plane.data),

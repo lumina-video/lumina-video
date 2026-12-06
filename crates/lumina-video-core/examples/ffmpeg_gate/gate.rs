@@ -19,7 +19,6 @@ extern "C" {
 
 fn cpu_seconds() -> f64 {
     let mut ts = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: ts is a valid timespec; 12 is CLOCK_PROCESS_CPUTIME_ID on macOS.
     unsafe { clock_gettime(12, &mut ts) };
     ts.sec as f64 + ts.nsec as f64 / 1e9
 }
