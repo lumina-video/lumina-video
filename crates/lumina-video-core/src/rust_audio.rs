@@ -4,7 +4,9 @@ use matroska_demuxer::{Frame, TrackEntry, TrackType};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 use symphonia_core::codecs::{
-    CodecParameters, Decoder as SymphoniaDecoder, DecoderOptions, CODEC_TYPE_AAC,
+    CodecParameters, Decoder as SymphoniaDecoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_FLAC,
+    CODEC_TYPE_MP2, CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE,
+    CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_VORBIS,
 };
 use symphonia_core::formats::Packet;
 
@@ -19,6 +21,11 @@ const AUDIO_CODECS: &[&str] = &[
     "A_AAC/MPEG2/LC",
     "A_AAC/MPEG4/LC",
     "A_AAC/MPEG4/LC/SBR",
+    "A_FLAC",
+    "A_MPEG/L3",
+    "A_MPEG/L2",
+    "A_PCM/INT/LIT",
+    "A_PCM/FLOAT/IEEE",
 ];
 const RESAMPLE_CHUNK: usize = 1024;
 const MAX_OPUS_FRAME: usize = 5760;
@@ -35,8 +42,9 @@ enum Codec {
         setup: Box<lewton::header::SetupHeader>,
         window: lewton::audio::PreviousWindowRight,
     },
-    Aac {
+    Symphonia {
         decoder: Box<dyn SymphoniaDecoder>,
+        name: &'static str,
     },
 }
 
@@ -75,7 +83,7 @@ impl Codec {
                     channels.min(2),
                 ))
             }
-            "A_VORBIS" => {
+            "A_VORBIS" if std::env::var_os("LV_VORBIS_SYMPHONIA").is_none() => {
                 let (ident, setup) = vorbis_headers(private)?;
                 let channels = ident.audio_channels as usize;
                 let rate = ident.audio_sample_rate;
@@ -89,6 +97,108 @@ impl Codec {
                     channels,
                 ))
             }
+            "A_VORBIS" => {
+                let (ident, _) = vorbis_headers(private)?;
+                let extra = vorbis_symphonia_extra(private)?;
+                let rate = ident.audio_sample_rate;
+                let channels = ident.audio_channels as usize;
+                let mut params = CodecParameters::new();
+                params
+                    .for_codec(CODEC_TYPE_VORBIS)
+                    .with_sample_rate(rate)
+                    .with_extra_data(extra);
+                let decoder = symphonia_codec_vorbis::VorbisDecoder::try_new(
+                    &params,
+                    &DecoderOptions::default(),
+                )
+                .map_err(|e| AudioError::DecoderInit(format!("vorbis: {e}")))?;
+                Ok((
+                    Self::Symphonia {
+                        decoder: Box::new(decoder),
+                        name: "vorbis",
+                    },
+                    rate,
+                    channels,
+                ))
+            }
+            "A_FLAC" => {
+                let mut params = CodecParameters::new();
+                params
+                    .for_codec(CODEC_TYPE_FLAC)
+                    .with_sample_rate(rate)
+                    .with_extra_data(flac_stream_info(private)?);
+                let decoder = symphonia_bundle_flac::FlacDecoder::try_new(
+                    &params,
+                    &DecoderOptions::default(),
+                )
+                .map_err(|e| AudioError::DecoderInit(format!("flac: {e}")))?;
+                Ok((
+                    Self::Symphonia {
+                        decoder: Box::new(decoder),
+                        name: "flac",
+                    },
+                    rate,
+                    channels,
+                ))
+            }
+            "A_MPEG/L3" | "A_MPEG/L2" => {
+                let codec = if track.codec_id() == "A_MPEG/L3" {
+                    CODEC_TYPE_MP3
+                } else {
+                    CODEC_TYPE_MP2
+                };
+                let mut params = CodecParameters::new();
+                params.for_codec(codec).with_sample_rate(rate);
+                let decoder =
+                    symphonia_bundle_mp3::MpaDecoder::try_new(&params, &DecoderOptions::default())
+                        .map_err(|e| AudioError::DecoderInit(format!("mpeg audio: {e}")))?;
+                Ok((
+                    Self::Symphonia {
+                        decoder: Box::new(decoder),
+                        name: "mp3",
+                    },
+                    rate,
+                    channels,
+                ))
+            }
+            "A_PCM/INT/LIT" | "A_PCM/FLOAT/IEEE" => {
+                let bits = audio.bit_depth().map(|b| b.get()).unwrap_or(16);
+                let codec = match (track.codec_id(), bits) {
+                    ("A_PCM/FLOAT/IEEE", 32) => CODEC_TYPE_PCM_F32LE,
+                    ("A_PCM/INT/LIT", 16) => CODEC_TYPE_PCM_S16LE,
+                    ("A_PCM/INT/LIT", 24) => CODEC_TYPE_PCM_S24LE,
+                    ("A_PCM/INT/LIT", 32) => CODEC_TYPE_PCM_S32LE,
+                    _ => {
+                        return Err(AudioError::DecoderInit(format!(
+                            "unsupported PCM layout {} at {bits} bits",
+                            track.codec_id()
+                        )))
+                    }
+                };
+                let layout = if channels >= 2 {
+                    symphonia_core::audio::Channels::FRONT_LEFT
+                        | symphonia_core::audio::Channels::FRONT_RIGHT
+                } else {
+                    symphonia_core::audio::Channels::FRONT_LEFT
+                };
+                let mut params = CodecParameters::new();
+                params
+                    .for_codec(codec)
+                    .with_sample_rate(rate)
+                    .with_bits_per_sample(bits as u32)
+                    .with_channels(layout);
+                let decoder =
+                    symphonia_codec_pcm::PcmDecoder::try_new(&params, &DecoderOptions::default())
+                        .map_err(|e| AudioError::DecoderInit(format!("pcm: {e}")))?;
+                Ok((
+                    Self::Symphonia {
+                        decoder: Box::new(decoder),
+                        name: "pcm",
+                    },
+                    rate,
+                    channels.min(2),
+                ))
+            }
             _ => {
                 let mut params = CodecParameters::new();
                 params
@@ -99,8 +209,9 @@ impl Codec {
                     symphonia_codec_aac::AacDecoder::try_new(&params, &DecoderOptions::default())
                         .map_err(|e| AudioError::DecoderInit(format!("aac: {e}")))?;
                 Ok((
-                    Self::Aac {
+                    Self::Symphonia {
                         decoder: Box::new(decoder),
+                        name: "aac",
                     },
                     rate,
                     channels,
@@ -113,7 +224,7 @@ impl Codec {
         match self {
             Self::Opus { .. } => "opus",
             Self::Vorbis { .. } => "vorbis",
-            Self::Aac { .. } => "aac",
+            Self::Symphonia { name, .. } => name,
         }
     }
 
@@ -126,7 +237,7 @@ impl Codec {
                 *skip_left = 0;
             }
             Self::Vorbis { window, .. } => *window = lewton::audio::PreviousWindowRight::new(),
-            Self::Aac { decoder } => decoder.reset(),
+            Self::Symphonia { decoder, .. } => decoder.reset(),
         }
     }
 
@@ -168,11 +279,11 @@ impl Codec {
                     channels: samples.channel_count,
                 }))
             }
-            Self::Aac { decoder } => {
+            Self::Symphonia { decoder, name } => {
                 let packet = Packet::new_from_slice(0, 0, 0, data);
                 let decoded = decoder
                     .decode(&packet)
-                    .map_err(|e| AudioError::DecodeFailed(format!("aac: {e}")))?;
+                    .map_err(|e| AudioError::DecodeFailed(format!("{name}: {e}")))?;
                 let spec = *decoded.spec();
                 let frames = decoded.frames();
                 if frames == 0 {
@@ -189,9 +300,28 @@ impl Codec {
     }
 }
 
-fn vorbis_headers(
-    private: &[u8],
-) -> Result<(lewton::header::IdentHeader, lewton::header::SetupHeader), AudioError> {
+fn vorbis_symphonia_extra(private: &[u8]) -> Result<Box<[u8]>, AudioError> {
+    let packets = vorbis_packets(private)?;
+    Ok([packets[0], packets[2]].concat().into_boxed_slice())
+}
+
+fn flac_stream_info(private: &[u8]) -> Result<Box<[u8]>, AudioError> {
+    let bad = || AudioError::DecoderInit("flac: bad codec private".into());
+    let body = private.get(4..).ok_or_else(bad)?;
+    let len = u32::from_be_bytes([
+        0,
+        *body.get(1).ok_or_else(bad)?,
+        *body.get(2).ok_or_else(bad)?,
+        *body.get(3).ok_or_else(bad)?,
+    ]) as usize;
+    Ok(body
+        .get(4..4 + len)
+        .ok_or_else(bad)?
+        .to_vec()
+        .into_boxed_slice())
+}
+
+fn vorbis_packets(private: &[u8]) -> Result<Vec<&[u8]>, AudioError> {
     let bad = |m: &str| AudioError::DecoderInit(format!("vorbis headers: {m}"));
     let count = *private.first().ok_or_else(|| bad("empty"))? as usize;
     let mut pos = 1;
@@ -221,6 +351,14 @@ fn vorbis_headers(
     if packets.len() < 3 {
         return Err(bad("needs three packets"));
     }
+    Ok(packets)
+}
+
+fn vorbis_headers(
+    private: &[u8],
+) -> Result<(lewton::header::IdentHeader, lewton::header::SetupHeader), AudioError> {
+    let bad = |m: &str| AudioError::DecoderInit(format!("vorbis headers: {m}"));
+    let packets = vorbis_packets(private)?;
     let ident =
         lewton::header::read_header_ident(packets[0]).map_err(|e| bad(&format!("{e:?}")))?;
     let setup = lewton::header::read_header_setup(
