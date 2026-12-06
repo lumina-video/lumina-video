@@ -6439,14 +6439,23 @@ pub mod windows {
 
             // Open the shared handle as a D3D12 resource
             // This is the key interop call: D3D12 can open NT handles from D3D11
-            let d3d12_resource: ID3D12Resource =
-                d3d12_device.OpenSharedHandle(shared_handle).map_err(|e| {
-                    warn!("D3D12 OpenSharedHandle failed: {:?}", e);
-                    ZeroCopyError::TextureCreationFailed(format!(
-                        "D3D12 OpenSharedHandle failed: {:?}",
-                        e
-                    ))
-                })?;
+            let d3d12_resource: ID3D12Resource = {
+                let mut resource: Option<ID3D12Resource> = None;
+                d3d12_device
+                    .OpenSharedHandle(shared_handle, &mut resource)
+                    .map_err(|e| {
+                        warn!("D3D12 OpenSharedHandle failed: {:?}", e);
+                        ZeroCopyError::TextureCreationFailed(format!(
+                            "D3D12 OpenSharedHandle failed: {:?}",
+                            e
+                        ))
+                    })?;
+                resource.ok_or_else(|| {
+                    ZeroCopyError::TextureCreationFailed(
+                        "D3D12 OpenSharedHandle returned null".to_string(),
+                    )
+                })?
+            };
 
             info!(
                 "Opened D3D11 shared handle as D3D12 resource: {}x{} {:?}",

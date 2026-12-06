@@ -10,7 +10,7 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 | Linux | GStreamer + VA-API | Yes | Zero-copy (DMABuf → Vulkan) | **Tested** |
 | Android | ExoPlayer + MediaCodec | Yes | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement + hls.js | Yes (browser) | GPU-to-GPU (WebGPU) | **Tested** |
-| Windows | Media Foundation | Yes | Pending testing | **WIP/Untested** |
+| Windows | Media Foundation | Yes | CPU copy to wgpu; zero-copy import untested | **Partial**: playback, audio tracks, speed, HLS variants tested on a Windows 11 box; embedded subtitles and chapters not available |
 
 \* Android uses `VkSamplerYcbcrConversion` for GPU-side YUV→RGBA conversion with zero CPU copies. See [#22](https://github.com/lumina-video/lumina-video/pull/22).
 
@@ -42,6 +42,24 @@ Image based subtitles are listed as bitmap and are not selectable. The macOS che
   - AMD: GCN 1.0 (HD 7000) or newer
   - Intel: Haswell (4th gen) or newer
 - **Codecs**: H.264, HEVC (may require HEVC Video Extensions on Windows 10; included in Windows 11), AV1 (with AV1 Extensions)
+
+### Windows tracks, chapters, variants and speed
+
+Tested on Windows 11 (build 26100) with the `windows-native-video` feature, a generated MP4 and Matroska file with two AAC tracks, and an HLS master with two variants served on loopback (`crates/lumina-video-core/tests/windows_media_info.rs`).
+
+| Feature | Windows result |
+|---------|----------------|
+| Audio track list | Works for MP4 and Matroska. Language (normalised to two letters), name, codec, channels, sample rate and bitrate are read from the presentation streams. The container default track is listed first. |
+| Audio track selection | Works. The source reader switches stream and restarts at the current position. `selected_audio` changes after the switch succeeds. |
+| Subtitle tracks | Not available. Media Foundation file sources expose only audio and video streams, so `subtitle_tracks` is empty and `select_subtitle_track(Some(_))` is refused. |
+| Chapters | Not available. Neither the MP4 chapter track nor Matroska chapters are exposed by the Media Foundation sources, so `chapters` is empty. |
+| HLS variants | Works for VOD playlists. Media Foundation cannot open `.m3u8` itself, so the master is parsed with the shared parser, the chosen variant playlist is downloaded to a temporary transport stream file and opened from there. Selecting a variant or `None` (the best variant) reopens at the same position. The whole stream is downloaded before playback starts, up to 1 GiB, and live playlists are refused. |
+| Speed | Works from 0.25 to 4.0 through `IMFRateControl`. The value in `media_info().speed` is updated only after the source reports the new rate. Non finite and out of range rates are rejected and the previous rate stays. A seek keeps the rate. |
+| DASH variants | Not available. |
+
+`WindowsVideoDecoder` is marked `Send` by hand. Every COM object it holds is created under the process wide multithreaded apartment (the decoder keeps an MTA usage cookie for its lifetime), so the interfaces are free threaded. The decoder is created on the init thread, moved once to the decode thread and only used by one thread at a time.
+
+Audio output is not connected on Windows yet: the decoder produces PCM through `read_audio_sample`, but nothing feeds it to `WindowsAudioPlayback`, so `CorePlayer` plays video without sound. The tests decode the PCM and check the tone frequency of each track.
 
 ## Linux
 
