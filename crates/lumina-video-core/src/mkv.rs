@@ -237,14 +237,25 @@ impl MkvFile {
     }
 
     pub fn seek(&mut self, ticks: u64) -> Result<(), MkvError> {
+        self.seek_with(ticks, false)
+    }
+
+    pub fn seek_keyframe(&mut self, ticks: u64) -> Result<(), MkvError> {
+        self.seek_with(ticks, true)
+    }
+
+    fn seek_with(&mut self, mut ticks: u64, snap_to_cue: bool) -> Result<(), MkvError> {
         if self.cues.is_none() {
             self.cues = Some(parse_cues(&self.path).unwrap_or_default());
         }
         let cues = self.cues.as_deref().unwrap_or(&[]);
         let idx = cues.partition_point(|c| c.0 <= ticks).saturating_sub(1);
-        if let Some(&(_, pos)) = cues.get(idx) {
+        if let Some(&(time, pos)) = cues.get(idx) {
             self.state.redirect_to.store(pos, Ordering::Relaxed);
             self.state.armed.store(1, Ordering::Relaxed);
+            if snap_to_cue {
+                ticks = time;
+            }
         }
         let result = self
             .file
