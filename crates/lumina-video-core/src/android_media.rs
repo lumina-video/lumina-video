@@ -7,8 +7,6 @@ use crate::media_info::{
 };
 use crate::video::VideoError;
 
-pub const MIN_SPEED: f32 = 0.25;
-pub const MAX_SPEED: f32 = 4.0;
 const OPEN_ENDED_CUE: Duration = Duration::from_secs(6 * 3600);
 
 fn unescape(field: &str) -> String {
@@ -46,10 +44,7 @@ impl Fields<'_> {
 }
 
 pub fn validate_speed(speed: f32) -> Result<f32, VideoError> {
-    if !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-        return Err(VideoError::Generic(format!("speed {speed} out of range")));
-    }
-    Ok(speed)
+    crate::media_info::validate_speed(speed).map_err(VideoError::Generic)
 }
 
 pub fn apply_speed(media: &MediaInfoHandle, speed: f32) {
