@@ -15,6 +15,8 @@
 
 // === Universal modules (compile on all targets including wasm32) ===
 
+#[cfg(any(target_os = "android", test))]
+pub mod android_media;
 pub mod audio;
 pub mod audio_policy;
 pub mod media_info;
@@ -45,6 +47,8 @@ pub mod triple_buffer;
 // === Platform decoders ===
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod apple_media;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod audio_decoder;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos_video;
@@ -67,6 +71,8 @@ pub mod ndk_image_reader;
 
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub mod windows_audio;
+#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+pub mod windows_media;
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub mod windows_video;
 

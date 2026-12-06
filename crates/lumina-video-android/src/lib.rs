@@ -10,6 +10,8 @@ use eframe::egui;
 use lumina_video::{VideoPlayer, VideoPlayerExt};
 use tracing::{error, info, warn};
 
+mod selftest;
+
 // Re-export JNI functions from lumina-video so they're available in this cdylib
 // The linker will include these symbols from lumina-video
 pub use lumina_video::*;

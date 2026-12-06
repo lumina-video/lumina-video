@@ -435,6 +435,9 @@ pub struct MacOSVideoDecoder {
     /// Flag set by seek completion handler to trigger output reset in decode_next
     /// This is the Apple bug workaround - remove/re-add output AFTER seek completes
     needs_output_reset: Arc<AtomicBool>,
+    tracker: Mutex<crate::apple_media::AppleMediaTracker>,
+    media: crate::media_info::MediaInfoHandle,
+    speed: f32,
 }
 
 // SAFETY: Thread-safety analysis for MacOSVideoDecoder:
@@ -579,6 +582,10 @@ impl MacOSVideoDecoder {
             "MacOSVideoDecoder: Created player with IOSurface/Metal compatibility (paused, waiting for play)"
         );
 
+        let media = crate::media_info::MediaInfoHandle::new();
+        spawn_variant_fetch(url, media.clone());
+        let tracker = crate::apple_media::AppleMediaTracker::new(media.clone(), &player_item);
+
         Ok(Self {
             player,
             player_item,
@@ -603,6 +610,9 @@ impl MacOSVideoDecoder {
             output_state,
             output_delegate,
             needs_output_reset: Arc::new(AtomicBool::new(false)),
+            tracker: Mutex::new(tracker),
+            media,
+            speed: 1.0,
         })
     }
 
@@ -669,6 +679,7 @@ impl MacOSVideoDecoder {
                 }
 
                 *self.duration_secs.lock() = duration_secs;
+                self.tracker.lock().load(&self.player_item);
                 self.metadata_ready.store(true, Ordering::Release);
 
                 tracing::info!(
@@ -804,6 +815,16 @@ impl MacOSVideoDecoder {
     ///
     /// Useful for diagnostics and performance monitoring. The stats track
     /// IOSurface availability which indicates whether hardware decode is active.
+    unsafe fn apply_default_rate(&self, rate: f32) {
+        if self.player.respondsToSelector(objc2::sel!(setDefaultRate:)) {
+            self.player.setDefaultRate(rate);
+        }
+    }
+
+    pub fn playback_rate(&self) -> f32 {
+        unsafe { self.player.rate() }
+    }
+
     pub fn zero_copy_stats(&self) -> MacOSZeroCopyStatsSnapshot {
         let stats = self.zero_copy_stats.lock();
         MacOSZeroCopyStatsSnapshot {
@@ -1360,7 +1381,13 @@ impl VideoDecoderBackend for MacOSVideoDecoder {
     ///
     /// Mute state is preserved - callers should use set_muted() to control audio.
     fn resume(&mut self) -> Result<(), VideoError> {
-        unsafe { self.player.play() };
+        unsafe {
+            self.apply_default_rate(self.speed);
+            self.player.play();
+            if self.speed != 1.0 {
+                self.player.setRate(self.speed);
+            }
+        }
         tracing::debug!("MacOSVideoDecoder: resumed/playing");
         Ok(())
     }
@@ -1548,6 +1575,89 @@ impl VideoDecoderBackend for MacOSVideoDecoder {
         unsafe { &*self.metadata.get() }
     }
 
+    fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        Some(self.media.clone())
+    }
+
+    fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
+        self.tracker.lock().select_audio(&self.player_item, index)
+    }
+
+    fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        self.tracker
+            .lock()
+            .select_subtitle(&self.player_item, index)?;
+        if index.is_some() {
+            let position = self.current_time().unwrap_or(Duration::ZERO);
+            self.seek(position)?;
+        }
+        Ok(())
+    }
+
+    fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
+        let variants = self.media.snapshot().variants;
+        if variants.is_empty() {
+            return Err(VideoError::UnsupportedFormat(
+                "stream is not adaptive".to_string(),
+            ));
+        }
+        let (bitrate, size) = match index {
+            None => (0.0, objc2_core_foundation::CGSize::new(0.0, 0.0)),
+            Some(i) => {
+                let v = variants
+                    .iter()
+                    .find(|v| v.index == i)
+                    .ok_or_else(|| VideoError::Generic(format!("no variant {i}")))?;
+                let size = match (v.width, v.height) {
+                    (Some(w), Some(h)) => objc2_core_foundation::CGSize::new(w as f64, h as f64),
+                    _ => objc2_core_foundation::CGSize::new(0.0, 0.0),
+                };
+                (v.bitrate as f64, size)
+            }
+        };
+        unsafe {
+            self.player_item.setPreferredPeakBitRate(bitrate);
+            self.player_item.setPreferredMaximumResolution(size);
+        }
+        if unsafe { self.player_item.preferredPeakBitRate() } != bitrate {
+            return Err(VideoError::Generic(
+                "player did not accept the variant cap".to_string(),
+            ));
+        }
+        self.media.update(|m| m.selected_variant = index);
+        Ok(())
+    }
+
+    fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
+        crate::media_info::validate_speed(speed).map_err(VideoError::Generic)?;
+        let playable = unsafe {
+            (speed <= 2.0 || self.player_item.canPlayFastForward())
+                && (speed >= 1.0 || self.player_item.canPlaySlowForward())
+        };
+        if !playable {
+            return Err(VideoError::UnsupportedFormat(format!(
+                "item cannot play at {speed}x"
+            )));
+        }
+        let previous = self.speed;
+        unsafe {
+            self.apply_default_rate(speed);
+            if self.player.rate() != 0.0 {
+                self.player.setRate(speed);
+                if self.player.rate() != speed {
+                    self.apply_default_rate(previous);
+                    self.player.setRate(previous);
+                    return Err(VideoError::Generic(format!(
+                        "player did not accept {speed}x"
+                    )));
+                }
+            }
+        }
+        self.speed = speed;
+        self.media.update(|m| m.speed = speed);
+        Ok(())
+    }
+
     fn hw_accel_type(&self) -> HwAccelType {
         HwAccelType::VideoToolbox
     }
@@ -1584,7 +1694,25 @@ fn pixel_format_to_string(format: u32) -> String {
     }
 }
 
-fn cmtime_to_duration(time: CMTime) -> Option<Duration> {
+fn spawn_variant_fetch(url: &str, media: crate::media_info::MediaInfoHandle) {
+    if !crate::media_info::is_adaptive_url(url) || !url.starts_with("http") {
+        return;
+    }
+    let url = url.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("lumina-variants".into())
+        .spawn(move || {
+            let variants = crate::media_info::fetch_variants(&url);
+            if !variants.is_empty() {
+                media.update(|m| m.variants = variants);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("variant fetch thread failed to start: {e}");
+    }
+}
+
+pub(crate) fn cmtime_to_duration(time: CMTime) -> Option<Duration> {
     if time.timescale <= 0 {
         return None;
     }

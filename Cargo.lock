@@ -3073,6 +3073,7 @@ dependencies = [
  "egui-winit",
  "jni 0.21.1",
  "lumina-video",
+ "lumina-video-core",
  "ndk-context",
  "tracing",
  "wgpu",
@@ -3130,7 +3131,7 @@ dependencies = [
  "webpki-roots 1.0.4",
  "wgpu",
  "wgpu-hal",
- "windows 0.58.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
