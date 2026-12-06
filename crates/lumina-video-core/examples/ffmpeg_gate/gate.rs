@@ -1,7 +1,7 @@
 use std::env;
 use std::time::{Duration, Instant};
 
-use lumina_video_core::audio_decoder::AudioDecoder as FfmpegAudio;
+use lumina_video_core::audio_decoder::FfmpegAudioDecoder as FfmpegAudio;
 use lumina_video_core::rust_audio::RustAudioDecoder;
 use lumina_video_core::video::VideoDecoderBackend;
 use lumina_video_core::video_decoder::FfmpegDecoder;
