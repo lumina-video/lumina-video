@@ -49,6 +49,7 @@ pub struct Variant {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub codecs: Option<String>,
+    pub uri: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -326,10 +327,16 @@ fn finish_variants(mut found: Vec<Variant>) -> Vec<Variant> {
 
 pub fn parse_hls_master(playlist: &str) -> Vec<Variant> {
     let mut found = Vec::new();
-    for line in playlist.lines() {
+    let mut lines = playlist.lines();
+    while let Some(line) = lines.next() {
         let Some(attrs) = line.trim().strip_prefix("#EXT-X-STREAM-INF:") else {
             continue;
         };
+        let uri = lines
+            .by_ref()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string);
         let attrs = parse_attributes(attrs);
         let bitrate = attribute(&attrs, "BANDWIDTH")
             .and_then(|v| v.parse::<u64>().ok())
@@ -347,6 +354,7 @@ pub fn parse_hls_master(playlist: &str) -> Vec<Variant> {
             width,
             height,
             codecs: attribute(&attrs, "CODECS").map(str::to_string),
+            uri,
         });
     }
     finish_variants(found)
@@ -380,6 +388,7 @@ pub fn parse_dash_manifest(mpd: &str) -> Vec<Variant> {
                 width,
                 height,
                 codecs: attribute(&attrs, "codecs").map(str::to_string),
+                uri: None,
             });
         }
         rest = &tag_rest[end..];
@@ -393,8 +402,105 @@ pub fn parse_variants(url: &str, body: &str) -> Vec<Variant> {
     if path.ends_with(".mpd") {
         parse_dash_manifest(body)
     } else {
-        parse_hls_master(body)
+        let mut variants = parse_hls_master(body);
+        if let Ok(base) = url::Url::parse(url) {
+            for v in &mut variants {
+                v.uri = v
+                    .uri
+                    .as_deref()
+                    .and_then(|u| base.join(u).ok())
+                    .map(String::from);
+            }
+        }
+        variants
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsPart {
+    pub uri: String,
+    pub range: Option<(u64, u64)>,
+    pub is_init: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HlsMedia {
+    pub parts: Vec<HlsPart>,
+    pub ended: bool,
+    pub encryption: Option<String>,
+}
+
+impl HlsMedia {
+    pub fn segment_count(&self) -> usize {
+        self.parts.iter().filter(|p| !p.is_init).count()
+    }
+}
+
+fn parse_byte_range(spec: &str, next_offset: Option<u64>) -> Option<(u64, u64)> {
+    let (len, offset) = match spec.split_once('@') {
+        Some((len, offset)) => (len.trim().parse::<u64>().ok()?, offset.trim().parse().ok()?),
+        None => (spec.trim().parse::<u64>().ok()?, next_offset?),
+    };
+    Some((offset, len))
+}
+
+pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
+    let base = url::Url::parse(base_url).ok();
+    let resolve = |raw: &str| -> String {
+        base.as_ref()
+            .and_then(|b| b.join(raw).ok())
+            .map(String::from)
+            .unwrap_or_else(|| raw.to_string())
+    };
+    let mut media = HlsMedia::default();
+    let mut current_map: Option<(String, Option<(u64, u64)>)> = None;
+    let mut emitted_map: Option<(String, Option<(u64, u64)>)> = None;
+    let mut pending_range: Option<String> = None;
+    let mut next_offsets: std::collections::HashMap<String, u64> = Default::default();
+    for line in body.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = parse_attributes(attrs);
+            current_map = attribute(&attrs, "URI").map(|uri| {
+                let range = attribute(&attrs, "BYTERANGE").and_then(|r| parse_byte_range(r, None));
+                (resolve(uri), range)
+            });
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
+            let attrs = parse_attributes(attrs);
+            let method = attribute(&attrs, "METHOD").unwrap_or("NONE");
+            media.encryption = (!method.eq_ignore_ascii_case("NONE")).then(|| method.to_string());
+        } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            pending_range = Some(spec.to_string());
+        } else if line.starts_with("#EXT-X-ENDLIST") {
+            media.ended = true;
+        } else if !line.starts_with('#') {
+            if current_map != emitted_map {
+                if let Some((uri, range)) = current_map.clone() {
+                    media.parts.push(HlsPart {
+                        uri,
+                        range,
+                        is_init: true,
+                    });
+                }
+                emitted_map = current_map.clone();
+            }
+            let uri = resolve(line);
+            let range = pending_range
+                .take()
+                .and_then(|spec| parse_byte_range(&spec, next_offsets.get(&uri).copied()));
+            if let Some((offset, len)) = range {
+                next_offsets.insert(uri.clone(), offset + len);
+            }
+            media.parts.push(HlsPart {
+                uri,
+                range,
+                is_init: false,
+            });
+        }
+    }
+    media
 }
 
 pub const MIN_SPEED: f32 = 0.25;
@@ -409,42 +515,73 @@ pub fn validate_speed(speed: f32) -> Result<f32, String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub const VARIANT_FETCH_DEADLINE: Duration = Duration::from_secs(5);
+pub const VARIANT_FETCH_DEADLINE: Duration = crate::network::VARIANT_FETCH_DEADLINE;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_variants(url: &str) -> Vec<Variant> {
-    fetch_variants_within(url, VARIANT_FETCH_DEADLINE)
+    crate::network::fetch_variants(url)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_variants_within(url: &str, deadline: Duration) -> Vec<Variant> {
-    if !is_adaptive_url(url) || !url.starts_with("http") {
-        return Vec::new();
-    }
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return Vec::new();
-    };
-    let fetch = async { tokio::time::timeout(deadline, crate::network::http_req(url)).await };
-    match runtime.block_on(fetch) {
-        Ok(Ok(resp)) => parse_variants(url, &String::from_utf8_lossy(&resp.bytes)),
-        Ok(Err(e)) => {
-            tracing::debug!("variant fetch failed: {e}");
-            Vec::new()
-        }
-        Err(_) => {
-            tracing::debug!("variant fetch timed out");
-            Vec::new()
-        }
-    }
+    crate::network::fetch_variants_within(url, deadline)
 }
 
 pub fn is_adaptive_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
     path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
+
+pub fn normalize_language(tag: &str) -> Option<String> {
+    let tag = tag.trim().to_ascii_lowercase();
+    let primary = tag.split(['-', '_']).next().unwrap_or("");
+    if primary.is_empty() || primary == "und" || primary == "zxx" {
+        return None;
+    }
+    if primary.len() == 2 {
+        return Some(primary.to_string());
+    }
+    const THREE_TO_TWO: &[(&str, &str)] = &[
+        ("eng", "en"),
+        ("fra", "fr"),
+        ("fre", "fr"),
+        ("deu", "de"),
+        ("ger", "de"),
+        ("spa", "es"),
+        ("ita", "it"),
+        ("por", "pt"),
+        ("rus", "ru"),
+        ("jpn", "ja"),
+        ("kor", "ko"),
+        ("zho", "zh"),
+        ("chi", "zh"),
+        ("ara", "ar"),
+        ("hin", "hi"),
+        ("nld", "nl"),
+        ("dut", "nl"),
+        ("swe", "sv"),
+        ("nor", "no"),
+        ("dan", "da"),
+        ("fin", "fi"),
+        ("pol", "pl"),
+        ("tur", "tr"),
+        ("ces", "cs"),
+        ("cze", "cs"),
+        ("ell", "el"),
+        ("gre", "el"),
+        ("heb", "he"),
+        ("hun", "hu"),
+        ("ukr", "uk"),
+        ("vie", "vi"),
+        ("tha", "th"),
+        ("ind", "id"),
+    ];
+    THREE_TO_TWO
+        .iter()
+        .find(|(three, _)| *three == primary)
+        .map(|(_, two)| (*two).to_string())
+        .or(Some(primary.to_string()))
 }
 
 pub fn subtitle_flags_from_title(title: &str) -> (bool, bool) {
@@ -496,6 +633,94 @@ mod tests {
         assert_eq!(v[1].codecs.as_deref(), Some("avc1.64001f,mp4a.40.2"));
         assert_eq!(v[2].width, Some(640));
         assert_eq!(v[2].index, 2);
+    }
+
+    #[test]
+    fn hls_variants_carry_uris_resolved_against_the_master() {
+        let v = parse_variants("http://host/a/master.m3u8?t=1", MASTER);
+        assert_eq!(v[0].uri.as_deref(), Some("http://host/a/1080p.m3u8"));
+        assert_eq!(v[2].uri.as_deref(), Some("http://host/a/360p.m3u8"));
+    }
+
+    #[test]
+    fn hls_variant_uri_skips_comment_lines() {
+        let body =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n#EXT-X-MEDIA-SEQUENCE:0\n\nlow.m3u8\n";
+        let v = parse_hls_master(body);
+        assert_eq!(v[0].uri.as_deref(), Some("low.m3u8"));
+    }
+
+    #[test]
+    fn language_tags_are_normalised_to_two_letters() {
+        assert_eq!(normalize_language("eng").as_deref(), Some("en"));
+        assert_eq!(normalize_language("fra").as_deref(), Some("fr"));
+        assert_eq!(normalize_language("fre").as_deref(), Some("fr"));
+        assert_eq!(normalize_language("en-US").as_deref(), Some("en"));
+        assert_eq!(normalize_language("pt_BR").as_deref(), Some("pt"));
+        assert_eq!(normalize_language("und"), None);
+        assert_eq!(normalize_language(""), None);
+        assert_eq!(normalize_language("tlh").as_deref(), Some("tlh"));
+    }
+
+    #[test]
+    fn hls_media_playlist_lists_resolved_segments_and_end() {
+        let body = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg0.m4s\n#EXTINF:2.0,\nhttp://cdn/x/seg1.m4s\n#EXT-X-ENDLIST\n";
+        let m = parse_hls_media("http://host/a/v.m3u8", body);
+        let uris: Vec<&str> = m.parts.iter().map(|p| p.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            vec![
+                "http://host/a/init.mp4",
+                "http://host/a/seg0.m4s",
+                "http://cdn/x/seg1.m4s"
+            ]
+        );
+        assert!(m.parts[0].is_init);
+        assert_eq!(m.segment_count(), 2);
+        assert!(m.ended);
+    }
+
+    #[test]
+    fn hls_map_changes_stay_in_segment_order() {
+        let body = "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:2,\ns0.m4s\n#EXTINF:2,\ns1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:2,\ns2.m4s\n#EXT-X-ENDLIST\n";
+        let m = parse_hls_media("http://h/v.m3u8", body);
+        let order: Vec<&str> = m
+            .parts
+            .iter()
+            .map(|p| p.uri.rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(order, vec!["a.mp4", "s0.m4s", "s1.m4s", "b.mp4", "s2.m4s"]);
+    }
+
+    #[test]
+    fn hls_byte_ranges_resolve_implicit_offsets() {
+        let body = "#EXTM3U\n#EXT-X-BYTERANGE:100@0\n#EXTINF:2,\nf.ts\n#EXT-X-BYTERANGE:50\n#EXTINF:2,\nf.ts\n#EXTINF:2,\ng.ts\n#EXT-X-ENDLIST\n";
+        let m = parse_hls_media("http://h/v.m3u8", body);
+        assert_eq!(m.parts[0].range, Some((0, 100)));
+        assert_eq!(m.parts[1].range, Some((100, 50)));
+        assert_eq!(m.parts[2].range, None);
+    }
+
+    #[test]
+    fn hls_key_method_is_reported_unless_none() {
+        let aes =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            parse_hls_media("http://h/v.m3u8", aes)
+                .encryption
+                .as_deref(),
+            Some("AES-128")
+        );
+        let none = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(parse_hls_media("http://h/v.m3u8", none).encryption, None);
+    }
+
+    #[test]
+    fn hls_media_playlist_without_endlist_is_live() {
+        let m = parse_hls_media("http://host/v.m3u8", "#EXTM3U\n#EXTINF:2,\ns.ts\n");
+        assert!(!m.ended);
+        assert_eq!(m.segment_count(), 1);
+        assert!(m.parts.iter().all(|p| !p.is_init));
     }
 
     #[test]

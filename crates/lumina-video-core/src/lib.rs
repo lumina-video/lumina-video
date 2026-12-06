@@ -69,6 +69,8 @@ pub mod ndk_image_reader;
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub mod windows_audio;
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+pub mod windows_media;
+#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub mod windows_video;
 
 // === Zero-copy GPU import ===
