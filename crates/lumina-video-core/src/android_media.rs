@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use crate::media_info::{
@@ -57,14 +58,15 @@ pub fn apply_speed(media: &MediaInfoHandle, speed: f32) {
     }
 }
 
-pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) {
+pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) -> Option<i64> {
+    let mut generation = None;
     let mut audio = Vec::new();
     let mut subtitles = Vec::new();
     let mut chapters = Vec::new();
     let mut variants = Vec::new();
     let mut selected_audio = None;
     let mut selected_subtitle = None;
-    let mut pinned_bitrate: Option<u64> = None;
+    let mut pinned: Option<(u64, u32, u32)> = None;
     let mut has_selection_state = false;
     for line in payload.lines() {
         let fields = Fields(line.split('\t').collect());
@@ -134,9 +136,18 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) {
                     codecs: fields.text(4),
                 });
             }
+            Some("G") => {
+                generation = fields.num::<i64>(1);
+            }
             Some("X") => {
                 has_selection_state = true;
-                pinned_bitrate = fields.num(1);
+                pinned = fields.num::<u64>(1).map(|bitrate| {
+                    (
+                        bitrate,
+                        fields.num::<u32>(2).unwrap_or(0),
+                        fields.num::<u32>(3).unwrap_or(0),
+                    )
+                });
             }
             _ => {}
         }
@@ -155,10 +166,19 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) {
             m.variants = variants;
         }
         if has_selection_state {
-            m.selected_variant = pinned_bitrate
-                .and_then(|b| m.variants.iter().find(|v| v.bitrate == b).map(|v| v.index));
+            m.selected_variant = pinned.and_then(|(bitrate, width, height)| {
+                m.variants
+                    .iter()
+                    .find(|v| {
+                        v.bitrate == bitrate
+                            && v.width.unwrap_or(0) == width
+                            && v.height.unwrap_or(0) == height
+                    })
+                    .map(|v| v.index)
+            });
         }
     });
+    generation
 }
 
 pub fn push_cue_event(media: &MediaInfoHandle, stream: Option<&str>, start_ms: i64, text: &str) {
@@ -189,6 +209,27 @@ pub fn variant_constraint(
             .find(|v| v.index == i)
             .map(Some)
             .ok_or_else(|| VideoError::Generic(format!("no variant {i}"))),
+    }
+}
+
+pub fn checked_selection(
+    generation: &AtomicI64,
+    validate: impl FnOnce() -> Result<(), VideoError>,
+) -> Result<i64, VideoError> {
+    let before = generation.load(Ordering::Acquire);
+    validate()?;
+    let after = generation.load(Ordering::Acquire);
+    if before != after {
+        return Err(VideoError::Generic(
+            "track list changed during selection, retry".into(),
+        ));
+    }
+    Ok(after)
+}
+
+pub fn publish_media_payload(media: &MediaInfoHandle, generation: &AtomicI64, payload: &str) {
+    if let Some(next) = apply_media_payload(media, payload) {
+        generation.store(next, Ordering::Release);
     }
 }
 
@@ -259,7 +300,7 @@ X\t\n";
     fn pinned_bitrate_selects_matching_variant() {
         let media = MediaInfoHandle::new();
         apply_media_payload(&media, PAYLOAD);
-        apply_media_payload(&media, "X\t800000\n");
+        apply_media_payload(&media, "X\t800000\t640\t360\n");
         let info = media.snapshot();
         assert_eq!(info.selected_variant, Some(1));
         assert_eq!(info.variants.len(), 2);
@@ -327,6 +368,40 @@ X\t\n";
             Some("one")
         );
         assert_eq!(media.cue_at(Duration::from_millis(3500)), None);
+    }
+
+    #[test]
+    fn same_bitrate_variants_acknowledge_by_dimensions() {
+        let media = MediaInfoHandle::new();
+        let payload = "V\t800000\t1280\t720\t\nV\t800000\t640\t360\t\nV\t300000\t320\t180\t\n";
+        apply_media_payload(&media, &format!("{payload}X\t\n"));
+        let variants = media.snapshot().variants;
+        assert_eq!(variants[0].height, Some(720));
+        assert_eq!(variants[1].height, Some(360));
+        apply_media_payload(&media, "X\t800000\t640\t360\n");
+        assert_eq!(media.snapshot().selected_variant, Some(1));
+        apply_media_payload(&media, "X\t800000\t1280\t720\n");
+        assert_eq!(media.snapshot().selected_variant, Some(0));
+        apply_media_payload(&media, "X\t\n");
+        assert_eq!(media.snapshot().selected_variant, None);
+    }
+
+    #[test]
+    fn selection_refused_when_track_list_changes_midway() {
+        let media = MediaInfoHandle::new();
+        let generation = AtomicI64::new(0);
+        publish_media_payload(&media, &generation, "G\t3\nA\t0\t1:0\t\t\t\t\t\t\t1\t1\n");
+        assert_eq!(
+            checked_selection(&generation, || check_audio_index(&media, 0)).unwrap(),
+            3
+        );
+        let raced = checked_selection(&generation, || {
+            publish_media_payload(&media, &generation, "G\t4\nA\t0\t9:0\t\t\t\t\t\t\t1\t1\n");
+            Ok(())
+        });
+        assert!(raced.is_err());
+        assert_eq!(generation.load(Ordering::Acquire), 4);
+        assert!(checked_selection(&generation, || check_audio_index(&media, 5)).is_err());
     }
 
     #[test]

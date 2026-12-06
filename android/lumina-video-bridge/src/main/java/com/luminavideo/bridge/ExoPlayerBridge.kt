@@ -112,6 +112,9 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private var textRefs: List<Pair<Tracks.Group, Int>> = emptyList()
     @Volatile private var selectedTextId: String? = null
     private val chapters = ArrayList<ChapterFrame>()
+    private var trackGeneration = 0L
+    var staleSelections = 0
+        private set
 
     // Player listener for cleanup on release
     private var playerListener: Player.Listener? = null
@@ -365,8 +368,13 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         handler?.post { player?.playbackParameters = PlaybackParameters(speed) }
     }
 
-    fun selectAudioTrack(index: Int) {
+    fun selectAudioTrack(index: Int, generation: Long) {
         handler?.post {
+            if (generation != trackGeneration) {
+                Log.e(TAG, "selectAudioTrack($index): stale track list, generation $generation but current is $trackGeneration")
+                staleSelections++
+                return@post
+            }
             val ref = audioRefs.getOrNull(index)
             val p = player
             if (ref == null || p == null) {
@@ -379,8 +387,13 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         }
     }
 
-    fun selectSubtitleTrack(index: Int) {
+    fun selectSubtitleTrack(index: Int, generation: Long) {
         handler?.post {
+            if (generation != trackGeneration) {
+                Log.e(TAG, "selectSubtitleTrack($index): stale track list, generation $generation but current is $trackGeneration")
+                staleSelections++
+                return@post
+            }
             val p = player ?: return@post
             val builder = p.trackSelectionParameters.buildUpon()
             if (index < 0) {
@@ -499,8 +512,17 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         for (c in chapters.sortedBy { it.startTimeMs }) {
             sb.append("C\t${c.startTimeMs}\t${c.endTimeMs}\t${escapeField(chapterTitle(c))}\n")
         }
-        val maxBitrate = player?.trackSelectionParameters?.maxVideoBitrate ?: Int.MAX_VALUE
-        sb.append("X\t${if (maxBitrate == Int.MAX_VALUE) "" else maxBitrate.toString()}\n")
+        val params = player?.trackSelectionParameters
+        val maxBitrate = params?.maxVideoBitrate ?: Int.MAX_VALUE
+        val maxWidth = params?.maxVideoWidth ?: Int.MAX_VALUE
+        val maxHeight = params?.maxVideoHeight ?: Int.MAX_VALUE
+        if (maxBitrate == Int.MAX_VALUE) {
+            sb.append("X\t\n")
+        } else {
+            sb.append("X\t$maxBitrate\t${if (maxWidth == Int.MAX_VALUE) 0 else maxWidth}\t${if (maxHeight == Int.MAX_VALUE) 0 else maxHeight}\n")
+        }
+        trackGeneration += 1
+        sb.append("G\t$trackGeneration\n")
         nativeOnMediaInfo(nativeHandle, sb.toString())
     }
 

@@ -26,10 +26,12 @@ class SelfTestActivity : Activity() {
             MediaCodecUtil.getDecoderInfos(mimeType, secure, tunneling)
                 .filterNot { it.name.contains("goldfish") }
         }
-        val renderers = DefaultRenderersFactory(applicationContext)
-            .setMediaCodecSelector(selector)
-            .setEnableDecoderFallback(true)
-        LuminaVideo.init(this, ExoPlayer.Builder(applicationContext, renderers))
+        LuminaVideo.initWithBuilderFactory(this) { context ->
+            val renderers = DefaultRenderersFactory(context)
+                .setMediaCodecSelector(selector)
+                .setEnableDecoderFallback(true)
+            ExoPlayer.Builder(context, renderers)
+        }
         super.onCreate(savedInstanceState)
         Thread {
             try {

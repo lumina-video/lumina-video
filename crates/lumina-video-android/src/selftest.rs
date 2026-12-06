@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use lumina_video::media::android_video::AndroidVideoDecoder;
@@ -138,6 +139,13 @@ fn run_container(report: &mut Report, url: &str) {
         format!("selected_audio={:?}", media(&dec).snapshot().selected_audio),
     );
 
+    let stale = dec.stale_selection_refused().unwrap_or(false);
+    report.line(
+        "container.stale_selection_refused",
+        stale && media(&dec).snapshot().selected_audio == Some(1),
+        format!("bridge_refused={stale}"),
+    );
+
     let _ = dec.select_subtitle_track(Some(0));
     let sub_zero = wait_for(&mut dec, 10, |d| {
         (media(d).snapshot().selected_subtitle == Some(0)).then_some(())
@@ -196,9 +204,12 @@ fn run_container(report: &mut Report, url: &str) {
         format!("speed={}", media(&dec).snapshot().speed),
     );
 
+    let before_seek = position(&dec);
     let _ = dec.seek(Duration::from_secs(1));
     let _ = wait_for(&mut dec, 5, |d| {
-        (position(d) >= Duration::from_millis(900)).then_some(())
+        let p = position(d);
+        (p != before_seek && p >= Duration::from_millis(900) && p < Duration::from_millis(2500))
+            .then_some(())
     });
     let p0 = position(&dec);
     let t0 = Instant::now();
@@ -288,18 +299,43 @@ fn run_hls(report: &mut Report, url: &str) {
     report.line("hls.variant_auto", auto.is_some(), "");
 }
 
+static CONTEXT_INIT: Once = Once::new();
+
+fn initialize_context_once(env: &jni::JNIEnv, activity: &jni::objects::JObject) {
+    CONTEXT_INIT.call_once(|| {
+        let Ok(app) = env.get_java_vm().and_then(|vm| {
+            let mut env = env.unsafe_clone();
+            let app = env
+                .call_method(
+                    activity,
+                    "getApplicationContext",
+                    "()Landroid/content/Context;",
+                    &[],
+                )?
+                .l()?;
+            let global = env.new_global_ref(app)?;
+            Ok((vm, global))
+        }) else {
+            return;
+        };
+        let (vm, global) = app;
+        let raw = global.as_obj().as_raw();
+        std::mem::forget(global);
+        unsafe {
+            ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), raw.cast());
+        }
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_luminavideo_demo_SelfTestActivity_nativeRun(
     env: jni::JNIEnv,
     this: jni::objects::JObject,
 ) {
-    if let (Ok(vm), Ok(context)) = (env.get_java_vm(), env.new_global_ref(&this)) {
-        let raw = context.as_obj().as_raw();
-        std::mem::forget(context);
-        unsafe {
-            ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), raw.cast());
-        }
+    if !std::path::Path::new(TRIGGER_PATH).exists() {
+        return;
     }
+    initialize_context_once(&env, &this);
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(tracing::log::LevelFilter::Debug)
