@@ -2215,9 +2215,8 @@ impl WindowsVideoDecoder {
                 let _ = reader.SetStreamSelection(s.reader_index, false);
             }
         }
-        let audio_format = chosen.and_then(|(_, s)| {
-            Self::configure_audio_stream(&reader, s, self.debug_logging).ok()
-        });
+        let audio_format = chosen
+            .and_then(|(_, s)| Self::configure_audio_stream(&reader, s, self.debug_logging).ok());
         let rate = RateControl::new(&reader);
         let metadata = Self::extract_metadata(&reader, self.debug_logging)
             .unwrap_or_else(|_| self.metadata.clone());

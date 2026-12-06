@@ -387,7 +387,7 @@ pub fn download_hls_vod(playlist_url: &str, dest: &std::path::Path) -> Result<()
     let mut fetched = hls_fetch(&runtime, playlist_url, MAX_BODY_BYTES, None)?;
     let mut body = String::from_utf8_lossy(&fetched.bytes).into_owned();
     let mut media = crate::media_info::parse_hls_media(&fetched.final_url, &body);
-    if media.parts.is_empty() {
+    if body.contains("#EXT-X-STREAM-INF:") {
         let variants = crate::media_info::parse_variants(&fetched.final_url, &body);
         let first = variants
             .first()

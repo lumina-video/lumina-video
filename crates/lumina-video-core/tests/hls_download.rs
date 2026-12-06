@@ -50,7 +50,14 @@ fn playlist(lines: &str) -> Vec<u8> {
 #[test]
 fn segments_download_in_order_and_a_middle_404_fails_the_download() {
     let mut routes: Routes = HashMap::new();
-    routes.insert("/v.m3u8", (200, playlist("#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXTINF:1,\nc.ts\n"), None));
+    routes.insert(
+        "/v.m3u8",
+        (
+            200,
+            playlist("#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXTINF:1,\nc.ts\n"),
+            None,
+        ),
+    );
     routes.insert("/a.ts", (200, b"AA".to_vec(), None));
     routes.insert("/c.ts", (200, b"CC".to_vec(), None));
     let port = serve(routes);
@@ -59,7 +66,10 @@ fn segments_download_in_order_and_a_middle_404_fails_the_download() {
     assert!(err.contains("404"), "{err}");
 
     let mut routes: Routes = HashMap::new();
-    routes.insert("/v.m3u8", (200, playlist("#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n"), None));
+    routes.insert(
+        "/v.m3u8",
+        (200, playlist("#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n"), None),
+    );
     routes.insert("/a.ts", (200, b"AA".to_vec(), None));
     routes.insert("/b.ts", (200, b"BB".to_vec(), None));
     let port = serve(routes);
@@ -86,7 +96,11 @@ fn a_master_playlist_downloads_its_first_variant() {
     let mut routes: Routes = HashMap::new();
     routes.insert(
         "/m.m3u8",
-        (200, b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nlow.m3u8\n".to_vec(), None),
+        (
+            200,
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nlow.m3u8\n".to_vec(),
+            None,
+        ),
     );
     routes.insert("/low.m3u8", (200, playlist("#EXTINF:1,\ns.ts\n"), None));
     routes.insert("/s.ts", (200, b"LOW".to_vec(), None));
@@ -102,7 +116,11 @@ fn encrypted_playlists_are_refused_before_any_segment_is_written() {
     let mut routes: Routes = HashMap::new();
     routes.insert(
         "/v.m3u8",
-        (200, playlist("#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"\n#EXTINF:1,\ns.ts\n"), None),
+        (
+            200,
+            playlist("#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"\n#EXTINF:1,\ns.ts\n"),
+            None,
+        ),
     );
     routes.insert("/s.ts", (200, b"CIPHER".to_vec(), None));
     let port = serve(routes);
@@ -119,7 +137,9 @@ fn a_whole_file_reply_to_a_ranged_request_is_sliced() {
         "/v.m3u8",
         (
             200,
-            playlist("#EXT-X-BYTERANGE:3@0\n#EXTINF:1,\nf.ts\n#EXT-X-BYTERANGE:3\n#EXTINF:1,\nf.ts\n"),
+            playlist(
+                "#EXT-X-BYTERANGE:3@0\n#EXTINF:1,\nf.ts\n#EXT-X-BYTERANGE:3\n#EXTINF:1,\nf.ts\n",
+            ),
             None,
         ),
     );

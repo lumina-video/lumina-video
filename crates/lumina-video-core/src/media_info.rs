@@ -652,7 +652,11 @@ mod tests {
     fn hls_map_changes_stay_in_segment_order() {
         let body = "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:2,\ns0.m4s\n#EXTINF:2,\ns1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:2,\ns2.m4s\n#EXT-X-ENDLIST\n";
         let m = parse_hls_media("http://h/v.m3u8", body);
-        let order: Vec<&str> = m.parts.iter().map(|p| p.uri.rsplit('/').next().unwrap()).collect();
+        let order: Vec<&str> = m
+            .parts
+            .iter()
+            .map(|p| p.uri.rsplit('/').next().unwrap())
+            .collect();
         assert_eq!(order, vec!["a.mp4", "s0.m4s", "s1.m4s", "b.mp4", "s2.m4s"]);
     }
 
@@ -667,9 +671,12 @@ mod tests {
 
     #[test]
     fn hls_key_method_is_reported_unless_none() {
-        let aes = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
+        let aes =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
         assert_eq!(
-            parse_hls_media("http://h/v.m3u8", aes).encryption.as_deref(),
+            parse_hls_media("http://h/v.m3u8", aes)
+                .encryption
+                .as_deref(),
             Some("AES-128")
         );
         let none = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
