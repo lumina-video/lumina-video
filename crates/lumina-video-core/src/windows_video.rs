@@ -2017,7 +2017,6 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
         self.eof.load(Ordering::SeqCst)
     }
 
-    /// Windows Media Foundation handles audio internally - no separate FFmpeg audio thread needed.
     fn handles_audio_internally(&self) -> bool {
         true
     }
@@ -2245,10 +2244,6 @@ impl Drop for WindowsVideoDecoder {
     }
 }
 
-// SAFETY: every COM object held is created under the process wide multithreaded
-// apartment (ComGuard holds an MTA usage cookie), so the interfaces are
-// free threaded. The decoder is moved once from the init thread to the decode
-// thread and only ever used by one thread at a time.
 unsafe impl Send for WindowsVideoDecoder {}
 
 #[cfg(test)]

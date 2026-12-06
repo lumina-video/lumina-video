@@ -46,6 +46,8 @@ Tested on Windows 11 (build 26100) with the `windows-native-video` feature, a ge
 | Speed | Works from 0.25 to 4.0 through `IMFRateControl`. The value in `media_info().speed` is updated only after the source reports the new rate. Non finite and out of range rates are rejected and the previous rate stays. A seek keeps the rate. |
 | DASH variants | Not available. |
 
+`WindowsVideoDecoder` is marked `Send` by hand. Every COM object it holds is created under the process wide multithreaded apartment (the decoder keeps an MTA usage cookie for its lifetime), so the interfaces are free threaded. The decoder is created on the init thread, moved once to the decode thread and only used by one thread at a time.
+
 Audio output is not connected on Windows yet: the decoder produces PCM through `read_audio_sample`, but nothing feeds it to `WindowsAudioPlayback`, so `CorePlayer` plays video without sound. The tests decode the PCM and check the tone frequency of each track.
 
 ## Linux
