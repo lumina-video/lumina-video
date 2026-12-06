@@ -41,7 +41,8 @@ pub fn unsupported_codec_error(codec_id: &str) -> VideoError {
 
 #[cfg(target_os = "macos")]
 fn hardware_av1_available() -> bool {
-    crate::mkv_video::hardware_decode_supported(crate::mkv_video::FOURCC_AV01)
+    static HW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HW.get_or_init(|| crate::mkv_video::hardware_decode_supported(crate::mkv_video::FOURCC_AV01))
 }
 
 pub fn open_matroska_video(url: &str) -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
