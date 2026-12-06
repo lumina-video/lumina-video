@@ -3073,6 +3073,7 @@ dependencies = [
  "egui-winit",
  "jni 0.21.1",
  "lumina-video",
+ "lumina-video-core",
  "ndk-context",
  "tracing",
  "wgpu",

@@ -58,6 +58,10 @@
                 android:name="android.app.lib_name"
                 android:value="lumina_video_android" />
         </activity>
+
+        <activity
+            android:name=".SelfTestActivity"
+            android:exported="true" />
     </application>
 
 </manifest>

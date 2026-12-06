@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # lumina-video (Android zero-copy is always-on)
 lumina-video = { path = "../lumina-video" }
+lumina-video-core = { path = "../lumina-video-core" }
 
 # Core egui for the demo app
 egui = { workspace = true }
