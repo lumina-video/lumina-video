@@ -214,6 +214,16 @@ pub fn record_sink_caps(caps: SinkCaps) {
     *LAST_SINK_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = Some(caps);
 }
 
+static NEGOTIATED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn record_negotiated(caps: String) {
+    *NEGOTIATED.lock().unwrap_or_else(|e| e.into_inner()) = Some(caps);
+}
+
+pub fn negotiated_sink_caps() -> Option<String> {
+    NEGOTIATED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn last_sink_caps() -> SinkCaps {
     LAST_SINK_CAPS
         .lock()

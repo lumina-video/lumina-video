@@ -1162,6 +1162,16 @@ impl ZeroCopyGStreamerDecoder {
         let pad = filter
             .static_pad("sink")
             .ok_or_else(|| VideoError::DecoderInit("capsfilter has no sink pad".into()))?;
+        if let Some(sink_pad) = sink.static_pad("sink") {
+            sink_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+                if let Some(gst::PadProbeData::Event(ev)) = &info.data {
+                    if let gst::EventView::Caps(c) = ev.view() {
+                        crate::audio_policy::record_negotiated(c.caps().to_string());
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         let ghost = gst::GhostPad::with_target(&pad)
             .map_err(|e| VideoError::DecoderInit(format!("Failed to create sink ghost pad: {e}")))?;
         bin.add_pad(&ghost)
