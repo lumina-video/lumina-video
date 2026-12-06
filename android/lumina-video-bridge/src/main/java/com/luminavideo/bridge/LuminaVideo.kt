@@ -45,6 +45,7 @@ object LuminaVideo {
     private val initialized = AtomicBoolean(false)
     private var appContext: Context? = null
     private var customBuilder: ExoPlayer.Builder? = null
+    private var builderFactory: ((Context) -> ExoPlayer.Builder)? = null
 
     /** All bridges created via [createPlayer], tracked for lifecycle cleanup. */
     private val activeBridges = mutableListOf<ExoPlayerBridge>()
@@ -60,6 +61,12 @@ object LuminaVideo {
      *                (e.g., custom MediaSource factories, bandwidth meters).
      *                If null, a default builder is used.
      */
+    @JvmStatic
+    fun initWithBuilderFactory(activity: Activity, factory: (Context) -> ExoPlayer.Builder) {
+        builderFactory = factory
+        init(activity, null)
+    }
+
     @JvmStatic
     @JvmOverloads
     fun init(activity: Activity, builder: ExoPlayer.Builder? = null) {
@@ -87,6 +94,7 @@ object LuminaVideo {
                     // and register a fresh lifecycle observer
                     appContext = null
                     customBuilder = null
+                    builderFactory = null
                     initialized.set(false)
                 }
             })
@@ -113,7 +121,7 @@ object LuminaVideo {
         }
 
         val bridge = ExoPlayerBridge(nativeHandle)
-        if (!bridge.initializeWithPlayer(ctx, customBuilder)) {
+        if (!bridge.initializeWithPlayer(ctx, builderFactory?.invoke(ctx) ?: customBuilder)) {
             Log.e(TAG, "createPlayer() failed: ExoPlayer creation timed out or threw")
             return null
         }

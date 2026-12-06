@@ -316,7 +316,7 @@ fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn finish_variants(mut found: Vec<Variant>) -> Vec<Variant> {
+pub fn finish_variants(mut found: Vec<Variant>) -> Vec<Variant> {
     found.sort_by(|a, b| b.height.cmp(&a.height).then(b.bitrate.cmp(&a.bitrate)));
     found.dedup_by(|a, b| a.bitrate == b.bitrate && a.height == b.height);
     for (i, v) in found.iter_mut().enumerate() {
