@@ -6,7 +6,7 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 
 | Platform | Decoder | HW Decode | Rendering | Status |
 |----------|---------|-----------|-----------|--------|
-| macOS | VideoToolbox | Yes | Zero-copy (MP4); CPU for MKV | **Tested** |
+| macOS | VideoToolbox | Yes | Zero-copy (MP4, MKV and WebM with H.264, HEVC, VP9); CPU for AV1 without hardware | **Tested** |
 | Linux | GStreamer + VA-API | Yes | Zero-copy (DMABuf → Vulkan) | **Tested** |
 | Android | ExoPlayer + MediaCodec | Yes | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement + hls.js | Yes (browser) | GPU-to-GPU (WebGPU) | **Tested** |
@@ -21,7 +21,9 @@ Detailed platform requirements, supported codecs, and hardware specifications.
   - Apple Silicon (M1, M2, M3, M4) — native hardware decode
   - Intel Macs with QuickSync (2012 and later)
 - **Codecs**: H.264, HEVC, VP9, AV1 (M3+ for AV1)
-- **Containers**: MP4, MOV, HLS native; MKV/WebM require `ffmpeg` feature
+- **Containers**: MP4, MOV, HLS through AVFoundation; MKV and WebM through a pure Rust demuxer (`matroska-demuxer`) feeding VideoToolbox, with local files and HTTP range requests
+- **MKV and WebM video**: H.264, HEVC and VP9 decode on VideoToolbox. AV1 decodes on VideoToolbox when `VTIsHardwareDecodeSupported` says so and otherwise in software with `rav1d`. **VP8 is not supported on macOS** (no hardware decoder, no allowed pure Rust decoder): opening a VP8 file fails with `Unsupported format: VP8 video in MKV or WebM is not supported on this platform`
+- **MKV and WebM audio**: Opus, Vorbis, AAC, FLAC, MP3, MP2 and PCM. Other codecs are listed but not played
 
 ### Tracks, chapters, quality and speed
 

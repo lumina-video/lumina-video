@@ -45,15 +45,15 @@ impl Av1Decoder {
             .video()
             .ok_or_else(|| VideoError::DecoderInit("video track without video settings".into()))?;
         let scale_ns = file.info().timestamp_scale().get();
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8) as i32)
-            .unwrap_or(4);
+        let threads = 4;
+        let delay: i32 = 1;
         let mut settings = std::mem::MaybeUninit::<Dav1dSettings>::uninit();
         let mut ctx: Option<Dav1dContext> = None;
         let status = unsafe {
             dav1d_default_settings(NonNull::new_unchecked(settings.as_mut_ptr()));
             let mut settings = settings.assume_init();
             settings.n_threads = threads;
+            settings.max_frame_delay = delay;
             dav1d_open(
                 Some(NonNull::from(&mut ctx)),
                 Some(NonNull::from(&mut settings)),
