@@ -414,6 +414,57 @@ pub fn is_adaptive_url(url: &str) -> bool {
     path.ends_with(".m3u8") || path.ends_with(".mpd")
 }
 
+pub fn normalize_language(tag: &str) -> Option<String> {
+    let tag = tag.trim().to_ascii_lowercase();
+    let primary = tag.split(['-', '_']).next().unwrap_or("");
+    if primary.is_empty() || primary == "und" || primary == "zxx" {
+        return None;
+    }
+    if primary.len() == 2 {
+        return Some(primary.to_string());
+    }
+    const THREE_TO_TWO: &[(&str, &str)] = &[
+        ("eng", "en"),
+        ("fra", "fr"),
+        ("fre", "fr"),
+        ("deu", "de"),
+        ("ger", "de"),
+        ("spa", "es"),
+        ("ita", "it"),
+        ("por", "pt"),
+        ("rus", "ru"),
+        ("jpn", "ja"),
+        ("kor", "ko"),
+        ("zho", "zh"),
+        ("chi", "zh"),
+        ("ara", "ar"),
+        ("hin", "hi"),
+        ("nld", "nl"),
+        ("dut", "nl"),
+        ("swe", "sv"),
+        ("nor", "no"),
+        ("dan", "da"),
+        ("fin", "fi"),
+        ("pol", "pl"),
+        ("tur", "tr"),
+        ("ces", "cs"),
+        ("cze", "cs"),
+        ("ell", "el"),
+        ("gre", "el"),
+        ("heb", "he"),
+        ("hun", "hu"),
+        ("ukr", "uk"),
+        ("vie", "vi"),
+        ("tha", "th"),
+        ("ind", "id"),
+    ];
+    THREE_TO_TWO
+        .iter()
+        .find(|(three, _)| *three == primary)
+        .map(|(_, two)| (*two).to_string())
+        .or(Some(primary.to_string()))
+}
+
 pub fn subtitle_flags_from_title(title: &str) -> (bool, bool) {
     let lower = title.to_ascii_lowercase();
     let forced = lower.contains("forced");
@@ -477,6 +528,18 @@ mod tests {
         let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n#EXT-X-MEDIA-SEQUENCE:0\n\nlow.m3u8\n";
         let v = parse_hls_master(body);
         assert_eq!(v[0].uri.as_deref(), Some("low.m3u8"));
+    }
+
+    #[test]
+    fn language_tags_are_normalised_to_two_letters() {
+        assert_eq!(normalize_language("eng").as_deref(), Some("en"));
+        assert_eq!(normalize_language("fra").as_deref(), Some("fr"));
+        assert_eq!(normalize_language("fre").as_deref(), Some("fr"));
+        assert_eq!(normalize_language("en-US").as_deref(), Some("en"));
+        assert_eq!(normalize_language("pt_BR").as_deref(), Some("pt"));
+        assert_eq!(normalize_language("und"), None);
+        assert_eq!(normalize_language(""), None);
+        assert_eq!(normalize_language("tlh").as_deref(), Some("tlh"));
     }
 
     #[test]
