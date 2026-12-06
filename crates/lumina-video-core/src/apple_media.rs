@@ -18,8 +18,8 @@ use objc2_core_media::{
 use objc2_foundation::{NSArray, NSAttributedString, NSLocale, NSObject, NSObjectProtocol};
 
 use crate::media_info::{
-    strip_markup, subtitle_flags_from_title, AudioTrack, Chapter, EmbeddedCue, MediaInfoHandle,
-    SubtitleKind, SubtitleTrackInfo,
+    subtitle_flags_from_title, AudioTrack, Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind,
+    SubtitleTrackInfo,
 };
 use crate::video::VideoError;
 
@@ -47,6 +47,35 @@ pub fn is_bitmap_subtype(codec: &str) -> bool {
 
 fn duration_of(time: CMTime) -> Option<Duration> {
     crate::macos_video::cmtime_to_duration(time)
+}
+
+pub fn join_cue_text(parts: impl Iterator<Item = String>) -> String {
+    parts
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageKey(pub Option<String>);
+
+pub fn pair_unique_by_language(
+    options: &[LanguageKey],
+    tracks: &[LanguageKey],
+) -> Vec<Option<usize>> {
+    options
+        .iter()
+        .map(|option| {
+            let same_option = options.iter().filter(|o| *o == option).count();
+            let mut matching = tracks.iter().enumerate().filter(|(_, t)| *t == option);
+            let first = matching.next();
+            match (same_option, first, matching.next()) {
+                (1, Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 struct LegibleIvars {
@@ -82,12 +111,7 @@ define_class!(
                 .and_then(|i| snapshot.subtitle_tracks.iter().find(|t| t.index == i))
                 .map(|t| t.id.clone());
             media.end_cues_at(start, stream.as_deref());
-            let text = strings
-                .iter()
-                .map(|s| strip_markup(&s.string().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = join_cue_text(strings.iter().map(|s| s.string().to_string()));
             if text.is_empty() {
                 return;
             }
@@ -117,22 +141,7 @@ impl Group {
     fn load(asset: &AVAsset, characteristic: &objc2_foundation::NSString) -> Option<Self> {
         #[allow(deprecated)]
         let group = unsafe { asset.mediaSelectionGroupForMediaCharacteristic(characteristic) }?;
-        let all = unsafe { group.options() }.to_vec();
-        let forced = |o: &AVMediaSelectionOption| {
-            has_characteristic(o, unsafe {
-                AVMediaCharacteristicContainsOnlyForcedSubtitles
-            })
-        };
-        let options = all
-            .iter()
-            .filter(|o| {
-                !forced(o)
-                    || !all
-                        .iter()
-                        .any(|n| !forced(n) && option_language(n) == option_language(o))
-            })
-            .cloned()
-            .collect();
+        let options = unsafe { group.options() }.to_vec();
         Some(Self { group, options })
     }
 
@@ -197,8 +206,9 @@ fn has_characteristic(
         .unwrap_or(false)
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct AudioDetails {
+    language: Option<String>,
     channels: Option<u32>,
     sample_rate: Option<u32>,
     bitrate: Option<u32>,
@@ -215,6 +225,14 @@ fn audio_details(asset: &AVAsset) -> Vec<AudioDetails> {
         .map(|track| {
             let bitrate = unsafe { track.estimatedDataRate() };
             let mut details = AudioDetails {
+                language: unsafe { track.extendedLanguageTag() }
+                    .map(|t| t.to_string())
+                    .or_else(|| {
+                        unsafe { track.languageCode() }.map(|c| {
+                            NSLocale::canonicalLanguageIdentifierFromString(&c).to_string()
+                        })
+                    })
+                    .filter(|t| !t.is_empty() && t != "und"),
                 bitrate: (bitrate > 0.0).then_some(bitrate as u32),
                 ..Default::default()
             };
@@ -329,17 +347,27 @@ impl AppleMediaTracker {
             return Vec::new();
         };
         let default = unsafe { group.group.defaultOption() };
-        let matched = details.len() == group.options.len();
+        let option_keys: Vec<LanguageKey> = group
+            .options
+            .iter()
+            .map(|o| LanguageKey(option_language(o)))
+            .collect();
+        let track_keys: Vec<LanguageKey> = details
+            .iter()
+            .map(|d| LanguageKey(d.language.clone()))
+            .collect();
+        let pairing = pair_unique_by_language(&option_keys, &track_keys);
         group
             .options
             .iter()
             .enumerate()
             .map(|(i, option)| {
-                let d = if matched {
-                    details[i]
-                } else {
-                    AudioDetails::default()
-                };
+                let d = pairing
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|t| details.get(t).cloned())
+                    .unwrap_or_default();
                 AudioTrack {
                     index: i as u32,
                     id: format!("audio-{i}"),
@@ -497,6 +525,36 @@ impl AppleMediaTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cue_text_keeps_literal_angle_brackets() {
+        let text = join_cue_text(
+            ["<door closes>", "Use <name> here", "  "]
+                .into_iter()
+                .map(String::from),
+        );
+        assert_eq!(text, "<door closes>\nUse <name> here");
+    }
+
+    #[test]
+    fn audio_details_pair_only_by_unique_language() {
+        let key = |l: &str| LanguageKey(Some(l.to_string()));
+        let options = [key("en"), key("fr")];
+        let tracks = [key("fr"), key("en")];
+        assert_eq!(
+            pair_unique_by_language(&options, &tracks),
+            vec![Some(1), Some(0)]
+        );
+        let twin_options = [key("en"), key("en")];
+        assert_eq!(
+            pair_unique_by_language(&twin_options, &[key("en"), key("en")]),
+            vec![None, None]
+        );
+        assert_eq!(
+            pair_unique_by_language(&[key("de")], &[key("en")]),
+            vec![None]
+        );
+    }
 
     #[test]
     fn fourcc_codes_become_codec_names() {

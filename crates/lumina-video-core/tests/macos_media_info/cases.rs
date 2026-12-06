@@ -61,13 +61,16 @@ fn tracks_and_chapters_are_listed(mov: &Path) {
     assert!(info.audio_tracks[0].default);
     assert_eq!(info.selected_audio, Some(0));
 
-    assert_eq!(info.subtitle_tracks.len(), 2, "{info:?}");
+    assert_eq!(info.subtitle_tracks.len(), 4, "{info:?}");
     assert!(info
         .subtitle_tracks
         .iter()
         .all(|t| t.kind == SubtitleKind::Text));
     assert!(!info.subtitle_tracks[0].forced);
-    assert_eq!(info.subtitle_tracks[1].language.as_deref(), Some("fr"));
+    assert!(info.subtitle_tracks[1].forced);
+    assert_eq!(info.subtitle_tracks[1].language.as_deref(), Some("en"));
+    assert_eq!(info.subtitle_tracks[2].language.as_deref(), Some("fr"));
+    assert!(info.subtitle_tracks[3].forced);
     assert_eq!(info.selected_subtitle, None);
 
     assert_eq!(info.chapters.len(), 2, "{info:?}");
@@ -196,6 +199,12 @@ fn build_hls(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_plain_relative(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
@@ -221,8 +230,11 @@ fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                     .next()
                     .unwrap_or("")
                     .to_string();
-                match std::fs::read(root.join(&path)) {
-                    Ok(body) => {
+                let served = is_plain_relative(&path)
+                    .then(|| std::fs::read(root.join(&path)).ok())
+                    .flatten();
+                match served {
+                    Some(body) => {
                         let ctype = if path.ends_with(".m3u8") {
                             "application/vnd.apple.mpegurl"
                         } else {
@@ -235,7 +247,7 @@ fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                         let _ = stream.write_all(head.as_bytes());
                         let _ = stream.write_all(&body);
                     }
-                    Err(_) => {
+                    None => {
                         let _ = stream.write_all(
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                         );
@@ -275,6 +287,14 @@ fn hls_variants_are_listed_and_selectable(dir: &Path) {
     stop.store(true, Ordering::Relaxed);
 }
 
+fn fixture_server_refuses_paths_outside_root() {
+    assert!(is_plain_relative("master.m3u8"));
+    assert!(is_plain_relative("s_0_1.m4s"));
+    assert!(!is_plain_relative("../secret"));
+    assert!(!is_plain_relative("a/../../secret"));
+    assert!(!is_plain_relative("/etc/passwd"));
+}
+
 fn plain_file_has_no_variants(mov: &Path) {
     let mut decoder = open(&format!("file://{}", mov.display()));
     info_with_tracks(&mut decoder);
@@ -298,7 +318,7 @@ pub fn main() {
     }
     let dir = common::scratch_dir("apple-media");
     let mov = common::rich_mp4(&dir);
-    let filter = std::env::args().nth(1);
+    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
 
     let cases: Vec<Case> = vec![
         ("tracks_and_chapters_are_listed", {
@@ -316,6 +336,9 @@ pub fn main() {
         ("speed_is_validated_and_kept_across_seek", {
             let m = mov.clone();
             Box::new(move || speed_is_validated_and_kept_across_seek(&m))
+        }),
+        ("fixture_server_refuses_paths_outside_root", {
+            Box::new(fixture_server_refuses_paths_outside_root)
         }),
         ("plain_file_has_no_variants", {
             let m = mov.clone();
