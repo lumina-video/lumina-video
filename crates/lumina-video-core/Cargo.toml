@@ -110,6 +110,11 @@ poll-promise = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+lewton = "0.10"
+matroska-demuxer = "0.8"
+rubato = "5.1"
+
 [features]
 default = []
 vendored-runtime = []
