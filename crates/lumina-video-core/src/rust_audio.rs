@@ -28,6 +28,34 @@ const AUDIO_CODECS: &[&str] = &[
     "A_PCM/FLOAT/IEEE",
 ];
 const RESAMPLE_CHUNK: usize = 1024;
+
+fn make_resampler(from: u32, to: u32) -> Result<Box<dyn Resampler<f32>>, String> {
+    let ratio = to as f64 / from as f64;
+    if ratio < 1.0 {
+        return Ok(Box::new(
+            Fft::<f32>::new(
+                from as usize,
+                to as usize,
+                RESAMPLE_CHUNK,
+                2,
+                FixedSync::Input,
+            )
+            .map_err(|e| format!("resampler: {e}"))?,
+        ));
+    }
+    let boxed: Box<dyn Resampler<f32>> = Box::new(
+        rubato::Async::<f32>::new_poly(
+            ratio,
+            1.1,
+            rubato::PolynomialDegree::Cubic,
+            RESAMPLE_CHUNK,
+            2,
+            rubato::FixedAsync::Input,
+        )
+        .map_err(|e| format!("resampler: {e}"))?,
+    );
+    Ok(boxed)
+}
 const MAX_OPUS_FRAME: usize = 5760;
 
 enum Codec {
@@ -36,11 +64,6 @@ enum Codec {
         channels: usize,
         skip_left: usize,
         scratch: Vec<f32>,
-    },
-    Vorbis {
-        ident: Box<lewton::header::IdentHeader>,
-        setup: Box<lewton::header::SetupHeader>,
-        window: lewton::audio::PreviousWindowRight,
     },
     Symphonia {
         decoder: Box<dyn SymphoniaDecoder>,
@@ -83,25 +106,9 @@ impl Codec {
                     channels.min(2),
                 ))
             }
-            "A_VORBIS" if std::env::var_os("LV_VORBIS_SYMPHONIA").is_none() => {
-                let (ident, setup) = vorbis_headers(private)?;
-                let channels = ident.audio_channels as usize;
-                let rate = ident.audio_sample_rate;
-                Ok((
-                    Self::Vorbis {
-                        ident: Box::new(ident),
-                        setup: Box::new(setup),
-                        window: lewton::audio::PreviousWindowRight::new(),
-                    },
-                    rate,
-                    channels,
-                ))
-            }
             "A_VORBIS" => {
-                let (ident, _) = vorbis_headers(private)?;
+                let (channels, rate) = vorbis_format(private)?;
                 let extra = vorbis_symphonia_extra(private)?;
-                let rate = ident.audio_sample_rate;
-                let channels = ident.audio_channels as usize;
                 let mut params = CodecParameters::new();
                 params
                     .for_codec(CODEC_TYPE_VORBIS)
@@ -224,7 +231,6 @@ impl Codec {
     fn name(&self) -> &'static str {
         match self {
             Self::Opus { .. } => "opus",
-            Self::Vorbis { .. } => "vorbis",
             Self::Symphonia { name, .. } => name,
         }
     }
@@ -237,7 +243,6 @@ impl Codec {
                 let _ = decoder.reset_state();
                 *skip_left = 0;
             }
-            Self::Vorbis { window, .. } => *window = lewton::audio::PreviousWindowRight::new(),
             Self::Symphonia { decoder, .. } => decoder.reset(),
         }
     }
@@ -262,22 +267,6 @@ impl Codec {
                 Ok(Some(Decoded {
                     interleaved: out,
                     channels: *channels,
-                }))
-            }
-            Self::Vorbis {
-                ident,
-                setup,
-                window,
-            } => {
-                let samples: lewton::samples::InterleavedSamples<f32> =
-                    lewton::audio::read_audio_packet_generic(ident, setup, data, window)
-                        .map_err(|e| AudioError::DecodeFailed(format!("vorbis: {e:?}")))?;
-                if samples.samples.is_empty() {
-                    return Ok(None);
-                }
-                Ok(Some(Decoded {
-                    interleaved: samples.samples,
-                    channels: samples.channel_count,
                 }))
             }
             Self::Symphonia { decoder, name } => {
@@ -355,20 +344,19 @@ fn vorbis_packets(private: &[u8]) -> Result<Vec<&[u8]>, AudioError> {
     Ok(packets)
 }
 
-fn vorbis_headers(
-    private: &[u8],
-) -> Result<(lewton::header::IdentHeader, lewton::header::SetupHeader), AudioError> {
-    let bad = |m: &str| AudioError::DecoderInit(format!("vorbis headers: {m}"));
+fn vorbis_format(private: &[u8]) -> Result<(usize, u32), AudioError> {
+    let bad = || AudioError::DecoderInit("vorbis: bad identification header".into());
     let packets = vorbis_packets(private)?;
-    let ident =
-        lewton::header::read_header_ident(packets[0]).map_err(|e| bad(&format!("{e:?}")))?;
-    let setup = lewton::header::read_header_setup(
-        packets[2],
-        ident.audio_channels,
-        (ident.blocksize_0, ident.blocksize_1),
-    )
-    .map_err(|e| bad(&format!("{e:?}")))?;
-    Ok((ident, setup))
+    let ident = packets.first().ok_or_else(bad)?;
+    let channels = *ident.get(11).ok_or_else(bad)? as usize;
+    let rate = u32::from_le_bytes(
+        ident
+            .get(12..16)
+            .ok_or_else(bad)?
+            .try_into()
+            .map_err(|_| bad())?,
+    );
+    Ok((channels, rate))
 }
 
 pub struct RustAudioDecoder {
@@ -378,7 +366,7 @@ pub struct RustAudioDecoder {
     codec: Codec,
     source_rate: u32,
     target_rate: u32,
-    resampler: Option<Fft<f32>>,
+    resampler: Option<Box<dyn Resampler<f32>>>,
     pending: Vec<f32>,
     read: usize,
     out_base: Duration,
@@ -398,16 +386,7 @@ impl RustAudioDecoder {
         let (codec, source_rate, _) = Codec::open(&track)?;
         let scale_ns = file.info().timestamp_scale().get();
         let resampler = if source_rate != target_sample_rate {
-            Some(
-                Fft::<f32>::new(
-                    source_rate as usize,
-                    target_sample_rate as usize,
-                    RESAMPLE_CHUNK,
-                    2,
-                    FixedSync::Input,
-                )
-                .map_err(|e| AudioError::DecoderInit(format!("resampler: {e}")))?,
-            )
+            Some(make_resampler(source_rate, target_sample_rate).map_err(AudioError::DecoderInit)?)
         } else {
             None
         };
@@ -571,14 +550,8 @@ impl RustAudioDecoder {
         self.codec.reset();
         if self.resampler.is_some() {
             self.resampler = Some(
-                Fft::<f32>::new(
-                    self.source_rate as usize,
-                    self.target_rate as usize,
-                    RESAMPLE_CHUNK,
-                    2,
-                    FixedSync::Input,
-                )
-                .map_err(|e| AudioError::SeekFailed(format!("resampler: {e}")))?,
+                make_resampler(self.source_rate, self.target_rate)
+                    .map_err(AudioError::SeekFailed)?,
             );
         }
         self.pending.clear();
