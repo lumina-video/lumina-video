@@ -599,10 +599,22 @@ impl CorePlayer {
     /// Gets the next frame to display from the scheduler.
     ///
     /// Returns `None` if no frame is ready. Updates internal position tracking.
-    pub fn poll_frame(&mut self) -> Option<VideoFrame> {
+    pub fn poll_frame(&mut self) -> Option<Arc<VideoFrame>> {
         self.sync_speed();
         let frame = self.scheduler.get_next_frame(&self.frame_queue);
-        if let Some(ref f) = frame {
+        self.track_position(frame.as_deref());
+        frame
+    }
+
+    pub fn poll_new_frame(&mut self) -> Option<Arc<VideoFrame>> {
+        self.sync_speed();
+        let frame = self.scheduler.next_new_frame(&self.frame_queue);
+        self.track_position(frame.as_deref());
+        frame
+    }
+
+    fn track_position(&mut self, frame: Option<&VideoFrame>) {
+        if let Some(f) = frame {
             match self.state {
                 VideoState::Playing { .. } => {
                     self.state = VideoState::Playing { position: f.pts };
@@ -613,11 +625,9 @@ impl CorePlayer {
                 VideoState::Ready | VideoState::Buffering { .. } | VideoState::Loading => {
                     self.state = VideoState::Playing { position: f.pts };
                 }
-                // Don't override Ended/Error — frame may be stale or spurious
                 VideoState::Ended | VideoState::Error(_) => {}
             }
         }
-        frame
     }
 
     /// Peeks at the next frame without removing it from the queue.

@@ -1136,7 +1136,9 @@ pub struct FrameScheduler {
     /// The current playback position (updated from frame PTS)
     current_position: Duration,
     /// The last frame that was displayed
-    current_frame: Option<VideoFrame>,
+    current_frame: Option<Arc<VideoFrame>>,
+    frame_serial: u64,
+    delivered_serial: u64,
     /// Time when playback started (or was resumed) - only set after first frame arrives
     playback_start_time: Option<std::time::Instant>,
     /// Position when playback started (synced to frame PTS)
@@ -1237,6 +1239,8 @@ impl FrameScheduler {
         Self {
             current_position: Duration::ZERO,
             current_frame: None,
+            frame_serial: 0,
+            delivered_serial: 0,
             playback_start_time: None,
             playback_start_position: Duration::ZERO,
             waiting_for_first_frame: false,
@@ -2027,7 +2031,7 @@ impl FrameScheduler {
     ///
     /// - If video behind audio → skip frames to catch up
     /// - If video ahead of audio → hold current frame (don't advance)
-    pub fn get_next_frame(&mut self, queue: &FrameQueue) -> Option<VideoFrame> {
+    pub fn get_next_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
         // If waiting for first frame, accept any frame to start the clock
         if self.waiting_for_first_frame {
             let queue_len = queue.len();
@@ -2044,7 +2048,9 @@ impl FrameScheduler {
                 queue_len
             );
             self.on_frame_received(frame.pts);
+            let frame = Arc::new(frame);
             self.current_frame = Some(frame.clone());
+            self.frame_serial += 1;
             self.stalled = false;
             self.advance_frame_pacing();
             // Record sync metrics for first frame
@@ -2319,7 +2325,9 @@ impl FrameScheduler {
                                 effective_bias_ms
                             );
                             self.current_position = frame.pts;
-                            self.current_frame = Some(frame.clone());
+                            let frame = Arc::new(frame);
+            self.current_frame = Some(frame.clone());
+            self.frame_serial += 1;
                             self.playback_start_time = Some(std::time::Instant::now());
                             self.playback_start_position = frame.pts;
                             self.advance_frame_pacing();
@@ -2345,7 +2353,9 @@ impl FrameScheduler {
                         );
                         if let Some(frame) = queue.pop() {
                             self.current_position = frame.pts;
-                            self.current_frame = Some(frame.clone());
+                            let frame = Arc::new(frame);
+            self.current_frame = Some(frame.clone());
+            self.frame_serial += 1;
                             self.playback_start_time = Some(std::time::Instant::now());
                             self.playback_start_position = frame.pts;
                             self.advance_frame_pacing();
@@ -2433,7 +2443,9 @@ impl FrameScheduler {
             }
 
             self.current_position = frame.pts;
+            let frame = Arc::new(frame);
             self.current_frame = Some(frame.clone());
+            self.frame_serial += 1;
             self.advance_frame_pacing();
 
             // Deferred epoch: enable audio once video reaches the live edge.
@@ -2760,7 +2772,16 @@ impl FrameScheduler {
 
     /// Returns the current frame without advancing.
     pub fn current_frame(&self) -> Option<&VideoFrame> {
-        self.current_frame.as_ref()
+        self.current_frame.as_deref()
+    }
+
+    pub fn next_new_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
+        let frame = self.get_next_frame(queue)?;
+        if self.frame_serial == self.delivered_serial {
+            return None;
+        }
+        self.delivered_serial = self.frame_serial;
+        Some(frame)
     }
 }
 
