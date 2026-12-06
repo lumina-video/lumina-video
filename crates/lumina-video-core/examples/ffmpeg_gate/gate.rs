@@ -2,7 +2,6 @@ use std::env;
 use std::time::{Duration, Instant};
 
 use lumina_video_core::audio_decoder::AudioDecoder as FfmpegAudio;
-use lumina_video_core::mkv_video::MkvVideoDecoder;
 use lumina_video_core::rust_audio::RustAudioDecoder;
 use lumina_video_core::video::VideoDecoderBackend;
 use lumina_video_core::video_decoder::FfmpegDecoder;
@@ -29,7 +28,7 @@ fn emit(metric: &str, value: f64, unit: &str) {
 
 fn open_video(rust: bool, path: &str) -> Box<dyn VideoDecoderBackend + Send> {
     if rust {
-        Box::new(MkvVideoDecoder::new(path).expect("rust video open"))
+        lumina_video_core::matroska_route::open_matroska_video(path).expect("rust video open")
     } else {
         Box::new(FfmpegDecoder::new(path).expect("ffmpeg video open"))
     }
@@ -57,6 +56,13 @@ impl Audio {
         match self {
             Audio::Rust(d) => d.decode_next().ok().flatten().map(|s| s.data.len() / 2),
             Audio::Ffmpeg(d) => d.decode_next().ok().flatten().map(|s| s.data.len() / 2),
+        }
+    }
+
+    fn next_samples(&mut self) -> Option<Vec<f32>> {
+        match self {
+            Audio::Rust(d) => d.decode_next().ok().flatten().map(|s| s.data),
+            Audio::Ffmpeg(d) => d.decode_next().ok().flatten().map(|s| s.data),
         }
     }
 
@@ -136,6 +142,164 @@ fn seek(rust: bool, path: &str) {
     emit("audio_seek_ms_median", audio[audio.len() / 2], "ms");
 }
 
+fn decode_rate(rust: bool, path: &str) {
+    let mut d = open_video(rust, path);
+    let cpu0 = cpu_seconds();
+    let t = Instant::now();
+    let mut n = 0u64;
+    while let Some(_frame) = d.decode_next().expect("decode") {
+        n += 1;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    emit("decode_fps", n as f64 / secs, "fps");
+    emit(
+        "decode_cpu_s_per_frame_ms",
+        (cpu_seconds() - cpu0) * 1e3 / n.max(1) as f64,
+        "ms",
+    );
+}
+
+fn output_run(rust: bool, path: &str, seconds: f64) {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use lumina_video_core::audio::{AudioHandle, AudioPlayer};
+    use lumina_video_core::audio_ring_buffer::RingBufferConfig;
+
+    let device_rate = AudioPlayer::query_device_sample_rate().expect("device rate");
+    let (min_buf, max_buf) = {
+        let host = cpal::default_host();
+        let device = host.default_output_device().expect("device");
+        let cfg = device.default_output_config().expect("config");
+        match cfg.buffer_size() {
+            cpal::SupportedBufferSize::Range { min, max } => (*min, *max),
+            cpal::SupportedBufferSize::Unknown => (0, 0),
+        }
+    };
+    let period_frames = {
+        let host = cpal::default_host();
+        let device = host.default_output_device().expect("device");
+        let cfg = device.default_output_config().expect("config");
+        let stream_cfg = cpal::StreamConfig {
+            channels: cfg.channels(),
+            sample_rate: cfg.sample_rate(),
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let sink = std::sync::Arc::clone(&sizes);
+        let ch = cfg.channels() as usize;
+        let stream = device
+            .build_output_stream(
+                &stream_cfg,
+                move |data: &mut [f32], _| {
+                    data.fill(0.0);
+                    if let Ok(mut s) = sink.lock() {
+                        s.push(data.len() / ch.max(1));
+                    }
+                },
+                |_| {},
+                None,
+            )
+            .expect("probe stream");
+        stream.play().expect("probe play");
+        std::thread::sleep(Duration::from_millis(500));
+        drop(stream);
+        let mut v = sizes.lock().map(|s| s.clone()).unwrap_or_default();
+        v.sort_unstable();
+        v.get(v.len() / 2).copied().unwrap_or(512)
+    };
+    let period = Duration::from_secs_f64(period_frames as f64 / device_rate as f64);
+    emit("device_rate", device_rate as f64, "Hz");
+    emit("device_period_frames", period_frames as f64, "frames");
+    emit("device_period_ms", period.as_secs_f64() * 1e3, "ms");
+    emit("device_period_min_frames", min_buf as f64, "frames");
+    emit("device_period_max_frames", max_buf as f64, "frames");
+
+    let handle = AudioHandle::new();
+    handle.set_available(true);
+    handle.set_audio_format(device_rate, 2);
+    let (mut player, producer) = AudioPlayer::new_ring_buffer(
+        RingBufferConfig::for_vod(device_rate, 2),
+        Some(handle.clone()),
+        None,
+    )
+    .expect("player");
+    handle.start_playback_epoch();
+    player.play();
+
+    let mut a = Audio::open(rust, path);
+    let cpu0 = cpu_seconds();
+    let start = Instant::now();
+    let mut decode_times: Vec<f64> = Vec::new();
+    let mut produced_frames = 0u64;
+    let mut worst_gap = Duration::ZERO;
+    let mut last_write = Instant::now();
+    while start.elapsed().as_secs_f64() < seconds {
+        let t = Instant::now();
+        let Some(samples) = a.next_samples() else {
+            a.seek(Duration::ZERO);
+            continue;
+        };
+        let dt = t.elapsed();
+        decode_times.push(dt.as_secs_f64());
+        produced_frames += (samples.len() / 2) as u64;
+        producer.write(&samples);
+        worst_gap = worst_gap.max(last_write.elapsed());
+        last_write = Instant::now();
+        let fill = producer.fill_level();
+        let cap = producer.capacity();
+        if fill > cap / 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        } else if fill > cap / 4 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let wall = start.elapsed().as_secs_f64();
+    let cpu = cpu_seconds() - cpu0;
+    let metrics = producer.metrics();
+    decode_times.sort_by(f64::total_cmp);
+    let median = decode_times[decode_times.len() / 2];
+    let worst = decode_times.last().copied().unwrap_or(0.0);
+    let chunk_frames = produced_frames as f64 / decode_times.len().max(1) as f64;
+    let periods_per_chunk = chunk_frames / period_frames as f64;
+    emit("underruns", metrics.stall_count as f64, "n");
+    emit("overflows", metrics.overflow_count as f64, "n");
+    emit("output_wall_s", wall, "s");
+    emit("output_cpu_percent", cpu / wall * 100.0, "%");
+    emit("chunk_frames", chunk_frames, "frames");
+    emit(
+        "decode_per_period_median",
+        median / periods_per_chunk / period.as_secs_f64(),
+        "x period",
+    );
+    emit(
+        "decode_per_period_worst",
+        worst / periods_per_chunk / period.as_secs_f64(),
+        "x period",
+    );
+    emit("worst_producer_gap_ms", worst_gap.as_secs_f64() * 1e3, "ms");
+    drop(player);
+}
+
+fn seek_periods(rust: bool, path: &str) {
+    let device_rate =
+        lumina_video_core::audio::AudioPlayer::query_device_sample_rate().unwrap_or(48_000);
+    let mut a = Audio::open(rust, path);
+    let targets = [41.0, 12.5, 55.0, 27.3, 3.2, 48.8, 20.1, 33.3];
+    let mut samples = Vec::new();
+    for s in targets {
+        let t = Instant::now();
+        a.seek(Duration::from_secs_f64(s));
+        let mut produced = 0usize;
+        while produced < 1 {
+            produced = a.next().unwrap_or(0);
+        }
+        samples.push(t.elapsed().as_secs_f64());
+    }
+    samples.sort_by(f64::total_cmp);
+    let median = samples[samples.len() / 2];
+    emit("seek_to_first_buffer_ms", median * 1e3, "ms");
+    emit("seek_to_first_buffer_device_rate", device_rate as f64, "Hz");
+}
+
 fn play(rust: bool, path: &str, seconds: f64) {
     let mut d = open_video(rust, path);
     let start = Instant::now();
@@ -192,6 +356,13 @@ pub fn run() {
         "audio" => audio_cpu(rust, path),
         "demux" => demux(rust, path),
         "seek" => seek(rust, path),
+        "output" => output_run(
+            rust,
+            path,
+            args.get(4).and_then(|s| s.parse().ok()).unwrap_or(60.0),
+        ),
+        "seekperiod" => seek_periods(rust, path),
+        "decode" => decode_rate(rust, path),
         "play" => play(
             rust,
             path,

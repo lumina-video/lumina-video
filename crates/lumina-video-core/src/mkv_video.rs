@@ -13,8 +13,16 @@ use crate::video::{
     VideoError, VideoFrame, VideoMetadata,
 };
 
-const VIDEO_CODECS: &[&str] = &["V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_VP9"];
+const VIDEO_CODECS: &[&str] = &["V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_VP9", "V_AV1"];
 const FOURCC_VP9: u32 = 0x7670_3039;
+pub const FOURCC_AV01: u32 = 0x6176_3031;
+
+pub fn hardware_decode_supported(codec: u32) -> bool {
+    unsafe {
+        VTRegisterSupplementalVideoDecoderIfAvailable(codec);
+        VTIsHardwareDecodeSupported(codec)
+    }
+}
 const BGRA: i32 = 0x4247_5241;
 
 #[repr(C)]
@@ -182,6 +190,7 @@ extern "C" {
     fn VTDecompressionSessionWaitForAsynchronousFrames(session: *mut c_void) -> i32;
     fn VTDecompressionSessionInvalidate(session: *mut c_void);
     fn VTRegisterSupplementalVideoDecoderIfAvailable(codec_type: u32);
+    fn VTIsHardwareDecodeSupported(codec_type: u32) -> bool;
 }
 
 struct PixelBuffer(*mut c_void);
@@ -350,6 +359,36 @@ fn format_description(
                 return Err(fail("hevc format description", status));
             }
         }
+        "V_AV1" => {
+            let av1c = track.codec_private().unwrap_or(&[]).to_vec();
+            let status = unsafe {
+                VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_AV01);
+                let atoms = new_dict();
+                let key = cf_string("av1C");
+                let data = CFDataCreate(ptr::null(), av1c.as_ptr(), av1c.len() as isize);
+                CFDictionarySetValue(atoms, key, data);
+                let extensions = new_dict();
+                let atoms_key = cf_string("SampleDescriptionExtensionAtoms");
+                CFDictionarySetValue(extensions, atoms_key, atoms);
+                let status = CMVideoFormatDescriptionCreate(
+                    ptr::null(),
+                    FOURCC_AV01,
+                    width as i32,
+                    height as i32,
+                    extensions,
+                    &mut out,
+                );
+                CFRelease(extensions);
+                CFRelease(atoms_key);
+                CFRelease(atoms);
+                CFRelease(data);
+                CFRelease(key);
+                status
+            };
+            if status != 0 {
+                return Err(fail("av1 format description", status));
+            }
+        }
         "V_VP9" => {
             let vpcc = vpcc_box(track);
             let status = unsafe {
@@ -506,6 +545,7 @@ impl MkvVideoDecoder {
             codec: match track.codec_id() {
                 "V_MPEG4/ISO/AVC" => "h264",
                 "V_MPEGH/ISO/HEVC" => "hevc",
+                "V_AV1" => "av1",
                 _ => "vp9",
             }
             .to_string(),

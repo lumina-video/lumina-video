@@ -24,6 +24,8 @@ use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
 use crate::linux_video::ZeroCopyGStreamerDecoder;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::macos_video::MacOSVideoDecoder;
+#[cfg(target_os = "macos")]
+use crate::matroska_route::is_matroska_url;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
@@ -234,9 +236,14 @@ impl CorePlayer {
                             .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
                     }
                     None => {
-                        tracing::info!("Using FFmpeg for unsupported container format");
-                        FfmpegDecoder::new(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                        if is_matroska_url(&url) {
+                            tracing::info!("Using Rust Matroska path for {}", url);
+                            crate::matroska_route::open_matroska_video(&url)
+                        } else {
+                            tracing::info!("Using FFmpeg for unsupported container format");
+                            FfmpegDecoder::new(&url)
+                                .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                        }
                     }
                 }
             };

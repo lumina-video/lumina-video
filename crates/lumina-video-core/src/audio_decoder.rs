@@ -520,7 +520,66 @@ mod placeholder_impl {
 
 // Re-export the appropriate implementation
 #[cfg(target_os = "macos")]
-pub use real_impl::AudioDecoder;
+pub use real_impl::AudioDecoder as FfmpegAudioDecoder;
+
+#[cfg(target_os = "macos")]
+pub struct AudioDecoder {
+    inner: AudioBackend,
+}
+
+#[cfg(target_os = "macos")]
+enum AudioBackend {
+    Rust(Box<crate::rust_audio::RustAudioDecoder>),
+    Ffmpeg(Box<FfmpegAudioDecoder>),
+}
+
+#[cfg(target_os = "macos")]
+fn is_matroska_url(url: &str) -> bool {
+    crate::matroska_route::is_matroska_url(url)
+}
+
+#[cfg(target_os = "macos")]
+impl AudioDecoder {
+    pub fn new(url: &str, target_sample_rate: u32) -> Result<Self, AudioError> {
+        if is_matroska_url(url) {
+            match crate::rust_audio::RustAudioDecoder::new(url, target_sample_rate) {
+                Ok(d) => {
+                    return Ok(Self {
+                        inner: AudioBackend::Rust(Box::new(d)),
+                    })
+                }
+                Err(e) => tracing::warn!("Rust audio path failed, using FFmpeg: {e}"),
+            }
+        }
+        Ok(Self {
+            inner: AudioBackend::Ffmpeg(Box::new(FfmpegAudioDecoder::new(
+                url,
+                target_sample_rate,
+            )?)),
+        })
+    }
+
+    pub fn metadata(&self) -> &AudioMetadata {
+        match &self.inner {
+            AudioBackend::Rust(d) => d.metadata(),
+            AudioBackend::Ffmpeg(d) => d.metadata(),
+        }
+    }
+
+    pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, AudioError> {
+        match &mut self.inner {
+            AudioBackend::Rust(d) => d.decode_next(),
+            AudioBackend::Ffmpeg(d) => d.decode_next(),
+        }
+    }
+
+    pub fn seek(&mut self, position: Duration) -> Result<(), AudioError> {
+        match &mut self.inner {
+            AudioBackend::Rust(d) => d.seek(position),
+            AudioBackend::Ffmpeg(d) => d.seek(position),
+        }
+    }
+}
 
 #[cfg(not(target_os = "macos"))]
 pub use placeholder_impl::AudioDecoder;
