@@ -85,18 +85,24 @@ wgpu = { version = "30" }
 
 # Windows native Media Foundation decoder
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_UI_Shell_PropertiesSystem",
 ], optional = true }
 rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-all"], optional = true }
+profiling = { version = "1.0", optional = true }
+wgpu = { version = "30", optional = true }
 
 # Native-only dependencies (not available on wasm32)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -113,7 +119,7 @@ tokio = { workspace = true }
 [features]
 default = []
 vendored-runtime = []
-windows-native-video = ["windows", "rodio"]
+windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
 [[test]]
 name = "macos_media_info"
