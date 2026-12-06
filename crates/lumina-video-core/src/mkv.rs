@@ -42,7 +42,7 @@ struct SeekGuard {
     state: Arc<GuardState>,
 }
 
-const WINDOW: usize = 512 * 1024;
+const WINDOW: usize = 128 * 1024;
 
 impl Read for SeekGuard {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

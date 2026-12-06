@@ -132,7 +132,7 @@ fn seek(rust: bool, path: &str) {
     for s in targets {
         let t = Instant::now();
         a.seek(Duration::from_secs_f64(s));
-        let _ = a.next();
+        while a.next() == Some(0) {}
         audio.push(t.elapsed().as_secs_f64() * 1e3);
     }
     audio.sort_by(f64::total_cmp);

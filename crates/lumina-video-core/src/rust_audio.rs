@@ -412,7 +412,12 @@ impl RustAudioDecoder {
                 self.base_set = true;
             }
             match self.codec.decode(&self.frame.data) {
-                Ok(Some(decoded)) => Self::to_stereo(&decoded, &mut self.pending),
+                Ok(Some(decoded)) => {
+                    if self.resampler.is_none() && self.buffered() == 0 && decoded.channels == 2 {
+                        return Ok(Some(self.emit(decoded.interleaved)));
+                    }
+                    Self::to_stereo(&decoded, &mut self.pending)
+                }
                 Ok(None) => {}
                 Err(e) => tracing::debug!("audio packet skipped: {e}"),
             }
