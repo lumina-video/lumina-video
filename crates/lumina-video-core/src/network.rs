@@ -358,7 +358,9 @@ fn hls_fetch(
     deadline: std::time::Duration,
 ) -> Result<Fetched, String> {
     let fetched = runtime
-        .block_on(async { tokio::time::timeout(deadline, http_get(url, max_body_bytes, range)).await })
+        .block_on(async {
+            tokio::time::timeout(deadline, http_get(url, max_body_bytes, range)).await
+        })
         .map_err(|_| format!("{url}: fetch failed, request timed out"))?
         .map_err(|e| format!("{url}: fetch failed, {e}"))?;
     if !(200..300).contains(&fetched.status) {

@@ -232,7 +232,11 @@ impl RateBackend for MfRate {
     }
 
     fn set_rate(&self, speed: f32) -> Result<(), String> {
-        unsafe { self.control.SetRate(false, speed).map_err(|e| e.to_string()) }
+        unsafe {
+            self.control
+                .SetRate(false, speed)
+                .map_err(|e| e.to_string())
+        }
     }
 
     fn rate(&self) -> Option<f32> {
@@ -312,8 +316,6 @@ impl RateControl {
         self.backend.rate()
     }
 }
-    }
-}
 
 fn rate_service<T: Interface>(reader: &IMFSourceReader) -> Option<T> {
     let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -355,14 +357,21 @@ mod tests {
             Ok(())
         }
         fn rate(&self) -> Option<f32> {
-            Some(if self.confirms { self.applied.get() } else { 1.0 })
+            Some(if self.confirms {
+                self.applied.get()
+            } else {
+                1.0
+            })
         }
     }
 
     #[test]
     fn confirmed_rate_is_recorded() {
         let control = RateControl::with_backend(
-            Box::new(FakeRate { applied: Cell::new(1.0), confirms: true }),
+            Box::new(FakeRate {
+                applied: Cell::new(1.0),
+                confirms: true,
+            }),
             Duration::from_millis(50),
         );
         let (recorded, result) = control.apply(2.0, 1.0);
@@ -422,7 +431,10 @@ mod tests {
 
     #[test]
     fn rate_above_the_source_maximum_is_refused_and_not_applied() {
-        let fake = FakeRate { applied: Cell::new(1.0), confirms: true };
+        let fake = FakeRate {
+            applied: Cell::new(1.0),
+            confirms: true,
+        };
         struct Capped(FakeRate);
         impl RateBackend for Capped {
             fn supported(&self, s: f32) -> Result<(), String> {
