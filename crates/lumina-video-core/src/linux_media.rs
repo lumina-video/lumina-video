@@ -364,15 +364,7 @@ pub fn attach_text_sink(pipeline: &gst::Pipeline, media: MediaInfoHandle) {
     });
 }
 
-pub const VARIANT_FETCH_DEADLINE: Duration = crate::network::VARIANT_FETCH_DEADLINE;
-
-pub fn fetch_variants(url: &str) -> Vec<crate::media_info::Variant> {
-    crate::network::fetch_variants(url)
-}
-
-pub fn fetch_variants_within(url: &str, deadline: Duration) -> Vec<crate::media_info::Variant> {
-    crate::network::fetch_variants_within(url, deadline)
-}
+pub use crate::media_info::{fetch_variants, fetch_variants_within, VARIANT_FETCH_DEADLINE};
 
 pub fn pin_variant_bitrate(demux: &gst::Element, bitrate: Option<u64>) {
     let (min, max) = match bitrate {
