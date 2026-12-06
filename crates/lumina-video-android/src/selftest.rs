@@ -273,7 +273,6 @@ pub extern "system" fn Java_com_luminavideo_demo_SelfTestActivity_nativeRun(
     if let (Ok(vm), Ok(context)) = (env.get_java_vm(), env.new_global_ref(&this)) {
         let raw = context.as_obj().as_raw();
         std::mem::forget(context);
-        // SAFETY: the vm pointer and the leaked global reference stay valid for the process lifetime.
         unsafe {
             ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), raw.cast());
         }
