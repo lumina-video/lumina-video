@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use matroska_demuxer::{Frame, TrackEntry, TrackType};
@@ -29,6 +28,7 @@ enum Codec {
         decoder: opus::Decoder,
         channels: usize,
         skip_left: usize,
+        scratch: Vec<f32>,
     },
     Vorbis {
         ident: lewton::header::IdentHeader,
@@ -69,6 +69,7 @@ impl Codec {
                         decoder,
                         channels: channels.min(2),
                         skip_left: pre_skip,
+                        scratch: vec![0.0; MAX_OPUS_FRAME * 2],
                     },
                     48_000,
                     channels.min(2),
@@ -135,18 +136,14 @@ impl Codec {
                 decoder,
                 channels,
                 skip_left,
-                ..
+                scratch,
             } => {
-                let mut out = vec![0.0f32; MAX_OPUS_FRAME * *channels];
                 let n = decoder
-                    .decode_float(data, &mut out, false)
+                    .decode_float(data, scratch, false)
                     .map_err(|e| AudioError::DecodeFailed(format!("opus: {e}")))?;
-                out.truncate(n * *channels);
                 let skip = (*skip_left).min(n);
                 *skip_left -= skip;
-                if skip > 0 {
-                    out.drain(..skip * *channels);
-                }
+                let out = scratch[skip * *channels..n * *channels].to_vec();
                 if out.is_empty() {
                     return Ok(None);
                 }
@@ -243,7 +240,8 @@ pub struct RustAudioDecoder {
     source_rate: u32,
     target_rate: u32,
     resampler: Option<Fft<f32>>,
-    pending: VecDeque<f32>,
+    pending: Vec<f32>,
+    read: usize,
     out_base: Duration,
     out_frames: u64,
     base_set: bool,
@@ -292,7 +290,8 @@ impl RustAudioDecoder {
             source_rate,
             target_rate: target_sample_rate,
             resampler,
-            pending: VecDeque::new(),
+            pending: Vec::new(),
+            read: 0,
             out_base: Duration::ZERO,
             out_frames: 0,
             base_set: false,
@@ -307,18 +306,34 @@ impl RustAudioDecoder {
         &self.metadata
     }
 
-    fn to_stereo(decoded: &Decoded, out: &mut VecDeque<f32>) {
+    fn to_stereo(decoded: &Decoded, out: &mut Vec<f32>) {
         let ch = decoded.channels.max(1);
+        if ch == 2 {
+            out.extend_from_slice(&decoded.interleaved);
+            return;
+        }
+        out.reserve(decoded.interleaved.len() / ch * 2);
         for frame in decoded.interleaved.chunks_exact(ch) {
             let left = frame[0];
             let right = if ch > 1 { frame[1] } else { frame[0] };
-            out.push_back(left);
-            out.push_back(right);
+            out.push(left);
+            out.push(right);
         }
     }
 
     fn take_chunk(&mut self, frames: usize) -> Vec<f32> {
-        self.pending.drain(..frames * 2).collect()
+        let end = self.read + frames * 2;
+        let chunk = self.pending[self.read..end].to_vec();
+        self.read = end;
+        if self.read >= 65_536 {
+            self.pending.drain(..self.read);
+            self.read = 0;
+        }
+        chunk
+    }
+
+    fn buffered(&self) -> usize {
+        self.pending.len() - self.read
     }
 
     fn emit(&mut self, data: Vec<f32>) -> AudioSamples {
@@ -364,7 +379,7 @@ impl RustAudioDecoder {
                 Some(r) => r.input_frames_next(),
                 None => 1024,
             };
-            if self.pending.len() >= needed * 2 {
+            if self.buffered() >= needed * 2 {
                 let chunk = self.take_chunk(needed);
                 let out = self.resample_chunk(&chunk)?;
                 if out.is_empty() {
@@ -373,11 +388,11 @@ impl RustAudioDecoder {
                 return Ok(Some(self.emit(out)));
             }
             if self.eof {
-                if self.pending.is_empty() || self.draining {
+                if self.buffered() == 0 || self.draining {
                     return Ok(None);
                 }
                 self.draining = true;
-                let frames = self.pending.len() / 2;
+                let frames = self.buffered() / 2;
                 let chunk = self.take_chunk(frames);
                 let out = self.resample_chunk(&chunk)?;
                 if out.is_empty() {
@@ -423,6 +438,7 @@ impl RustAudioDecoder {
             );
         }
         self.pending.clear();
+        self.read = 0;
         self.base_set = false;
         self.eof = false;
         self.draining = false;

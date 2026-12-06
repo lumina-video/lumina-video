@@ -50,8 +50,15 @@ fn check_seeks(path: &PathBuf) {
         file.seek_keyframe(ticks).unwrap();
         assert!(mkv::next_frame_of(&mut file, track, &mut frame).unwrap());
         let got = mkv::ticks_to_duration(frame.timestamp, scale).as_secs_f64();
-        assert!(got <= secs + 0.01 && secs - got < 2.1, "seek {secs} landed at {got}");
-        assert_eq!(frame.is_keyframe, Some(true), "seek {secs} not on a keyframe");
+        assert!(
+            got <= secs + 0.01 && secs - got < 2.1,
+            "seek {secs} landed at {got}"
+        );
+        assert_eq!(
+            frame.is_keyframe,
+            Some(true),
+            "seek {secs} not on a keyframe"
+        );
     }
 }
 

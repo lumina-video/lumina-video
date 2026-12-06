@@ -14,7 +14,6 @@ use crate::video::{
 };
 
 const VIDEO_CODECS: &[&str] = &["V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_VP9"];
-const REORDER_DEPTH: usize = 6;
 const FOURCC_VP9: u32 = 0x7670_3039;
 const BGRA: i32 = 0x4247_5241;
 
@@ -54,15 +53,8 @@ struct CMSampleTimingInfo {
     decode_time_stamp: CMTime,
 }
 
-type OutputCallback = extern "C" fn(
-    *mut c_void,
-    *mut c_void,
-    i32,
-    u32,
-    *mut c_void,
-    CMTime,
-    CMTime,
-);
+type OutputCallback =
+    extern "C" fn(*mut c_void, *mut c_void, i32, u32, *mut c_void, CMTime, CMTime);
 
 #[repr(C)]
 struct CallbackRecord {
@@ -84,8 +76,11 @@ struct CFDictionaryValueCallBacks {
 extern "C" {
     fn CFRelease(cf: *const c_void);
     fn CFRetain(cf: *const c_void) -> *const c_void;
-    fn CFNumberCreate(allocator: *const c_void, the_type: isize, value: *const c_void)
-        -> *const c_void;
+    fn CFNumberCreate(
+        allocator: *const c_void,
+        the_type: isize,
+        value: *const c_void,
+    ) -> *const c_void;
     fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
     fn CFStringCreateWithCString(
         allocator: *const c_void,
@@ -313,16 +308,19 @@ fn new_dict() -> *mut c_void {
     }
 }
 
-fn format_description(track: &TrackEntry, width: u32, height: u32) -> Result<*mut c_void, VideoError> {
+fn format_description(
+    track: &TrackEntry,
+    width: u32,
+    height: u32,
+) -> Result<*mut c_void, VideoError> {
     let private = track.codec_private().unwrap_or(&[]);
     let mut out: *mut c_void = ptr::null_mut();
-    let fail = |what: &str, status: i32| {
-        VideoError::DecoderInit(format!("{what}: OSStatus {status}"))
-    };
+    let fail =
+        |what: &str, status: i32| VideoError::DecoderInit(format!("{what}: OSStatus {status}"));
     match track.codec_id() {
         "V_MPEG4/ISO/AVC" => {
-            let (sets, nal) = avcc_sets(private)
-                .ok_or_else(|| VideoError::DecoderInit("bad avcC".into()))?;
+            let (sets, nal) =
+                avcc_sets(private).ok_or_else(|| VideoError::DecoderInit("bad avcC".into()))?;
             let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
             let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
             // SAFETY: pointers and sizes describe slices that outlive the call.
@@ -341,8 +339,8 @@ fn format_description(track: &TrackEntry, width: u32, height: u32) -> Result<*mu
             }
         }
         "V_MPEGH/ISO/HEVC" => {
-            let (sets, nal) = hvcc_sets(private)
-                .ok_or_else(|| VideoError::DecoderInit("bad hvcC".into()))?;
+            let (sets, nal) =
+                hvcc_sets(private).ok_or_else(|| VideoError::DecoderInit("bad hvcC".into()))?;
             let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
             let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
             // SAFETY: pointers and sizes describe slices that outlive the call.
@@ -430,6 +428,7 @@ pub struct MkvVideoDecoder {
     refcon: *const Shared,
     reorder: BTreeMap<u64, Vec<PixelBuffer>>,
     reorder_len: usize,
+    reorder_depth: usize,
     frame: Frame,
     metadata: VideoMetadata,
     eof: bool,
@@ -440,9 +439,27 @@ pub struct MkvVideoDecoder {
 // session pointer is only touched through &mut self.
 unsafe impl Send for MkvVideoDecoder {}
 
+fn probe_reorder_depth(file: &mut MkvFile, track: u64) -> usize {
+    let mut seen: Vec<u64> = Vec::new();
+    let mut depth = 0;
+    let mut frame = Frame::default();
+    while seen.len() < 48 {
+        match mkv::next_frame_of(file, track, &mut frame) {
+            Ok(true) => {
+                let ahead = seen.iter().filter(|p| **p > frame.timestamp).count();
+                depth = depth.max(ahead);
+                seen.push(frame.timestamp);
+            }
+            _ => break,
+        }
+    }
+    let _ = file.seek_keyframe(0);
+    depth
+}
+
 impl MkvVideoDecoder {
     pub fn new(url: &str) -> Result<Self, VideoError> {
-        let file = mkv::open(url).map_err(|e| VideoError::DecoderInit(e.0))?;
+        let mut file = mkv::open(url).map_err(|e| VideoError::DecoderInit(e.0))?;
         let track = mkv::first_track(&file, TrackType::Video, VIDEO_CODECS).ok_or_else(|| {
             let ids: Vec<&str> = file.tracks().iter().map(|t| t.codec_id()).collect();
             VideoError::DecoderInit(format!("no VideoToolbox decodable video track in {ids:?}"))
@@ -485,6 +502,7 @@ impl MkvVideoDecoder {
             )));
         }
         let scale_ns = file.info().timestamp_scale().get();
+        let reorder_depth = probe_reorder_depth(&mut file, track.track_number().get());
         let frame_rate = track
             .default_duration()
             .map(|d| 1_000_000_000.0 / d.get() as f32)
@@ -520,6 +538,7 @@ impl MkvVideoDecoder {
             refcon,
             reorder: BTreeMap::new(),
             reorder_len: 0,
+            reorder_depth,
             frame: Frame::default(),
             metadata,
             eof: false,
@@ -695,7 +714,7 @@ impl VideoDecoderBackend for MkvVideoDecoder {
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
         loop {
-            if self.reorder_len > REORDER_DEPTH || (self.eof && self.reorder_len > 0) {
+            if self.reorder_len > self.reorder_depth || (self.eof && self.reorder_len > 0) {
                 if let Some((pts, buffer)) = self.pop_oldest() {
                     return Ok(Some(self.into_frame(pts, buffer)));
                 }

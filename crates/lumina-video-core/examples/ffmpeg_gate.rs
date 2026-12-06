@@ -144,6 +144,8 @@ fn play(rust: bool, path: &str, seconds: f64) {
     let start = Instant::now();
     let mut first_pts: Option<Duration> = None;
     let mut late = 0u64;
+    let mut backwards = 0u64;
+    let mut last_pts = Duration::ZERO;
     let mut total = 0u64;
     let mut worst = 0.0f64;
     let cpu0 = cpu_seconds();
@@ -152,6 +154,10 @@ fn play(rust: bool, path: &str, seconds: f64) {
             break;
         };
         let base = *first_pts.get_or_insert(frame.pts);
+        if frame.pts < last_pts {
+            backwards += 1;
+        }
+        last_pts = frame.pts;
         let due = frame.pts.saturating_sub(base);
         if due.as_secs_f64() > seconds {
             break;
@@ -167,6 +173,7 @@ fn play(rust: bool, path: &str, seconds: f64) {
     }
     emit("play_frames", total as f64, "n");
     emit("play_dropped", late as f64, "n");
+    emit("play_backwards", backwards as f64, "n");
     emit("play_worst_late_ms", worst, "ms");
     emit(
         "play_cpu_percent",
