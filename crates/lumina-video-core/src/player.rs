@@ -355,7 +355,7 @@ impl CorePlayer {
 
                 let frame_queue = Arc::clone(&self.frame_queue);
 
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
                 let decode_thread = if uses_native_audio {
                     DecodeThread::with_audio_handle(
                         decoder,
@@ -366,7 +366,7 @@ impl CorePlayer {
                     DecodeThread::new(decoder, frame_queue)
                 };
 
-                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
                 let decode_thread = DecodeThread::new(decoder, frame_queue);
 
                 self.decode_thread = Some(decode_thread);

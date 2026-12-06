@@ -2642,6 +2642,12 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
         true
     }
 
+    fn current_time(&self) -> Option<Duration> {
+        self.pipeline
+            .query_position::<gst::ClockTime>()
+            .map(|t| Duration::from_nanos(t.nseconds()))
+    }
+
     fn hw_accel_type(&self) -> HwAccelType {
         // Return VA-API since we're using VA-API for decoding
         HwAccelType::Vaapi
