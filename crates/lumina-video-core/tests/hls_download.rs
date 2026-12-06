@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
-use lumina_video_core::network::download_hls_vod;
+use lumina_video_core::network::{download_hls_vod, download_hls_vod_within, fetch_variants};
 
 type Routes = HashMap<&'static str, (u16, Vec<u8>, Option<&'static str>)>;
 
@@ -17,6 +17,10 @@ fn serve(routes: Routes) -> u16 {
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
             let reply = match routes.get(path.as_str()) {
+                Some((0, _, _)) => {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                }
                 Some((301, _, Some(location))) => format!(
                     "HTTP/1.1 301 Moved\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
@@ -45,6 +49,75 @@ fn temp(name: &str) -> std::path::PathBuf {
 
 fn playlist(lines: &str) -> Vec<u8> {
     format!("#EXTM3U\n{lines}#EXT-X-ENDLIST\n").into_bytes()
+}
+
+#[test]
+fn a_master_that_redirects_resolves_relative_variants_under_the_new_path() {
+    let mut routes: Routes = HashMap::new();
+    routes.insert("/master.m3u8", (301, Vec::new(), Some("/cdn/master.m3u8")));
+    routes.insert(
+        "/cdn/master.m3u8",
+        (
+            200,
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\nv.m3u8\n".to_vec(),
+            None,
+        ),
+    );
+    let port = serve(routes);
+    let variants = fetch_variants(&format!("http://127.0.0.1:{port}/master.m3u8"));
+    assert_eq!(variants.len(), 1);
+    assert_eq!(
+        variants[0].uri.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/cdn/v.m3u8").as_str())
+    );
+}
+
+#[test]
+fn a_master_without_redirect_keeps_the_original_base() {
+    let mut routes: Routes = HashMap::new();
+    routes.insert(
+        "/a/master.m3u8",
+        (
+            200,
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000\nv.m3u8\n".to_vec(),
+            None,
+        ),
+    );
+    let port = serve(routes);
+    let variants = fetch_variants(&format!("http://127.0.0.1:{port}/a/master.m3u8"));
+    assert_eq!(
+        variants[0].uri.as_deref(),
+        Some(format!("http://127.0.0.1:{port}/a/v.m3u8").as_str())
+    );
+}
+
+#[test]
+fn a_stalled_master_fetch_reports_a_fetch_failure_not_a_live_playlist() {
+    let mut routes: Routes = HashMap::new();
+    routes.insert("/master.m3u8", (0, Vec::new(), None));
+    let port = serve(routes);
+    let dest = temp("stall");
+    let err = download_hls_vod_within(
+        &format!("http://127.0.0.1:{port}/master.m3u8"),
+        &dest,
+        std::time::Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert!(err.contains("fetch failed"), "{err}");
+    assert!(!err.contains("live"), "{err}");
+    assert!(!dest.exists());
+}
+
+#[test]
+fn a_direct_media_playlist_url_still_downloads() {
+    let mut routes: Routes = HashMap::new();
+    routes.insert("/v.m3u8", (200, playlist("#EXTINF:1,\ns.ts\n"), None));
+    routes.insert("/s.ts", (200, b"DIRECT".to_vec(), None));
+    let port = serve(routes);
+    let dest = temp("direct");
+    download_hls_vod(&format!("http://127.0.0.1:{port}/v.m3u8"), &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"DIRECT");
+    std::fs::remove_file(dest).ok();
 }
 
 #[test]

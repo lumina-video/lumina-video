@@ -2015,7 +2015,9 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
     #[profiling::function]
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         self.seek_reader(position)?;
-        let _ = self.reapply_speed();
+        if let Err(e) = self.reapply_speed() {
+            warn!("speed not restored after seek: {e}");
+        }
         Ok(())
     }
 
@@ -2093,16 +2095,10 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
         let rate = self.rate.as_ref().ok_or_else(|| {
             VideoError::UnsupportedFormat("source has no rate control".to_string())
         })?;
-        let confirmed = match rate.set(speed) {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                self.record_native_rate();
-                return Err(error);
-            }
-        };
-        self.speed = confirmed;
-        self.media.update(|m| m.speed = confirmed);
-        Ok(())
+        let (recorded, result) = rate.apply(speed, self.speed);
+        self.speed = recorded;
+        self.media.update(|m| m.speed = recorded);
+        result
     }
 }
 
@@ -2143,28 +2139,13 @@ impl WindowsVideoDecoder {
             return Ok(());
         }
         let wanted = self.speed;
-        let result = self
-            .rate
-            .as_ref()
-            .ok_or_else(|| VideoError::UnsupportedFormat("source has no rate control".to_string()))
-            .and_then(|r| r.set(wanted));
-        match result {
-            Ok(confirmed) => {
-                self.speed = confirmed;
-                self.media.update(|m| m.speed = confirmed);
-                Ok(())
-            }
-            Err(e) => {
-                self.record_native_rate();
-                Err(e)
-            }
-        }
-    }
-
-    fn record_native_rate(&mut self) {
-        let native = self.rate.as_ref().and_then(|r| r.current()).unwrap_or(1.0);
-        self.speed = native;
-        self.media.update(|m| m.speed = native);
+        let rate = self.rate.as_ref().ok_or_else(|| {
+            VideoError::UnsupportedFormat("source has no rate control".to_string())
+        })?;
+        let (recorded, result) = rate.apply(wanted, wanted);
+        self.speed = recorded;
+        self.media.update(|m| m.speed = recorded);
+        result
     }
 
     fn switch_audio_stream(&mut self, index: u32) -> Result<(), VideoError> {
@@ -2192,7 +2173,9 @@ impl WindowsVideoDecoder {
         self.audio_stream = target;
         self.audio_format = Some(format);
         self.audio_enabled = true;
-        let _ = self.reapply_speed();
+        if let Err(e) = self.reapply_speed() {
+            warn!("speed not restored after audio switch: {e}");
+        }
         self.media.update(|m| m.selected_audio = Some(index));
         Ok(())
     }

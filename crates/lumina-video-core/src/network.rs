@@ -330,11 +330,12 @@ pub fn fetch_variants_within(
     else {
         return Vec::new();
     };
-    let fetch = async { tokio::time::timeout(deadline, http_req(url)).await };
+    let fetch = async { tokio::time::timeout(deadline, http_get(url, MAX_BODY_BYTES, None)).await };
     match runtime.block_on(fetch) {
-        Ok(Ok(resp)) => {
-            crate::media_info::parse_variants(url, &String::from_utf8_lossy(&resp.bytes))
-        }
+        Ok(Ok(resp)) => crate::media_info::parse_variants(
+            &resp.final_url,
+            &String::from_utf8_lossy(&resp.bytes),
+        ),
         Ok(Err(e)) => {
             tracing::debug!("variant fetch failed: {e}");
             Vec::new()
@@ -354,13 +355,12 @@ fn hls_fetch(
     url: &str,
     max_body_bytes: usize,
     range: Option<(u64, u64)>,
+    deadline: std::time::Duration,
 ) -> Result<Fetched, String> {
     let fetched = runtime
-        .block_on(async {
-            tokio::time::timeout(HLS_REQUEST_DEADLINE, http_get(url, max_body_bytes, range)).await
-        })
-        .map_err(|_| format!("{url}: request timed out"))?
-        .map_err(|e| format!("{url}: {e}"))?;
+        .block_on(async { tokio::time::timeout(deadline, http_get(url, max_body_bytes, range)).await })
+        .map_err(|_| format!("{url}: fetch failed, request timed out"))?
+        .map_err(|e| format!("{url}: fetch failed, {e}"))?;
     if !(200..300).contains(&fetched.status) {
         return Err(format!("{url}: HTTP status {}", fetched.status));
     }
@@ -376,15 +376,26 @@ fn hls_runtime() -> Result<tokio::runtime::Runtime, String> {
 
 pub fn fetch_text(url: &str) -> Result<String, String> {
     let runtime = hls_runtime()?;
-    let fetched = hls_fetch(&runtime, url, MAX_BODY_BYTES, None)?;
+    let fetched = hls_fetch(&runtime, url, MAX_BODY_BYTES, None, HLS_REQUEST_DEADLINE)?;
     Ok(String::from_utf8_lossy(&fetched.bytes).into_owned())
 }
 
 pub fn download_hls_vod(playlist_url: &str, dest: &std::path::Path) -> Result<(), String> {
+    download_hls_vod_within(playlist_url, dest, HLS_REQUEST_DEADLINE)
+}
+
+pub fn download_hls_vod_within(
+    playlist_url: &str,
+    dest: &std::path::Path,
+    deadline: std::time::Duration,
+) -> Result<(), String> {
     use std::io::Write;
 
     let runtime = hls_runtime()?;
-    let mut fetched = hls_fetch(&runtime, playlist_url, MAX_BODY_BYTES, None)?;
+    let mut fetched = match hls_fetch(&runtime, playlist_url, MAX_BODY_BYTES, None, deadline) {
+        Ok(fetched) => fetched,
+        Err(_) => hls_fetch(&runtime, playlist_url, MAX_BODY_BYTES, None, deadline)?,
+    };
     let mut body = String::from_utf8_lossy(&fetched.bytes).into_owned();
     let mut media = crate::media_info::parse_hls_media(&fetched.final_url, &body);
     if body.contains("#EXT-X-STREAM-INF:") {
@@ -393,7 +404,7 @@ pub fn download_hls_vod(playlist_url: &str, dest: &std::path::Path) -> Result<()
             .first()
             .and_then(|v| v.uri.clone())
             .ok_or_else(|| "HLS playlist has no segments".to_string())?;
-        fetched = hls_fetch(&runtime, &first, MAX_BODY_BYTES, None)?;
+        fetched = hls_fetch(&runtime, &first, MAX_BODY_BYTES, None, deadline)?;
         body = String::from_utf8_lossy(&fetched.bytes).into_owned();
         media = crate::media_info::parse_hls_media(&fetched.final_url, &body);
     }
@@ -410,7 +421,7 @@ pub fn download_hls_vod(playlist_url: &str, dest: &std::path::Path) -> Result<()
     let mut total = 0u64;
     for part in &media.parts {
         let remaining = (MAX_HLS_DOWNLOAD_BYTES - total.min(MAX_HLS_DOWNLOAD_BYTES)) as usize;
-        let resp = hls_fetch(&runtime, &part.uri, remaining, part.range)?;
+        let resp = hls_fetch(&runtime, &part.uri, remaining, part.range, deadline)?;
         let bytes: &[u8] = match part.range {
             Some((offset, len)) if resp.status == 200 => {
                 let start = offset as usize;

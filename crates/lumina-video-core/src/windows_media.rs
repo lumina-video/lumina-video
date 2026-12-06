@@ -205,46 +205,93 @@ pub fn validate_speed(speed: f32) -> Result<f32, VideoError> {
     Ok(speed)
 }
 
-pub struct RateControl {
+pub trait RateBackend {
+    fn supported(&self, speed: f32) -> Result<(), String>;
+    fn fastest(&self) -> Option<f32>;
+    fn set_rate(&self, speed: f32) -> Result<(), String>;
+    fn rate(&self) -> Option<f32>;
+}
+
+struct MfRate {
     control: IMFRateControl,
     support: IMFRateSupport,
 }
 
-impl RateControl {
-    pub fn new(reader: &IMFSourceReader) -> Option<Self> {
-        Some(Self {
-            control: rate_service::<IMFRateControl>(reader)?,
-            support: rate_service::<IMFRateSupport>(reader)?,
-        })
-    }
-
-    pub fn set(&self, speed: f32) -> Result<f32, VideoError> {
-        let speed = validate_speed(speed)?;
+impl RateBackend for MfRate {
+    fn supported(&self, speed: f32) -> Result<(), String> {
         let mut nearest = 0.0f32;
         unsafe {
             self.support
                 .IsRateSupported(false, speed, &mut nearest)
-                .map_err(|e| {
-                    VideoError::UnsupportedFormat(format!("rate {speed} not supported: {e}"))
-                })?;
-            let fastest = self
-                .support
-                .GetFastestRate(MFRATE_FORWARD, false)
-                .unwrap_or(MAX_SPEED);
-            if speed > fastest {
-                return Err(VideoError::UnsupportedFormat(format!(
-                    "rate {speed} above the source maximum {fastest}"
-                )));
-            }
-            self.control
-                .SetRate(false, speed)
-                .map_err(|e| VideoError::Generic(format!("speed change failed: {e}")))?;
+                .map_err(|e| e.to_string())
         }
+    }
+
+    fn fastest(&self) -> Option<f32> {
+        unsafe { self.support.GetFastestRate(MFRATE_FORWARD, false).ok() }
+    }
+
+    fn set_rate(&self, speed: f32) -> Result<(), String> {
+        unsafe { self.control.SetRate(false, speed).map_err(|e| e.to_string()) }
+    }
+
+    fn rate(&self) -> Option<f32> {
+        let mut thin = windows::core::BOOL(0);
+        let mut rate = 0.0f32;
+        unsafe { self.control.GetRate(&mut thin, &mut rate).ok()? };
+        Some(rate)
+    }
+}
+
+pub struct RateControl {
+    backend: Box<dyn RateBackend>,
+    confirm_timeout: Duration,
+}
+
+impl RateControl {
+    pub fn new(reader: &IMFSourceReader) -> Option<Self> {
+        Some(Self::with_backend(
+            Box::new(MfRate {
+                control: rate_service::<IMFRateControl>(reader)?,
+                support: rate_service::<IMFRateSupport>(reader)?,
+            }),
+            RATE_CONFIRM_TIMEOUT,
+        ))
+    }
+
+    pub fn with_backend(backend: Box<dyn RateBackend>, confirm_timeout: Duration) -> Self {
+        Self {
+            backend,
+            confirm_timeout,
+        }
+    }
+
+    pub fn set(&self, speed: f32) -> Result<f32, VideoError> {
+        let speed = validate_speed(speed)?;
+        self.backend.supported(speed).map_err(|e| {
+            VideoError::UnsupportedFormat(format!("rate {speed} not supported: {e}"))
+        })?;
+        let fastest = self.backend.fastest().unwrap_or(MAX_SPEED);
+        if speed > fastest {
+            return Err(VideoError::UnsupportedFormat(format!(
+                "rate {speed} above the source maximum {fastest}"
+            )));
+        }
+        self.backend
+            .set_rate(speed)
+            .map_err(|e| VideoError::Generic(format!("speed change failed: {e}")))?;
         self.wait_for_rate(speed)
     }
 
+    pub fn apply(&self, wanted: f32, recorded: f32) -> (f32, Result<(), VideoError>) {
+        match self.set(wanted) {
+            Ok(confirmed) => (confirmed, Ok(())),
+            Err(e) => (self.current().unwrap_or(recorded), Err(e)),
+        }
+    }
+
     fn wait_for_rate(&self, wanted: f32) -> Result<f32, VideoError> {
-        let deadline = Instant::now() + RATE_CONFIRM_TIMEOUT;
+        let deadline = Instant::now() + self.confirm_timeout;
         loop {
             let now = self.current();
             if let Some(rate) = now {
@@ -262,10 +309,9 @@ impl RateControl {
     }
 
     pub fn current(&self) -> Option<f32> {
-        let mut thin = windows::core::BOOL(0);
-        let mut rate = 0.0f32;
-        unsafe { self.control.GetRate(&mut thin, &mut rate).ok()? };
-        Some(rate)
+        self.backend.rate()
+    }
+}
     }
 }
 
@@ -290,6 +336,113 @@ fn rate_service<T: Interface>(reader: &IMFSourceReader) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct FakeRate {
+        applied: Cell<f32>,
+        confirms: bool,
+    }
+
+    impl RateBackend for FakeRate {
+        fn supported(&self, _: f32) -> Result<(), String> {
+            Ok(())
+        }
+        fn fastest(&self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn set_rate(&self, speed: f32) -> Result<(), String> {
+            self.applied.set(speed);
+            Ok(())
+        }
+        fn rate(&self) -> Option<f32> {
+            Some(if self.confirms { self.applied.get() } else { 1.0 })
+        }
+    }
+
+    #[test]
+    fn confirmed_rate_is_recorded() {
+        let control = RateControl::with_backend(
+            Box::new(FakeRate { applied: Cell::new(1.0), confirms: true }),
+            Duration::from_millis(50),
+        );
+        let (recorded, result) = control.apply(2.0, 1.0);
+        assert!(result.is_ok());
+        assert_eq!(recorded, 2.0);
+    }
+
+    #[test]
+    fn unconfirmed_rate_records_the_native_rate_and_keeps_the_error() {
+        struct Drifting(Cell<f32>);
+        impl RateBackend for Drifting {
+            fn supported(&self, _: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn fastest(&self) -> Option<f32> {
+                Some(4.0)
+            }
+            fn set_rate(&self, _: f32) -> Result<(), String> {
+                self.0.set(1.5);
+                Ok(())
+            }
+            fn rate(&self) -> Option<f32> {
+                Some(self.0.get())
+            }
+        }
+        let control = RateControl::with_backend(
+            Box::new(Drifting(Cell::new(1.0))),
+            Duration::from_millis(30),
+        );
+        let (recorded, result) = control.apply(2.0, 1.0);
+        assert!(result.is_err());
+        assert_eq!(recorded, 1.5);
+    }
+
+    #[test]
+    fn unreadable_native_rate_keeps_the_recorded_value() {
+        struct Blind;
+        impl RateBackend for Blind {
+            fn supported(&self, _: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn fastest(&self) -> Option<f32> {
+                Some(4.0)
+            }
+            fn set_rate(&self, _: f32) -> Result<(), String> {
+                Ok(())
+            }
+            fn rate(&self) -> Option<f32> {
+                None
+            }
+        }
+        let control = RateControl::with_backend(Box::new(Blind), Duration::from_millis(30));
+        let (recorded, result) = control.apply(2.0, 1.25);
+        assert!(result.is_err());
+        assert_eq!(recorded, 1.25);
+    }
+
+    #[test]
+    fn rate_above_the_source_maximum_is_refused_and_not_applied() {
+        let fake = FakeRate { applied: Cell::new(1.0), confirms: true };
+        struct Capped(FakeRate);
+        impl RateBackend for Capped {
+            fn supported(&self, s: f32) -> Result<(), String> {
+                self.0.supported(s)
+            }
+            fn fastest(&self) -> Option<f32> {
+                Some(1.0)
+            }
+            fn set_rate(&self, s: f32) -> Result<(), String> {
+                self.0.set_rate(s)
+            }
+            fn rate(&self) -> Option<f32> {
+                self.0.rate()
+            }
+        }
+        let control = RateControl::with_backend(Box::new(Capped(fake)), Duration::from_millis(30));
+        let (recorded, result) = control.apply(2.0, 1.0);
+        assert!(result.is_err());
+        assert_eq!(recorded, 1.0);
+    }
 
     fn audio(reader_index: u32, language: &str) -> StreamInfo {
         StreamInfo {
