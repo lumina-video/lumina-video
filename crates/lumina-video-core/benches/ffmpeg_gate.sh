@@ -44,6 +44,23 @@ run_one() {
   return 1
 }
 
+if [ "$STAGE" = "av1" ]; then
+  : > "$OUT"
+  for i in $(seq 1 "$RUNS"); do
+    for metric in first decode seek; do
+      run_one ffmpeg $metric big_av1_opus.mkv A
+      run_one ffmpeg $metric big_av1_opus.mkv A2
+      run_one rust $metric big_av1_opus.mkv B
+    done
+  done
+  for i in 1 2 3; do
+    run_one ffmpeg play big_av1_opus.mkv A "$PLAY_SECONDS"
+    run_one ffmpeg play big_av1_opus.mkv A2 "$PLAY_SECONDS"
+    run_one rust play big_av1_opus.mkv B "$PLAY_SECONDS"
+  done
+  echo done >> "$OUT"
+fi
+
 if [ "$STAGE" = "all" ] || [ "$STAGE" = "micro" ]; then
   : > "$OUT"
   VIDEO_FILES="big_h264_aac.mkv big_vp9_opus.webm big_h264_vorbis.mkv"
