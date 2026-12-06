@@ -14,6 +14,15 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 
 \* Android uses `VkSamplerYcbcrConversion` for GPU-side YUV→RGBA conversion with zero CPU copies. See [#22](https://github.com/lumina-video/lumina-video/pull/22).
 
+### Tracks, chapters, variants and speed
+
+| Platform | Audio and subtitle tracks | Chapters | HLS variants | Speed |
+|----------|---------------------------|----------|--------------|-------|
+| Linux | Yes | Yes | Yes | Yes |
+| Android | Yes, emulator tested | MP3 ID3 chapters only | Yes, emulator tested | Yes, emulator tested |
+
+Android details are in the Android section below.
+
 ## macOS
 
 - **OS**: macOS 10.13 (High Sierra) or later
@@ -89,6 +98,18 @@ Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the 
 - **Codecs**: H.264, HEVC, VP8, VP9, AV1 (Pixel 8+, recent Samsung flagships)
 
 > **Note**: Hardware acceleration availability varies by device manufacturer and Android version. H.264 is universally supported; HEVC/VP9 support is widespread on 2018+ devices.
+
+### Android tracks, chapters, variants and speed
+
+Run on an x86_64 API 34 emulator (software decoder), through `MediaInfoHandle` and the `VideoDecoderBackend` methods, not on a physical device:
+
+- Audio and subtitle tracks (language, title, forced, bitmap flag) are listed from ExoPlayer `Tracks` for MKV and MP4 (mov_text). Selecting an audio or subtitle track updates `selected_*` only after `onTracksChanged` confirms it. Embedded text cues arrive through `onCues`.
+- HLS variants come from the tracks of the adaptive stream. `select_variant` caps `setMaxVideoBitrate` and `setMaxVideoSize`; `None` returns to automatic.
+- `set_speed` rejects non finite values and values outside 0.25 to 4.0, and `speed` changes only after `onPlaybackParametersChanged`. A seek keeps the speed (about 1.8x measured at 2x).
+- Chapters were read from MP3 ID3 `CHAP` frames only. MKV and MP4 chapters are not exposed by Media3 1.9 and stay empty.
+- Bitmap subtitle tracks are listed and refused for selection. They were not exercised on the emulator.
+- The demo's GameActivity cannot start on the emulator because its Vulkan driver crashes, so the check ran through a plain test activity.
+- Runs on the emulator sometimes ended early with an ExoPlayer "Detaching surface timed out" error in the existing ImageReader resize path, so a run can need a retry.
 
 ## Web
 

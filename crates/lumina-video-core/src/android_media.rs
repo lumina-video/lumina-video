@@ -32,10 +32,7 @@ struct Fields<'a>(Vec<&'a str>);
 
 impl Fields<'_> {
     fn text(&self, i: usize) -> Option<String> {
-        self.0
-            .get(i)
-            .filter(|s| !s.is_empty())
-            .map(|s| unescape(s))
+        self.0.get(i).filter(|s| !s.is_empty()).map(|s| unescape(s))
     }
 
     fn num<T: std::str::FromStr>(&self, i: usize) -> Option<T> {
@@ -158,12 +155,8 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) {
             m.variants = variants;
         }
         if has_selection_state {
-            m.selected_variant = pinned_bitrate.and_then(|b| {
-                m.variants
-                    .iter()
-                    .find(|v| v.bitrate == b)
-                    .map(|v| v.index)
-            });
+            m.selected_variant = pinned_bitrate
+                .and_then(|b| m.variants.iter().find(|v| v.bitrate == b).map(|v| v.index));
         }
     });
 }
@@ -348,7 +341,10 @@ X\t\n";
         assert!(variant_constraint(&media, Some(5)).is_err());
         assert!(variant_constraint(&media, None).unwrap().is_none());
         assert_eq!(
-            variant_constraint(&media, Some(0)).unwrap().unwrap().bitrate,
+            variant_constraint(&media, Some(0))
+                .unwrap()
+                .unwrap()
+                .bitrate,
             2_800_000
         );
     }
