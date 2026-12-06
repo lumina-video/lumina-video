@@ -54,6 +54,13 @@ pub mod macos_video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod video_decoder;
 
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub mod http_range;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub mod hwmedia_video;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub mod mkv;
+
 #[cfg(target_os = "linux")]
 pub mod linux_media;
 #[cfg(target_os = "linux")]

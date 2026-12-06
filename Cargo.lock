@@ -259,7 +259,7 @@ version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 dependencies = [
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -830,7 +830,7 @@ checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
 dependencies = [
  "glob",
  "libc",
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -1127,6 +1127,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cudarc"
+version = "0.19.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
+dependencies = [
+ "libloading 0.9.1",
+]
+
+[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1272,7 +1281,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330c60081dcc4c72131f8eb70510f1ac07223e5d4163db481a04a0befcffa412"
 dependencies = [
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -2019,7 +2028,7 @@ dependencies = [
  "glutin_egl_sys",
  "glutin_glx_sys",
  "glutin_wgl_sys",
- "libloading",
+ "libloading 0.8.9",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -2460,6 +2469,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "hwmedia"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+dependencies = [
+ "hwmedia-android",
+ "hwmedia-apple",
+ "hwmedia-core",
+ "hwmedia-linux",
+ "hwmedia-web",
+ "hwmedia-windows",
+]
+
+[[package]]
+name = "hwmedia-android"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+dependencies = [
+ "hwmedia-core",
+ "libloading 0.9.1",
+ "ndk-sys",
+]
+
+[[package]]
+name = "hwmedia-apple"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+dependencies = [
+ "hwmedia-core",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-io-surface",
+ "objc2-video-toolbox",
+]
+
+[[package]]
+name = "hwmedia-core"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+
+[[package]]
+name = "hwmedia-linux"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+dependencies = [
+ "cudarc",
+ "hwmedia-core",
+ "kodecs-nvenc",
+ "libloading 0.9.1",
+]
+
+[[package]]
+name = "hwmedia-web"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+dependencies = [
+ "hwmedia-core",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "hwmedia-windows"
+version = "0.1.0"
+source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+dependencies = [
+ "hwmedia-core",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "hyper"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2860,7 +2944,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6aae1df220ece3c0ada96b8153459b67eebe9ae9212258bb0134ae60416fdf76"
 dependencies = [
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "pkg-config",
 ]
 
@@ -2869,6 +2953,17 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kodecs-nvenc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1835950e567f16308226664e785805ea74f3d53bc541bee3106d9a83ca2b2d74"
+dependencies = [
+ "cudarc",
+ "libloading 0.9.1",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "kstring"
@@ -2908,6 +3003,16 @@ name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
  "windows-link",
@@ -3098,11 +3203,13 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "http-body-util",
+ "hwmedia",
  "hyper",
  "hyper-rustls",
  "hyper-util",
  "jni 0.21.1",
  "libc",
+ "matroska-demuxer",
  "ndk",
  "ndk-context",
  "ndk-sys",
@@ -3188,6 +3295,12 @@ checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
 ]
+
+[[package]]
+name = "matroska-demuxer"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cbf36668475a45a46bf8710e927e7458b7c387e7c46ddb5457ae0c71cf5e817"
 
 [[package]]
 name = "memchr"
@@ -6754,7 +6867,7 @@ dependencies = [
  "js-sys",
  "khronos-egl",
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "log",
  "naga",
  "naga-types",
@@ -7350,7 +7463,7 @@ dependencies = [
  "as-raw-xcb-connection",
  "gethostname",
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "once_cell",
  "rustix 1.1.6",
  "x11rb-protocol",

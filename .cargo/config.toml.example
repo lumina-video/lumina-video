@@ -1,0 +1,8 @@
+[patch."https://github.com/v0l/hwmedia"]
+hwmedia = { path = "../hwmedia/crates/hwmedia" }
+hwmedia-core = { path = "../hwmedia/crates/hwmedia-core" }
+hwmedia-linux = { path = "../hwmedia/crates/hwmedia-linux" }
+hwmedia-apple = { path = "../hwmedia/crates/hwmedia-apple" }
+hwmedia-android = { path = "../hwmedia/crates/hwmedia-android" }
+hwmedia-windows = { path = "../hwmedia/crates/hwmedia-windows" }
+hwmedia-web = { path = "../hwmedia/crates/hwmedia-web" }

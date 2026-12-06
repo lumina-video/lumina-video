@@ -40,7 +40,9 @@ gstreamer = { version = "0.24" }
 gstreamer-allocators = { version = "0.24" }
 gstreamer-app = { version = "0.24", features = ["v1_24"] }
 gstreamer-video = { version = "0.24" }
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d", optional = true }
 libc = { version = "0.2" }
+matroska-demuxer = { version = "0.8", optional = true }
 opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
@@ -119,6 +121,7 @@ tokio = { workspace = true }
 [features]
 default = []
 vendored-runtime = []
+hwmedia = ["dep:hwmedia", "dep:matroska-demuxer"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
 [[test]]
