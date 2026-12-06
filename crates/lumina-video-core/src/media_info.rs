@@ -129,6 +129,14 @@ impl MediaInfoHandle {
         self.state().cues.clear();
     }
 
+    pub fn end_cues_at(&self, position: Duration, stream: Option<&str>) {
+        for cue in self.state().cues.iter_mut() {
+            if cue.start < position && position < cue.end && cue.stream.as_deref() == stream {
+                cue.end = position;
+            }
+        }
+    }
+
     pub fn cue_at(&self, position: Duration) -> Option<String> {
         let state = self.state();
         if state.info.selected_subtitle.is_none() && !state.info.subtitle_tracks.is_empty() {
@@ -389,6 +397,50 @@ pub fn parse_variants(url: &str, body: &str) -> Vec<Variant> {
     }
 }
 
+pub const MIN_SPEED: f32 = 0.25;
+pub const MAX_SPEED: f32 = 4.0;
+
+pub fn validate_speed(speed: f32) -> Result<f32, String> {
+    if speed.is_finite() && (MIN_SPEED..=MAX_SPEED).contains(&speed) {
+        Ok(speed)
+    } else {
+        Err(format!("speed {speed} out of range"))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub const VARIANT_FETCH_DEADLINE: Duration = Duration::from_secs(5);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_variants(url: &str) -> Vec<Variant> {
+    fetch_variants_within(url, VARIANT_FETCH_DEADLINE)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_variants_within(url: &str, deadline: Duration) -> Vec<Variant> {
+    if !is_adaptive_url(url) || !url.starts_with("http") {
+        return Vec::new();
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Vec::new();
+    };
+    let fetch = async { tokio::time::timeout(deadline, crate::network::http_req(url)).await };
+    match runtime.block_on(fetch) {
+        Ok(Ok(resp)) => parse_variants(url, &String::from_utf8_lossy(&resp.bytes)),
+        Ok(Err(e)) => {
+            tracing::debug!("variant fetch failed: {e}");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("variant fetch timed out");
+            Vec::new()
+        }
+    }
+}
+
 pub fn is_adaptive_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
@@ -522,6 +574,17 @@ mod tests {
     }
 
     #[test]
+    fn speed_range_is_enforced() {
+        assert_eq!(validate_speed(2.0), Ok(2.0));
+        assert_eq!(validate_speed(0.25), Ok(0.25));
+        assert_eq!(validate_speed(4.0), Ok(4.0));
+        assert!(validate_speed(0.0).is_err());
+        assert!(validate_speed(4.5).is_err());
+        assert!(validate_speed(f32::NAN).is_err());
+        assert!(validate_speed(f32::INFINITY).is_err());
+    }
+
+    #[test]
     fn aspect_cycles() {
         assert_eq!(AspectMode::Fit.next().next().next(), AspectMode::Fit);
     }
@@ -537,6 +600,24 @@ mod tests {
     fn markup_is_stripped() {
         assert_eq!(strip_markup("<i>Hello</i> &amp; bye"), "Hello & bye");
         assert_eq!(strip_markup("<span foreground=\"#fff\">x</span>"), "x");
+    }
+
+    #[test]
+    fn ending_a_cue_shortens_only_the_open_cue_of_that_stream() {
+        let h = MediaInfoHandle::new();
+        let cue = |s: u64, e: u64, t: &str, stream: &str| EmbeddedCue {
+            start: Duration::from_secs(s),
+            end: Duration::from_secs(e),
+            text: t.into(),
+            stream: Some(stream.into()),
+        };
+        h.push_cue(cue(1, 9, "one", "a"));
+        h.push_cue(cue(1, 9, "other", "b"));
+        h.end_cues_at(Duration::from_secs(3), Some("a"));
+        assert_eq!(h.cue_at(Duration::from_secs(2)).as_deref(), Some("one\nother"));
+        assert_eq!(h.cue_at(Duration::from_secs(4)).as_deref(), Some("other"));
+        h.end_cues_at(Duration::from_secs(1), Some("b"));
+        assert_eq!(h.cue_at(Duration::from_secs(4)).as_deref(), Some("other"));
     }
 
     #[test]
