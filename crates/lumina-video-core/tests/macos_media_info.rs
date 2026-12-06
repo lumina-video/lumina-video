@@ -273,6 +273,8 @@ fn plain_file_has_no_variants(mov: &Path) {
     );
 }
 
+type Case = (&'static str, Box<dyn Fn()>);
+
 fn main() {
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
@@ -282,7 +284,7 @@ fn main() {
     let mov = common::rich_mp4(&dir);
     let filter = std::env::args().nth(1);
 
-    let cases: Vec<(&str, Box<dyn Fn()>)> = vec![
+    let cases: Vec<Case> = vec![
         ("tracks_and_chapters_are_listed", {
             let m = mov.clone();
             Box::new(move || tracks_and_chapters_are_listed(&m))
@@ -314,7 +316,7 @@ fn main() {
         if filter.as_deref().is_some_and(|f| !name.contains(f)) {
             continue;
         }
-        let ok = catch_unwind(AssertUnwindSafe(|| case())).is_ok();
+        let ok = catch_unwind(AssertUnwindSafe(case)).is_ok();
         println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
         if !ok {
             failed += 1;

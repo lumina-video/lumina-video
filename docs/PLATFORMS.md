@@ -23,6 +23,17 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 - **Codecs**: H.264, HEVC, VP9, AV1 (M3+ for AV1)
 - **Containers**: MP4, MOV, HLS native; MKV/WebM require `ffmpeg` feature
 
+### Tracks, chapters, quality and speed
+
+| Feature | macOS (AVFoundation) | iOS (AVFoundation) |
+|---------|----------------------|--------------------|
+| Audio tracks, subtitle tracks, chapters listed | Verified on an M1 Pro (MP4 with two audio, two mov_text, chapters) | Compiles for `aarch64-apple-ios` and `aarch64-apple-ios-sim`; not run |
+| Audio and text subtitle selection, embedded cues | Verified on the Mac | Compiles only |
+| HLS variants listed, quality cap | Verified on the Mac (master playlist on loopback; the cap is `preferredPeakBitRate` and `preferredMaximumResolution`, playback at the cap was not measured) | Compiles only |
+| Speed 0.25 to 4, kept across seek and pause | Verified on the Mac | Compiles only |
+
+Image based subtitles are listed as bitmap and are not selectable. The macOS checks live in `crates/lumina-video-core/tests/macos_media_info.rs` and need `ffmpeg` on the machine. No iOS simulator run has been done for this feature.
+
 ## Windows
 
 - **OS**: Windows 10 version 1803 or later (Windows 11 recommended)
