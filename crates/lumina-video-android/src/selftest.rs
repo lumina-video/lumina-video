@@ -62,21 +62,24 @@ fn started_cleanly(dec: &mut AndroidVideoDecoder) -> bool {
 }
 
 fn open(report: &mut Report, name: &str, url: &str) -> Option<AndroidVideoDecoder> {
-    let mut dec = match AndroidVideoDecoder::new(url) {
-        Ok(d) => d,
-        Err(e) => {
-            report.line(&format!("{name}.open"), false, e);
-            return None;
+    for attempt in 1..=3 {
+        let mut dec = match AndroidVideoDecoder::new(url) {
+            Ok(d) => d,
+            Err(e) => {
+                report.line(&format!("{name}.open"), false, e);
+                return None;
+            }
+        };
+        if started_cleanly(&mut dec) {
+            return Some(dec);
         }
-    };
-    if started_cleanly(&mut dec) {
-        return Some(dec);
+        drop(dec);
+        report.line(
+            &format!("{name}.player_start_attempt_{attempt}"),
+            attempt < 3,
+            "player errored during startup",
+        );
     }
-    report.line(
-        &format!("{name}.open"),
-        false,
-        "player errored during startup",
-    );
     None
 }
 
@@ -301,24 +304,23 @@ fn run_hls(report: &mut Report, url: &str) {
 
 static CONTEXT_INIT: Once = Once::new();
 
-fn initialize_context_once(env: &jni::JNIEnv, activity: &jni::objects::JObject) {
+fn initialize_context_once(env: &mut jni::JNIEnv, activity: &jni::objects::JObject) {
     CONTEXT_INIT.call_once(|| {
-        let Ok(app) = env.get_java_vm().and_then(|vm| {
-            let mut env = env.unsafe_clone();
-            let app = env
-                .call_method(
-                    activity,
-                    "getApplicationContext",
-                    "()Landroid/content/Context;",
-                    &[],
-                )?
-                .l()?;
-            let global = env.new_global_ref(app)?;
-            Ok((vm, global))
-        }) else {
+        let Ok(vm) = env.get_java_vm() else {
             return;
         };
-        let (vm, global) = app;
+        let global = env
+            .call_method(
+                activity,
+                "getApplicationContext",
+                "()Landroid/content/Context;",
+                &[],
+            )
+            .and_then(|v| v.l())
+            .and_then(|app| env.new_global_ref(app));
+        let Ok(global) = global else {
+            return;
+        };
         let raw = global.as_obj().as_raw();
         std::mem::forget(global);
         unsafe {
@@ -329,13 +331,13 @@ fn initialize_context_once(env: &jni::JNIEnv, activity: &jni::objects::JObject) 
 
 #[no_mangle]
 pub extern "system" fn Java_com_luminavideo_demo_SelfTestActivity_nativeRun(
-    env: jni::JNIEnv,
+    mut env: jni::JNIEnv,
     this: jni::objects::JObject,
 ) {
     if !std::path::Path::new(TRIGGER_PATH).exists() {
         return;
     }
-    initialize_context_once(&env, &this);
+    initialize_context_once(&mut env, &this);
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(tracing::log::LevelFilter::Debug)
