@@ -186,6 +186,7 @@ impl Codec {
                     .for_codec(codec)
                     .with_sample_rate(rate)
                     .with_bits_per_sample(bits as u32)
+                    .with_max_frames_per_packet(8192)
                     .with_channels(layout);
                 let decoder =
                     symphonia_codec_pcm::PcmDecoder::try_new(&params, &DecoderOptions::default())

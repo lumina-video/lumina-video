@@ -47,6 +47,8 @@ pub mod triple_buffer;
 pub mod apple_media;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 pub mod audio_decoder;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod http_range;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos_video;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

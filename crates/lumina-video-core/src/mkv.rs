@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::http_range::HttpRangeReader;
 use matroska_demuxer::{Frame, MatroskaFile, TrackEntry, TrackType};
 
 const EBML_HEADER: u32 = 0x1A45_DFA3;
@@ -33,8 +34,48 @@ struct GuardState {
     armed: AtomicU64,
 }
 
+pub enum Source {
+    File(File),
+    Http(Box<HttpRangeReader>),
+}
+
+impl Source {
+    fn open(url: &str) -> Result<(Self, u64), MkvError> {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let reader = HttpRangeReader::open(url).map_err(MkvError)?;
+            let len = reader.len();
+            return Ok((Source::Http(Box::new(reader)), len));
+        }
+        let path = local_path(url)?;
+        let file = File::open(path).map_err(|e| MkvError(format!("open {path}: {e}")))?;
+        let len = file
+            .metadata()
+            .map_err(|e| MkvError(format!("stat {path}: {e}")))?
+            .len();
+        Ok((Source::File(file), len))
+    }
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Source::File(f) => f.read(buf),
+            Source::Http(h) => h.read(buf),
+        }
+    }
+}
+
+impl Seek for Source {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Source::File(f) => f.seek(pos),
+            Source::Http(h) => h.seek(pos),
+        }
+    }
+}
+
 struct SeekGuard {
-    file: File,
+    file: Source,
     len: u64,
     window: Vec<u8>,
     window_start: u64,
@@ -98,29 +139,16 @@ impl Seek for SeekGuard {
 pub struct MkvFile {
     file: MatroskaFile<SeekGuard>,
     state: Arc<GuardState>,
-    path: String,
+    url: String,
     cues: Option<Vec<(u64, u64)>>,
 }
 
 pub fn local_path(url: &str) -> Result<&str, MkvError> {
-    if let Some(path) = url.strip_prefix("file://") {
-        return Ok(path);
-    }
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return Err(MkvError(format!(
-            "network sources are not supported: {url}"
-        )));
-    }
-    Ok(url)
+    Ok(url.strip_prefix("file://").unwrap_or(url))
 }
 
 pub fn open(url: &str) -> Result<MkvFile, MkvError> {
-    let path = local_path(url)?;
-    let file = File::open(path).map_err(|e| MkvError(format!("open {path}: {e}")))?;
-    let len = file
-        .metadata()
-        .map_err(|e| MkvError(format!("stat {path}: {e}")))?
-        .len();
+    let (file, len) = Source::open(url)?;
     let state = Arc::new(GuardState::default());
     let guard = SeekGuard {
         file,
@@ -136,7 +164,7 @@ pub fn open(url: &str) -> Result<MkvFile, MkvError> {
     Ok(MkvFile {
         file,
         state,
-        path: path.to_string(),
+        url: url.to_string(),
         cues: None,
     })
 }
@@ -190,8 +218,9 @@ fn read_uint<R: Read>(r: &mut R, size: u64) -> Option<u64> {
     Some(v)
 }
 
-fn parse_cues(path: &str) -> Option<Vec<(u64, u64)>> {
-    let mut f = BufReader::new(File::open(path).ok()?);
+fn parse_cues(url: &str) -> Option<Vec<(u64, u64)>> {
+    let (source, _) = Source::open(url).ok()?;
+    let mut f = BufReader::new(source);
     if read_id(&mut f)? != EBML_HEADER {
         return None;
     }
@@ -289,7 +318,7 @@ impl MkvFile {
 
     fn seek_with(&mut self, mut ticks: u64, snap_to_cue: bool) -> Result<(), MkvError> {
         if self.cues.is_none() {
-            self.cues = Some(parse_cues(&self.path).unwrap_or_default());
+            self.cues = Some(parse_cues(&self.url).unwrap_or_default());
         }
         let cues = self.cues.as_deref().unwrap_or(&[]);
         let idx = cues.partition_point(|c| c.0 <= ticks).saturating_sub(1);

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use lumina_video_core::rust_audio::RustAudioDecoder;
 
-fn make(dir: &Path, name: &str, codec: &str, rate: u32) -> Option<PathBuf> {
+fn make(dir: &Path, name: &str, codec: &str, rate: u32, vcodec: &str) -> Option<PathBuf> {
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
         return None;
@@ -19,7 +19,7 @@ fn make(dir: &Path, name: &str, codec: &str, rate: u32) -> Option<PathBuf> {
         .args(["-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=4"])
         .args(["-f", "lavfi", "-i"])
         .arg(format!("sine=frequency=440:sample_rate={rate}:duration=4"))
-        .args(["-c:v", "libvpx", "-b:v", "200k", "-g", "10", "-c:a", codec])
+        .args(["-c:v", vcodec, "-g", "10", "-c:a", codec])
         .arg(&out)
         .status()
         .map(|s| s.success())
@@ -59,8 +59,12 @@ fn dominant_hz(left: &[f32], rate: f32) -> f32 {
 }
 
 fn check(codec: &str, name: &str, rate: u32) {
+    check_with(codec, name, rate, "libvpx")
+}
+
+fn check_with(codec: &str, name: &str, rate: u32, vcodec: &str) {
     let dir = common::scratch_dir("rust-audio");
-    let Some(path) = make(&dir, name, codec, rate) else {
+    let Some(path) = make(&dir, name, codec, rate, vcodec) else {
         return;
     };
     let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
@@ -92,8 +96,26 @@ fn codec_name(codec: &str) -> &'static str {
     match codec {
         "libopus" => "opus",
         "libvorbis" => "vorbis",
+        "flac" => "flac",
+        "libmp3lame" => "mp3",
+        "pcm_s16le" => "pcm",
         _ => "aac",
     }
+}
+
+#[test]
+fn flac_in_mkv_decodes_and_seeks() {
+    check_with("flac", "c.mkv", 48_000, "libx264");
+}
+
+#[test]
+fn mp3_in_mkv_resamples_and_seeks() {
+    check_with("libmp3lame", "d.mkv", 44_100, "libx264");
+}
+
+#[test]
+fn pcm_in_mkv_decodes_and_seeks() {
+    check_with("pcm_s16le", "e.mkv", 48_000, "libx264");
 }
 
 #[test]
