@@ -1248,7 +1248,7 @@ impl ZeroCopyGStreamerDecoder {
 
         let mut tracker = crate::linux_media::MediaTracker::new(media.clone());
         tracker.set_toc_pad(appsink.static_pad("sink"));
-        let variants = crate::linux_media::fetch_variants(url);
+        let variants = crate::media_info::fetch_variants(url);
         if !variants.is_empty() {
             media.update(|m| m.variants = variants);
         }
@@ -2628,9 +2628,7 @@ impl VideoDecoderBackend for ZeroCopyGStreamerDecoder {
     }
 
     fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
-        if !(0.25..=4.0).contains(&speed) {
-            return Err(VideoError::Generic(format!("speed {speed} out of range")));
-        }
+        crate::media_info::validate_speed(speed).map_err(VideoError::Generic)?;
         let position = self.pipeline.query_position::<gst::ClockTime>().unwrap_or(
             gst::ClockTime::from_nseconds(self.position.as_nanos() as u64),
         );
