@@ -129,6 +129,7 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) -> Option<i64
                     width: fields.num::<u32>(2).filter(|w| *w > 0),
                     height: fields.num::<u32>(3).filter(|h| *h > 0),
                     codecs: fields.text(4),
+                    uri: None,
                 });
             }
             Some("G") => {
