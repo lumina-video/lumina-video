@@ -34,29 +34,64 @@ struct GuardState {
 }
 
 struct SeekGuard {
-    inner: BufReader<File>,
+    file: File,
+    len: u64,
+    window: Vec<u8>,
+    window_start: u64,
+    pos: u64,
     state: Arc<GuardState>,
 }
 
+const WINDOW: usize = 512 * 1024;
+
 impl Read for SeekGuard {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf)
+        if buf.is_empty() || self.pos >= self.len {
+            return Ok(0);
+        }
+        let end = self.window_start + self.window.len() as u64;
+        if self.pos < self.window_start || self.pos >= end {
+            if buf.len() >= WINDOW {
+                self.file.seek(SeekFrom::Start(self.pos))?;
+                let n = self.file.read(buf)?;
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            self.file.seek(SeekFrom::Start(self.pos))?;
+            self.window.resize(WINDOW, 0);
+            let n = self.file.read(&mut self.window)?;
+            self.window.truncate(n);
+            self.window_start = self.pos;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+        let offset = (self.pos - self.window_start) as usize;
+        let available = &self.window[offset..];
+        let n = available.len().min(buf.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.pos += n as u64;
+        Ok(n)
     }
 }
 
 impl Seek for SeekGuard {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let SeekFrom::Start(mut offset) = pos else {
-            return self.inner.seek(pos);
+        let mut target = match pos {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
+            SeekFrom::End(d) => self.len.saturating_add_signed(d),
         };
-        let first = self.state.first_cluster.load(Ordering::Relaxed);
-        if first == 0 {
-            self.state.last_start_seek.store(offset, Ordering::Relaxed);
-        } else if self.state.armed.load(Ordering::Relaxed) != 0 && offset != first {
-            self.state.armed.store(0, Ordering::Relaxed);
-            offset = self.state.redirect_to.load(Ordering::Relaxed);
+        if let SeekFrom::Start(_) = pos {
+            let _first = self.state.first_cluster.load(Ordering::Relaxed);
+            if _first == 0 {
+                self.state.last_start_seek.store(target, Ordering::Relaxed);
+            } else if self.state.armed.swap(0, Ordering::Relaxed) != 0 {
+                target = self.state.redirect_to.load(Ordering::Relaxed);
+            }
         }
-        self.inner.seek(SeekFrom::Start(offset))
+        self.pos = target;
+        Ok(target)
     }
 }
 
@@ -82,9 +117,17 @@ pub fn local_path(url: &str) -> Result<&str, MkvError> {
 pub fn open(url: &str) -> Result<MkvFile, MkvError> {
     let path = local_path(url)?;
     let file = File::open(path).map_err(|e| MkvError(format!("open {path}: {e}")))?;
+    let len = file
+        .metadata()
+        .map_err(|e| MkvError(format!("stat {path}: {e}")))?
+        .len();
     let state = Arc::new(GuardState::default());
     let guard = SeekGuard {
-        inner: BufReader::with_capacity(256 * 1024, file),
+        file,
+        len,
+        window: Vec::new(),
+        window_start: 0,
+        pos: 0,
         state: Arc::clone(&state),
     };
     let file = MatroskaFile::open(guard).map_err(|e| MkvError(format!("matroska: {e}")))?;
