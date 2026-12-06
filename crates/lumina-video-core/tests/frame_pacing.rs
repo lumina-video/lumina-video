@@ -16,7 +16,9 @@ fn clip(dir: &std::path::Path) -> Option<std::path::PathBuf> {
         .args(["-loglevel", "error", "-y"])
         .args(["-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=6"])
         .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
-        .args(["-c:v", "libx264", "-g", "96", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .args([
+            "-c:v", "libx264", "-g", "96", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        ])
         .arg(&out)
         .status()
         .map(|s| s.success())
@@ -64,6 +66,9 @@ fn native_audio_clock_drives_the_scheduler_so_frames_arrive_at_the_frame_rate() 
         player.audio_handle().is_using_native_position(),
         "the decoder position never reached the audio clock"
     );
-    assert!(fps >= 22.5, "delivered {fps:.1} fps, expected the clip rate of 24");
+    assert!(
+        fps >= 22.5,
+        "delivered {fps:.1} fps, expected the clip rate of 24"
+    );
     std::fs::remove_dir_all(dir).ok();
 }

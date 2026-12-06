@@ -20,13 +20,25 @@ impl AudioCodec {
         let squeezed: String = t.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         if squeezed.contains("truehd") || squeezed.contains("mlp") {
             AudioCodec::TrueHd
-        } else if squeezed.contains("dtshd") || squeezed.contains("dtsma") || squeezed.contains("dtsx") {
+        } else if squeezed.contains("dtshd")
+            || squeezed.contains("dtsma")
+            || squeezed.contains("dtsx")
+        {
             AudioCodec::DtsHd
-        } else if squeezed.contains("eac3") || squeezed.contains("enhancedac3") || squeezed.contains("ddp") {
+        } else if squeezed.contains("eac3")
+            || squeezed.contains("enhancedac3")
+            || squeezed.contains("ddp")
+        {
             AudioCodec::Eac3
-        } else if squeezed.contains("ac3") || squeezed.contains("dolbydigital") || squeezed.contains("a52") {
+        } else if squeezed.contains("ac3")
+            || squeezed.contains("dolbydigital")
+            || squeezed.contains("a52")
+        {
             AudioCodec::Ac3
-        } else if squeezed.contains("dts") || squeezed.contains("dca") || squeezed.contains("coherentacoustics") {
+        } else if squeezed.contains("dts")
+            || squeezed.contains("dca")
+            || squeezed.contains("coherentacoustics")
+        {
             AudioCodec::Dts
         } else if squeezed.contains("aac") || squeezed.contains("mpeg4audio") {
             AudioCodec::Aac
@@ -36,7 +48,10 @@ impl AudioCodec {
             AudioCodec::Flac
         } else if squeezed.contains("vorbis") {
             AudioCodec::Vorbis
-        } else if squeezed.contains("mp3") || squeezed.contains("mpeglayer3") || squeezed.contains("mpeg1audio") {
+        } else if squeezed.contains("mp3")
+            || squeezed.contains("mpeglayer3")
+            || squeezed.contains("mpeg1audio")
+        {
             AudioCodec::Mp3
         } else if squeezed.contains("pcm") || squeezed.contains("rawaudio") {
             AudioCodec::Pcm
@@ -48,7 +63,11 @@ impl AudioCodec {
     pub fn is_bitstream(self) -> bool {
         matches!(
             self,
-            AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Dts | AudioCodec::DtsHd | AudioCodec::TrueHd
+            AudioCodec::Ac3
+                | AudioCodec::Eac3
+                | AudioCodec::Dts
+                | AudioCodec::DtsHd
+                | AudioCodec::TrueHd
         )
     }
 
@@ -164,7 +183,9 @@ fn score(track: &TrackDesc, sink: &SinkCaps, preferred: Option<&str>, downmix: b
     } else {
         s -= i64::from(track.channels - sink.max_channels) * 20;
     }
-    if matches!(track.codec, AudioCodec::TrueHd | AudioCodec::DtsHd) && !sink.accepts_bitstream(track.codec) {
+    if matches!(track.codec, AudioCodec::TrueHd | AudioCodec::DtsHd)
+        && !sink.accepts_bitstream(track.codec)
+    {
         s -= 300;
     }
     if track.default {
@@ -321,12 +342,18 @@ mod tests {
     #[test]
     fn tracks_without_a_decoder_or_passthrough_are_unavailable_and_never_chosen() {
         let no_truehd = |c: AudioCodec| c != AudioCodec::TrueHd;
-        let tracks = vec![t(0, AudioCodec::TrueHd, 8, "eng", true), t(1, AudioCodec::Aac, 2, "eng", false)];
+        let tracks = vec![
+            t(0, AudioCodec::TrueHd, 8, "eng", true),
+            t(1, AudioCodec::Aac, 2, "eng", false),
+        ];
         let ranked = rank_tracks(&tracks, &SinkCaps::pcm(2), Some("eng"), &no_truehd);
         assert_eq!(ranked[0].0, 1);
         assert!(matches!(ranked[1].1, Playability::Unavailable(_)));
         let only = vec![tracks[0].clone()];
-        assert_eq!(choose_track(&only, &SinkCaps::pcm(2), None, &no_truehd), None);
+        assert_eq!(
+            choose_track(&only, &SinkCaps::pcm(2), None, &no_truehd),
+            None
+        );
     }
 
     #[test]
@@ -346,10 +373,16 @@ mod tests {
     fn classify_names_from_tags_and_caps() {
         assert_eq!(AudioCodec::classify("Dolby TrueHD"), AudioCodec::TrueHd);
         assert_eq!(AudioCodec::classify("audio/x-true-hd"), AudioCodec::TrueHd);
-        assert_eq!(AudioCodec::classify("E-AC-3 (Enhanced AC-3)"), AudioCodec::Eac3);
+        assert_eq!(
+            AudioCodec::classify("E-AC-3 (Enhanced AC-3)"),
+            AudioCodec::Eac3
+        );
         assert_eq!(AudioCodec::classify("AC-3 (ATSC A/52)"), AudioCodec::Ac3);
         assert_eq!(AudioCodec::classify("DTS-HD MA"), AudioCodec::DtsHd);
-        assert_eq!(AudioCodec::classify("DTS Coherent Acoustics"), AudioCodec::Dts);
+        assert_eq!(
+            AudioCodec::classify("DTS Coherent Acoustics"),
+            AudioCodec::Dts
+        );
         assert_eq!(AudioCodec::classify("MPEG-4 AAC audio"), AudioCodec::Aac);
         assert_eq!(AudioCodec::classify("Opus"), AudioCodec::Opus);
     }
