@@ -348,6 +348,40 @@ pub enum PipelineMode {
 
 static AUDIO_SINK_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+fn probe_sink_caps(sink: &gst::Element) -> crate::audio_policy::SinkCaps {
+    let _ = sink.set_state(gst::State::Ready);
+    let caps = sink
+        .static_pad("sink")
+        .map(|p| p.query_caps(None))
+        .unwrap_or_else(gst::Caps::new_any);
+    let _ = sink.set_state(gst::State::Null);
+    let mut max = 0i32;
+    let mut unconstrained = caps.is_any();
+    for s in caps.iter() {
+        if !s.name().starts_with("audio/x-raw") {
+            continue;
+        }
+        match s.value("channels") {
+            Ok(v) => {
+                if let Ok(n) = v.get::<i32>() {
+                    max = max.max(n);
+                } else if let Ok(r) = v.get::<gst::IntRange<i32>>() {
+                    max = max.max(r.max());
+                }
+            }
+            Err(_) => unconstrained = true,
+        }
+    }
+    let channels = if max > 0 {
+        max as u32
+    } else if unconstrained {
+        8
+    } else {
+        2
+    };
+    crate::audio_policy::SinkCaps::pcm(channels)
+}
+
 pub fn set_audio_sink(factory_name: Option<&str>) {
     *AUDIO_SINK_OVERRIDE
         .lock()
@@ -1102,7 +1136,37 @@ impl ZeroCopyGStreamerDecoder {
             }
         };
 
+        let audiosink = Self::wrap_sink_in_pcm_bin(audiosink)?;
+
         Ok((audioconvert, audioresample, volume, audiosink))
+    }
+
+    fn wrap_sink_in_pcm_bin(sink: gst::Element) -> Result<gst::Element, VideoError> {
+        let caps = probe_sink_caps(&sink);
+        crate::audio_policy::record_sink_caps(caps.clone());
+        let filter = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("audio/x-raw")
+                    .field("channels", gst::IntRange::new(1i32, caps.max_channels as i32))
+                    .build(),
+            )
+            .build()
+            .map_err(|e| VideoError::DecoderInit(format!("Failed to create capsfilter: {e}")))?;
+        let bin = gst::Bin::new();
+        bin.add_many([&filter, &sink])
+            .map_err(|e| VideoError::DecoderInit(format!("Failed to add sink elements: {e}")))?;
+        filter
+            .link(&sink)
+            .map_err(|e| VideoError::DecoderInit(format!("Failed to link sink caps: {e}")))?;
+        let pad = filter
+            .static_pad("sink")
+            .ok_or_else(|| VideoError::DecoderInit("capsfilter has no sink pad".into()))?;
+        let ghost = gst::GhostPad::with_target(&pad)
+            .map_err(|e| VideoError::DecoderInit(format!("Failed to create sink ghost pad: {e}")))?;
+        bin.add_pad(&ghost)
+            .map_err(|e| VideoError::DecoderInit(format!("Failed to add sink ghost pad: {e}")))?;
+        Ok(bin.upcast())
     }
 
     /// Connects the pad-added handler for uridecodebin dynamic pads.

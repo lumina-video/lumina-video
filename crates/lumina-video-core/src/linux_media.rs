@@ -173,6 +173,7 @@ impl MediaTracker {
                         .as_ref()
                         .and_then(|t| t.get::<gst::tags::Bitrate>().map(|v| v.get())),
                     default: audio_n == 0,
+                    unavailable: None,
                 });
                 streams.push(StreamEntry {
                     id,
@@ -214,9 +215,32 @@ impl MediaTracker {
         self.streams = streams;
         let first = !self.collection_seen;
         self.collection_seen = true;
+        let sink = crate::audio_policy::last_sink_caps();
+        let descs: Vec<crate::audio_policy::TrackDesc> = audio
+            .iter()
+            .map(|a| crate::audio_policy::TrackDesc {
+                index: a.index,
+                codec: crate::audio_policy::AudioCodec::classify(
+                    a.codec.as_deref().unwrap_or_default(),
+                ),
+                channels: a.channels.unwrap_or(2),
+                language: a.language.clone(),
+                default: a.default,
+            })
+            .collect();
+        for (a, d) in audio.iter_mut().zip(&descs) {
+            a.unavailable = match crate::audio_policy::playability(d, &sink, &decoder_present) {
+                crate::audio_policy::Playability::Unavailable(why) => Some(why),
+                _ => None,
+            };
+        }
         if first {
             self.selection.video = first_video;
-            self.selection.audio = audio.first().map(|a| a.id.clone());
+            let pick = crate::audio_policy::choose_track(&descs, &sink, None, &decoder_present);
+            self.selection.audio = pick
+                .and_then(|i| audio.iter().find(|a| a.index == i))
+                .or_else(|| audio.first())
+                .map(|a| a.id.clone());
             self.selection.subtitle = None;
         }
         let selected_audio = selected_audio_index(&audio, self.selection.audio.as_deref());
@@ -285,6 +309,24 @@ impl MediaTracker {
         self.apply_selection(pipeline);
         Ok(())
     }
+}
+
+fn decoder_present(codec: crate::audio_policy::AudioCodec) -> bool {
+    use crate::audio_policy::AudioCodec as C;
+    let names: &[&str] = match codec {
+        C::TrueHd => &["avdec_truehd"],
+        C::Ac3 => &["avdec_ac3", "a52dec"],
+        C::Eac3 => &["avdec_eac3"],
+        C::Dts | C::DtsHd => &["avdec_dca"],
+        C::Aac => &["avdec_aac", "faad"],
+        C::Opus => &["opusdec", "avdec_opus"],
+        C::Flac => &["flacdec", "avdec_flac"],
+        C::Mp3 => &["mpg123audiodec", "avdec_mp3"],
+        C::Vorbis => &["vorbisdec", "avdec_vorbis"],
+        C::Pcm => return true,
+        C::Other => return false,
+    };
+    names.iter().any(|n| gst::ElementFactory::find(n).is_some())
 }
 
 pub fn selected_audio_index(audio: &[AudioTrack], selected_id: Option<&str>) -> Option<u32> {
@@ -440,6 +482,7 @@ mod tests {
             sample_rate: None,
             bitrate: None,
             default: index == 0,
+            unavailable: None,
         }
     }
 
