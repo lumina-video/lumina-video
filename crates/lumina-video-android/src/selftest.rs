@@ -46,14 +46,37 @@ fn position(dec: &AndroidVideoDecoder) -> Duration {
     dec.get_position().unwrap_or_default()
 }
 
+fn started_cleanly(dec: &mut AndroidVideoDecoder) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if dec.decode_next().is_err() {
+            return false;
+        }
+        if position(dec) >= Duration::from_millis(500) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 fn open(report: &mut Report, name: &str, url: &str) -> Option<AndroidVideoDecoder> {
-    match AndroidVideoDecoder::new(url) {
-        Ok(d) => Some(d),
+    let mut dec = match AndroidVideoDecoder::new(url) {
+        Ok(d) => d,
         Err(e) => {
             report.line(&format!("{name}.open"), false, e);
-            None
+            return None;
         }
+    };
+    if started_cleanly(&mut dec) {
+        return Some(dec);
     }
+    report.line(
+        &format!("{name}.open"),
+        false,
+        "player errored during startup",
+    );
+    None
 }
 
 fn run_container(report: &mut Report, url: &str) {
