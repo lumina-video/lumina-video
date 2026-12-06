@@ -656,7 +656,7 @@ impl MkvVideoDecoder {
         Some((pts, buffer))
     }
 
-    fn into_frame(&self, pts: u64, buffer: PixelBuffer) -> VideoFrame {
+    fn make_frame(&self, pts: u64, buffer: PixelBuffer) -> VideoFrame {
         let pts = Duration::from_nanos(pts);
         // SAFETY: the buffer is a retained CVPixelBuffer; the IOSurface it owns stays valid
         // for as long as the buffer, which the surface keeps alive through its owner.
@@ -716,7 +716,7 @@ impl VideoDecoderBackend for MkvVideoDecoder {
         loop {
             if self.reorder_len > self.reorder_depth || (self.eof && self.reorder_len > 0) {
                 if let Some((pts, buffer)) = self.pop_oldest() {
-                    return Ok(Some(self.into_frame(pts, buffer)));
+                    return Ok(Some(self.make_frame(pts, buffer)));
                 }
             }
             if self.eof {

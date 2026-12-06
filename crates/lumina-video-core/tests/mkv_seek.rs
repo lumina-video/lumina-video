@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ fn video_track(file: &mkv::MkvFile) -> u64 {
     .get()
 }
 
-fn check_seeks(path: &PathBuf) {
+fn check_seeks(path: &Path) {
     let mut file = mkv::open(path.to_str().unwrap()).unwrap();
     let track = video_track(&file);
     let scale = file.info().timestamp_scale().get();

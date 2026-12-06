@@ -31,8 +31,8 @@ enum Codec {
         scratch: Vec<f32>,
     },
     Vorbis {
-        ident: lewton::header::IdentHeader,
-        setup: lewton::header::SetupHeader,
+        ident: Box<lewton::header::IdentHeader>,
+        setup: Box<lewton::header::SetupHeader>,
         window: lewton::audio::PreviousWindowRight,
     },
     Aac {
@@ -81,8 +81,8 @@ impl Codec {
                 let rate = ident.audio_sample_rate;
                 Ok((
                     Self::Vorbis {
-                        ident,
-                        setup,
+                        ident: Box::new(ident),
+                        setup: Box::new(setup),
                         window: lewton::audio::PreviousWindowRight::new(),
                     },
                     rate,

@@ -1,5 +1,3 @@
-#![cfg(target_os = "macos")]
-
 use std::env;
 use std::time::{Duration, Instant};
 
@@ -182,7 +180,7 @@ fn play(rust: bool, path: &str, seconds: f64) {
     );
 }
 
-fn main() {
+pub fn run() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
         eprintln!("usage: ffmpeg_gate <ffmpeg|rust> <metric> <file> [seconds]");
