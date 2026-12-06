@@ -317,6 +317,47 @@ pub fn fetch_variants_within(
     }
 }
 
+const MAX_HLS_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub fn fetch_text(url: &str) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = runtime.block_on(http_req(url)).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&resp.bytes).into_owned())
+}
+
+pub fn download_hls_vod(media_playlist_url: &str, dest: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+
+    let body = fetch_text(media_playlist_url)?;
+    let media = crate::media_info::parse_hls_media(media_playlist_url, &body);
+    if !media.ended {
+        return Err("live HLS playlists are not supported".to_string());
+    }
+    if media.segments.is_empty() {
+        return Err("HLS playlist has no segments".to_string());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut total = 0u64;
+    for part in media.init.iter().chain(media.segments.iter()) {
+        let resp = runtime
+            .block_on(http_req_video(part))
+            .map_err(|e| format!("{part}: {e}"))?;
+        total += resp.bytes.len() as u64;
+        if total > MAX_HLS_DOWNLOAD_BYTES {
+            return Err("HLS stream is larger than the download limit".to_string());
+        }
+        file.write_all(&resp.bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct HyperHttpResponse {
     pub content_type: Option<String>,

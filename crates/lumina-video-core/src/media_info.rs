@@ -408,6 +408,38 @@ pub fn parse_variants(url: &str, body: &str) -> Vec<Variant> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HlsMedia {
+    pub init: Option<String>,
+    pub segments: Vec<String>,
+    pub ended: bool,
+}
+
+pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
+    let base = url::Url::parse(base_url).ok();
+    let resolve = |raw: &str| -> String {
+        base.as_ref()
+            .and_then(|b| b.join(raw).ok())
+            .map(String::from)
+            .unwrap_or_else(|| raw.to_string())
+    };
+    let mut media = HlsMedia::default();
+    for line in body.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = parse_attributes(attrs);
+            media.init = attribute(&attrs, "URI").map(resolve);
+        } else if line.starts_with("#EXT-X-ENDLIST") {
+            media.ended = true;
+        } else if !line.starts_with('#') {
+            media.segments.push(resolve(line));
+        }
+    }
+    media
+}
+
 pub fn is_adaptive_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     let path = lower.split(['?', '#']).next().unwrap_or("");
@@ -525,7 +557,8 @@ mod tests {
 
     #[test]
     fn hls_variant_uri_skips_comment_lines() {
-        let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n#EXT-X-MEDIA-SEQUENCE:0\n\nlow.m3u8\n";
+        let body =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n#EXT-X-MEDIA-SEQUENCE:0\n\nlow.m3u8\n";
         let v = parse_hls_master(body);
         assert_eq!(v[0].uri.as_deref(), Some("low.m3u8"));
     }
@@ -540,6 +573,26 @@ mod tests {
         assert_eq!(normalize_language("und"), None);
         assert_eq!(normalize_language(""), None);
         assert_eq!(normalize_language("tlh").as_deref(), Some("tlh"));
+    }
+
+    #[test]
+    fn hls_media_playlist_lists_resolved_segments_and_end() {
+        let body = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg0.m4s\n#EXTINF:2.0,\nhttp://cdn/x/seg1.m4s\n#EXT-X-ENDLIST\n";
+        let m = parse_hls_media("http://host/a/v.m3u8", body);
+        assert_eq!(m.init.as_deref(), Some("http://host/a/init.mp4"));
+        assert_eq!(
+            m.segments,
+            vec!["http://host/a/seg0.m4s", "http://cdn/x/seg1.m4s"]
+        );
+        assert!(m.ended);
+    }
+
+    #[test]
+    fn hls_media_playlist_without_endlist_is_live() {
+        let m = parse_hls_media("http://host/v.m3u8", "#EXTM3U\n#EXTINF:2,\ns.ts\n");
+        assert!(!m.ended);
+        assert_eq!(m.init, None);
+        assert_eq!(m.segments.len(), 1);
     }
 
     #[test]

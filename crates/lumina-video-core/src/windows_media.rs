@@ -5,14 +5,14 @@ use windows::Win32::Media::MediaFoundation::{
     IMFRateControl, IMFRateSupport, IMFSourceReader, MFAudioFormat_AAC, MFAudioFormat_Dolby_AC3,
     MFAudioFormat_Dolby_DDPlus, MFAudioFormat_FLAC, MFAudioFormat_Float, MFAudioFormat_MP3,
     MFAudioFormat_Opus, MFAudioFormat_PCM, MFAudioFormat_Vorbis, MFMediaType_Audio,
-    MFMediaType_Video, MFRATE_FORWARD, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_RATE_CONTROL_SERVICE, MF_SD_LANGUAGE, MF_SD_STREAM_NAME, MF_SOURCE_READER_MEDIASOURCE,
+    MFMediaType_Video, MFRATE_FORWARD, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_RATE_CONTROL_SERVICE,
+    MF_SD_LANGUAGE, MF_SD_STREAM_NAME, MF_SOURCE_READER_MEDIASOURCE,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Variant::VT_LPWSTR;
 
-use crate::media_info::{normalize_language, AudioTrack};
+use crate::media_info::{normalize_language, AudioTrack, Variant};
 use crate::video::VideoError;
 
 pub const MIN_SPEED: f32 = 0.25;
@@ -154,6 +154,48 @@ pub fn audio_tracks(streams: &[StreamInfo]) -> Vec<AudioTrack> {
             default: i == 0,
         })
         .collect()
+}
+
+pub struct TempSource(std::path::PathBuf);
+
+impl Drop for TempSource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn prepare_source(
+    url: &str,
+    variants: &[Variant],
+    selected: Option<u32>,
+) -> Result<(String, Option<TempSource>), VideoError> {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !url.starts_with("http") || !path.ends_with(".m3u8") {
+        return Ok((url.to_string(), None));
+    }
+    let playlist = match selected {
+        Some(i) => variants
+            .iter()
+            .find(|v| v.index == i)
+            .and_then(|v| v.uri.clone())
+            .ok_or_else(|| VideoError::Generic(format!("no variant {i}")))?,
+        None => variants
+            .first()
+            .and_then(|v| v.uri.clone())
+            .unwrap_or_else(|| url.to_string()),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dest = std::env::temp_dir().join(format!("lumina-hls-{}-{nanos}.ts", std::process::id()));
+    let temp = TempSource(dest.clone());
+    crate::network::download_hls_vod(&playlist, &dest).map_err(VideoError::OpenFailed)?;
+    Ok((dest.to_string_lossy().into_owned(), Some(temp)))
 }
 
 pub fn validate_speed(speed: f32) -> Result<f32, VideoError> {

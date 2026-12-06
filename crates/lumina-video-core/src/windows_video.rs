@@ -38,15 +38,15 @@
 //! uses DXVA2/D3D11VA for hardware decoding when available. The decoder falls
 //! back to software decode if hardware acceleration fails.
 
+use crate::media_info::{MediaInfoHandle, Variant};
 #[cfg(feature = "zero-copy")]
 use crate::video::WindowsGpuSurface;
-use crate::media_info::{MediaInfoHandle, Variant};
 use crate::video::{
     CpuFrame, DecodedFrame, HwAccelType, PixelFormat, Plane, VideoDecoderBackend, VideoError,
     VideoFrame, VideoMetadata,
 };
 use crate::windows_audio::{AudioFormatInfo, AudioFrame};
-use crate::windows_media::{self, RateControl, StreamInfo};
+use crate::windows_media::{self, RateControl, StreamInfo, TempSource};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -149,9 +149,8 @@ struct ComGuard {
 impl ComGuard {
     fn new(debug: bool) -> Result<Self, VideoError> {
         let cookie = unsafe {
-            CoIncrementMTAUsage().map_err(|e| {
-                VideoError::DecoderInit(format!("COM initialization failed: {}", e))
-            })?
+            CoIncrementMTAUsage()
+                .map_err(|e| VideoError::DecoderInit(format!("COM initialization failed: {}", e)))?
         };
         if debug {
             debug!("COM multithreaded apartment usage taken");
@@ -231,9 +230,7 @@ use windows::{
         },
         Security::SECURITY_ATTRIBUTES,
         System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT},
-        System::Com::{
-            CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE,
-        },
+        System::Com::{CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE},
     },
 };
 
@@ -331,6 +328,7 @@ pub struct WindowsVideoDecoder {
     speed: f32,
     variants: Vec<Variant>,
     selected_variant: Option<u32>,
+    temp_source: Option<TempSource>,
 
     /// COM lifecycle guard. MUST be LAST field so it's dropped last.
     /// Rust drops struct fields in declaration order, so this ensures COM
@@ -367,8 +365,10 @@ impl WindowsVideoDecoder {
         let dxgi_manager = Self::create_dxgi_manager(&device, debug_logging)?;
 
         // Create source reader with hardware acceleration
+        let variants = crate::network::fetch_variants(url);
+        let (source_url, temp_source) = windows_media::prepare_source(url, &variants, None)?;
         let (source_reader, output_format) =
-            Self::create_source_reader(url, &dxgi_manager, debug_logging)?;
+            Self::create_source_reader(&source_url, &dxgi_manager, debug_logging)?;
 
         // Get video metadata
         let metadata = Self::extract_metadata(&source_reader, debug_logging)?;
@@ -414,7 +414,6 @@ impl WindowsVideoDecoder {
         }
 
         let media = MediaInfoHandle::new();
-        let variants = crate::network::fetch_variants(url);
         media.update(|m| {
             m.audio_tracks = windows_media::audio_tracks(&streams);
             m.selected_audio = audio_enabled.then_some(0);
@@ -456,6 +455,7 @@ impl WindowsVideoDecoder {
             speed: 1.0,
             variants,
             selected_variant: None,
+            temp_source,
             // _com_guard must be last so it's dropped last (after all COM objects)
             _com_guard: com_guard,
         })
@@ -558,8 +558,9 @@ impl WindowsVideoDecoder {
         // Create attributes for source reader
         let mut attributes_slot: Option<IMFAttributes> = None;
         unsafe {
-            MFCreateAttributes(&mut attributes_slot, 4)
-                .map_err(|e| VideoError::DecoderInit(format!("MFCreateAttributes failed: {}", e)))?;
+            MFCreateAttributes(&mut attributes_slot, 4).map_err(|e| {
+                VideoError::DecoderInit(format!("MFCreateAttributes failed: {}", e))
+            })?;
         }
         let attributes = attributes_slot.ok_or_else(|| {
             VideoError::DecoderInit("MFCreateAttributes returned null".to_string())
@@ -745,11 +746,7 @@ impl WindowsVideoDecoder {
         };
 
         // Extract pixel aspect ratio
-        let par: u64 = unsafe {
-            media_type
-                .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
-                .unwrap_or(0)
-        };
+        let par: u64 = unsafe { media_type.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).unwrap_or(0) };
         let par_num = (par >> 32) as f32;
         let par_den = (par & 0xFFFFFFFF) as f32;
         let pixel_aspect_ratio = if par_den > 0.0 {
@@ -787,10 +784,9 @@ impl WindowsVideoDecoder {
         let mf_pd_duration = windows::core::GUID::from_u128(0x6c990d33_bb8e_477a_8598_0d5d96fcd88a);
 
         unsafe {
-            if let Ok(mut var) = reader.GetPresentationAttribute(
-                MF_SOURCE_READER_MEDIASOURCE.0 as u32,
-                &mf_pd_duration,
-            ) {
+            if let Ok(mut var) = reader
+                .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &mf_pd_duration)
+            {
                 let duration_100ns = var.Anonymous.Anonymous.Anonymous.hVal.max(0) as u64;
                 let _ = PropVariantClear(&mut var);
                 return Some(Duration::from_nanos(duration_100ns * 100));
@@ -1572,11 +1568,9 @@ impl WindowsVideoDecoder {
 
         // Enable the audio stream
         unsafe {
-            reader
-                .SetStreamSelection(stream, true)
-                .map_err(|e| {
-                    VideoError::DecoderInit(format!("Failed to select audio stream: {}", e))
-                })?;
+            reader.SetStreamSelection(stream, true).map_err(|e| {
+                VideoError::DecoderInit(format!("Failed to select audio stream: {}", e))
+            })?;
         }
 
         // Create PCM output type
@@ -1614,20 +1608,16 @@ impl WindowsVideoDecoder {
 
         // Get the resolved media type to read actual format attributes
         let resolved_type: IMFMediaType = unsafe {
-            reader
-                .GetCurrentMediaType(stream)
-                .map_err(|e| {
-                    VideoError::DecoderInit(format!("GetCurrentMediaType for audio failed: {}", e))
-                })?
+            reader.GetCurrentMediaType(stream).map_err(|e| {
+                VideoError::DecoderInit(format!("GetCurrentMediaType for audio failed: {}", e))
+            })?
         };
 
         // Read all required audio attributes
         let sample_rate = unsafe {
             resolved_type
                 .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
-                .map_err(|e| {
-                    VideoError::DecoderInit(format!("Failed to get sample rate: {}", e))
-                })?
+                .map_err(|e| VideoError::DecoderInit(format!("Failed to get sample rate: {}", e)))?
         };
 
         let channels = unsafe {
@@ -2076,17 +2066,15 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
             ));
         }
         let target = match index {
-            None => self.url.clone(),
-            Some(i) => self
-                .variants
-                .iter()
-                .find(|v| v.index == i)
-                .ok_or_else(|| VideoError::Generic(format!("no variant {i}")))?
-                .uri
-                .clone()
-                .ok_or_else(|| VideoError::Generic(format!("variant {i} has no playlist URL")))?,
+            None => None,
+            Some(i) => {
+                if !self.variants.iter().any(|v| v.index == i) {
+                    return Err(VideoError::Generic(format!("no variant {i}")));
+                }
+                Some(i)
+            }
         };
-        self.reopen(&target)?;
+        self.reopen(target)?;
         self.selected_variant = index;
         self.media.update(|m| m.selected_variant = index);
         Ok(())
@@ -2171,11 +2159,13 @@ impl WindowsVideoDecoder {
         Ok(())
     }
 
-    fn reopen(&mut self, url: &str) -> Result<(), VideoError> {
+    fn reopen(&mut self, variant: Option<u32>) -> Result<(), VideoError> {
         let position = self.position;
         let wanted_audio = self.media.snapshot().selected_audio.unwrap_or(0);
+        let (source_url, temp_source) =
+            windows_media::prepare_source(&self.url, &self.variants, variant)?;
         let (reader, output_format) =
-            Self::create_source_reader(url, &self.dxgi_manager, self.debug_logging)?;
+            Self::create_source_reader(&source_url, &self.dxgi_manager, self.debug_logging)?;
         let streams = windows_media::enumerate_streams(&reader);
         let audio = windows_media::audio_streams(&streams);
         let audio_stream = audio
@@ -2192,6 +2182,7 @@ impl WindowsVideoDecoder {
         let rate = RateControl::new(&reader);
 
         self.source_reader = reader;
+        self.temp_source = temp_source;
         self.output_format = output_format;
         self.streams = streams;
         self.audio_stream = audio_stream.unwrap_or(self.audio_stream);
