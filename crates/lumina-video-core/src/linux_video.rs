@@ -348,6 +348,20 @@ pub enum PipelineMode {
 
 static AUDIO_SINK_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+static SINK_CHANNEL_LIMIT: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+pub fn set_audio_sink_channel_limit(limit: Option<u32>) {
+    *SINK_CHANNEL_LIMIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = limit;
+}
+
+fn sink_channel_limit() -> Option<u32> {
+    *SINK_CHANNEL_LIMIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 fn probe_sink_caps(sink: &gst::Element) -> crate::audio_policy::SinkCaps {
     let _ = sink.set_state(gst::State::Ready);
     let caps = sink
@@ -379,7 +393,7 @@ fn probe_sink_caps(sink: &gst::Element) -> crate::audio_policy::SinkCaps {
     } else {
         2
     };
-    crate::audio_policy::SinkCaps::pcm(channels)
+    crate::audio_policy::SinkCaps::pcm(sink_channel_limit().map_or(channels, |l| l.min(channels)))
 }
 
 pub fn set_audio_sink(factory_name: Option<&str>) {
