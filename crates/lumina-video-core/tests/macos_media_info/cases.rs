@@ -295,6 +295,49 @@ fn fixture_server_refuses_paths_outside_root() {
     assert!(!is_plain_relative("/etc/passwd"));
 }
 
+fn audio_options_report_their_own_technical_fields(dir: &Path) {
+    let mp4 = common::two_audio_formats_mp4(dir, ["fra", "eng"]);
+    let mut decoder = open(&format!("file://{}", mp4.display()));
+    let media = decoder.media_info().expect("handle");
+    let info = wait_for(&mut decoder, "audio list", |_| {
+        let i = media.snapshot();
+        (i.audio_tracks.len() == 2).then_some(i)
+    });
+    let by_language = |tag: &str| {
+        info.audio_tracks
+            .iter()
+            .find(|t| t.language.as_deref() == Some(tag))
+            .unwrap_or_else(|| panic!("no {tag} track in {info:?}"))
+    };
+    let fr = by_language("fr");
+    let en = by_language("en");
+    assert_eq!(
+        (fr.channels, fr.sample_rate),
+        (Some(2), Some(44100)),
+        "{info:?}"
+    );
+    assert_eq!(
+        (en.channels, en.sample_rate),
+        (Some(1), Some(48000)),
+        "{info:?}"
+    );
+
+    let twin = common::two_audio_formats_mp4(dir, ["eng", "eng"]);
+    let mut decoder = open(&format!("file://{}", twin.display()));
+    let media = decoder.media_info().expect("handle");
+    let info = wait_for(&mut decoder, "twin audio list", |_| {
+        let i = media.snapshot();
+        (i.audio_tracks.len() == 2).then_some(i)
+    });
+    for track in &info.audio_tracks {
+        assert_eq!(
+            (track.channels, track.sample_rate, track.bitrate),
+            (None, None, None),
+            "{info:?}"
+        );
+    }
+}
+
 fn plain_file_has_no_variants(mov: &Path) {
     let mut decoder = open(&format!("file://{}", mov.display()));
     info_with_tracks(&mut decoder);
@@ -339,6 +382,10 @@ pub fn main() {
         }),
         ("fixture_server_refuses_paths_outside_root", {
             Box::new(fixture_server_refuses_paths_outside_root)
+        }),
+        ("audio_options_report_their_own_technical_fields", {
+            let d = dir.clone();
+            Box::new(move || audio_options_report_their_own_technical_fields(&d))
         }),
         ("plain_file_has_no_variants", {
             let m = mov.clone();

@@ -99,6 +99,36 @@ pub fn rich_mp4(dir: &Path) -> PathBuf {
     out
 }
 
+pub fn two_audio_formats_mp4(dir: &Path, languages: [&str; 2]) -> PathBuf {
+    let out = dir.join(format!("audio-{}-{}.mp4", languages[0], languages[1]));
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=s=320x240:r=25:d=2"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=44100:duration=2",
+        ])
+        .args(["-map", "0:v", "-map", "2:a", "-map", "1:a"])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .args(["-ac:a:0", "2", "-ac:a:1", "1"])
+        .args(["-metadata:s:a:0", &format!("language={}", languages[0])])
+        .args(["-metadata:s:a:1", &format!("language={}", languages[1])])
+        .args(["-disposition:a:1", "default"])
+        .arg(&out)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg failed to build the audio fixture");
+    out
+}
+
 pub fn rich_mkv(dir: &Path) -> PathBuf {
     let srt_en = dir.join("en.srt");
     let srt_fr = dir.join("fr.srt");
