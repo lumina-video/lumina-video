@@ -179,7 +179,7 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) -> Option<i64
 pub fn push_cue_event(media: &MediaInfoHandle, stream: Option<&str>, start_ms: i64, text: &str) {
     let start = Duration::from_millis(start_ms.max(0) as u64);
     let text = strip_markup(text);
-    media.end_cues_at(stream, start);
+    media.end_cues_at(start, stream);
     if text.is_empty() {
         return;
     }
