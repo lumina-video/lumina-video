@@ -408,11 +408,32 @@ pub fn parse_variants(url: &str, body: &str) -> Vec<Variant> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsPart {
+    pub uri: String,
+    pub range: Option<(u64, u64)>,
+    pub is_init: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HlsMedia {
-    pub init: Option<String>,
-    pub segments: Vec<String>,
+    pub parts: Vec<HlsPart>,
     pub ended: bool,
+    pub encryption: Option<String>,
+}
+
+impl HlsMedia {
+    pub fn segment_count(&self) -> usize {
+        self.parts.iter().filter(|p| !p.is_init).count()
+    }
+}
+
+fn parse_byte_range(spec: &str, next_offset: Option<u64>) -> Option<(u64, u64)> {
+    let (len, offset) = match spec.split_once('@') {
+        Some((len, offset)) => (len.trim().parse::<u64>().ok()?, offset.trim().parse().ok()?),
+        None => (spec.trim().parse::<u64>().ok()?, next_offset?),
+    };
+    Some((offset, len))
 }
 
 pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
@@ -424,17 +445,51 @@ pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
             .unwrap_or_else(|| raw.to_string())
     };
     let mut media = HlsMedia::default();
+    let mut current_map: Option<(String, Option<(u64, u64)>)> = None;
+    let mut emitted_map: Option<(String, Option<(u64, u64)>)> = None;
+    let mut pending_range: Option<String> = None;
+    let mut next_offsets: std::collections::HashMap<String, u64> = Default::default();
     for line in body.lines().map(str::trim) {
         if line.is_empty() {
             continue;
         }
         if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
             let attrs = parse_attributes(attrs);
-            media.init = attribute(&attrs, "URI").map(resolve);
+            current_map = attribute(&attrs, "URI").map(|uri| {
+                let range = attribute(&attrs, "BYTERANGE").and_then(|r| parse_byte_range(r, None));
+                (resolve(uri), range)
+            });
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
+            let attrs = parse_attributes(attrs);
+            let method = attribute(&attrs, "METHOD").unwrap_or("NONE");
+            media.encryption = (!method.eq_ignore_ascii_case("NONE")).then(|| method.to_string());
+        } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            pending_range = Some(spec.to_string());
         } else if line.starts_with("#EXT-X-ENDLIST") {
             media.ended = true;
         } else if !line.starts_with('#') {
-            media.segments.push(resolve(line));
+            if current_map != emitted_map {
+                if let Some((uri, range)) = current_map.clone() {
+                    media.parts.push(HlsPart {
+                        uri,
+                        range,
+                        is_init: true,
+                    });
+                }
+                emitted_map = current_map.clone();
+            }
+            let uri = resolve(line);
+            let range = pending_range
+                .take()
+                .and_then(|spec| parse_byte_range(&spec, next_offsets.get(&uri).copied()));
+            if let Some((offset, len)) = range {
+                next_offsets.insert(uri.clone(), offset + len);
+            }
+            media.parts.push(HlsPart {
+                uri,
+                range,
+                is_init: false,
+            });
         }
     }
     media
@@ -579,20 +634,54 @@ mod tests {
     fn hls_media_playlist_lists_resolved_segments_and_end() {
         let body = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg0.m4s\n#EXTINF:2.0,\nhttp://cdn/x/seg1.m4s\n#EXT-X-ENDLIST\n";
         let m = parse_hls_media("http://host/a/v.m3u8", body);
-        assert_eq!(m.init.as_deref(), Some("http://host/a/init.mp4"));
+        let uris: Vec<&str> = m.parts.iter().map(|p| p.uri.as_str()).collect();
         assert_eq!(
-            m.segments,
-            vec!["http://host/a/seg0.m4s", "http://cdn/x/seg1.m4s"]
+            uris,
+            vec![
+                "http://host/a/init.mp4",
+                "http://host/a/seg0.m4s",
+                "http://cdn/x/seg1.m4s"
+            ]
         );
+        assert!(m.parts[0].is_init);
+        assert_eq!(m.segment_count(), 2);
         assert!(m.ended);
+    }
+
+    #[test]
+    fn hls_map_changes_stay_in_segment_order() {
+        let body = "#EXTM3U\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXTINF:2,\ns0.m4s\n#EXTINF:2,\ns1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:2,\ns2.m4s\n#EXT-X-ENDLIST\n";
+        let m = parse_hls_media("http://h/v.m3u8", body);
+        let order: Vec<&str> = m.parts.iter().map(|p| p.uri.rsplit('/').next().unwrap()).collect();
+        assert_eq!(order, vec!["a.mp4", "s0.m4s", "s1.m4s", "b.mp4", "s2.m4s"]);
+    }
+
+    #[test]
+    fn hls_byte_ranges_resolve_implicit_offsets() {
+        let body = "#EXTM3U\n#EXT-X-BYTERANGE:100@0\n#EXTINF:2,\nf.ts\n#EXT-X-BYTERANGE:50\n#EXTINF:2,\nf.ts\n#EXTINF:2,\ng.ts\n#EXT-X-ENDLIST\n";
+        let m = parse_hls_media("http://h/v.m3u8", body);
+        assert_eq!(m.parts[0].range, Some((0, 100)));
+        assert_eq!(m.parts[1].range, Some((100, 50)));
+        assert_eq!(m.parts[2].range, None);
+    }
+
+    #[test]
+    fn hls_key_method_is_reported_unless_none() {
+        let aes = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(
+            parse_hls_media("http://h/v.m3u8", aes).encryption.as_deref(),
+            Some("AES-128")
+        );
+        let none = "#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(parse_hls_media("http://h/v.m3u8", none).encryption, None);
     }
 
     #[test]
     fn hls_media_playlist_without_endlist_is_live() {
         let m = parse_hls_media("http://host/v.m3u8", "#EXTM3U\n#EXTINF:2,\ns.ts\n");
         assert!(!m.ended);
-        assert_eq!(m.init, None);
-        assert_eq!(m.segments.len(), 1);
+        assert_eq!(m.segment_count(), 1);
+        assert!(m.parts.iter().all(|p| !p.is_init));
     }
 
     #[test]

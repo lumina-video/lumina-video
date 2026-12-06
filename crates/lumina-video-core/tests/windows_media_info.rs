@@ -222,7 +222,9 @@ fn player_speed_reaches_the_decoder_and_a_seek_keeps_it() {
     player.set_speed(2.0);
     wait_for("speed in info", || {
         player.poll_frame();
-        ((player.media_info().speed - 2.0).abs() < f32::EPSILON).then_some(())
+        ((player.media_info().speed - 2.0).abs() < f32::EPSILON
+            && (player.scheduler().rate() - 2.0).abs() < f32::EPSILON)
+            .then_some(())
     });
     assert!((player.scheduler().rate() - 2.0).abs() < f32::EPSILON);
 

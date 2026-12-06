@@ -1573,6 +1573,16 @@ impl WindowsVideoDecoder {
             })?;
         }
 
+        Self::negotiate_pcm(reader, stream, debug_logging).inspect_err(|_| unsafe {
+            let _ = reader.SetStreamSelection(stream, false);
+        })
+    }
+
+    fn negotiate_pcm(
+        reader: &IMFSourceReader,
+        stream: u32,
+        debug_logging: bool,
+    ) -> Result<AudioFormatInfo, VideoError> {
         // Create PCM output type
         let pcm_type: IMFMediaType = unsafe {
             MFCreateMediaType()
@@ -2005,7 +2015,7 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
     #[profiling::function]
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         self.seek_reader(position)?;
-        self.reapply_speed();
+        let _ = self.reapply_speed();
         Ok(())
     }
 
@@ -2083,7 +2093,13 @@ impl VideoDecoderBackend for WindowsVideoDecoder {
         let rate = self.rate.as_ref().ok_or_else(|| {
             VideoError::UnsupportedFormat("source has no rate control".to_string())
         })?;
-        let confirmed = rate.set(speed)?;
+        let confirmed = match rate.set(speed) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                self.record_native_rate();
+                return Err(error);
+            }
+        };
         self.speed = confirmed;
         self.media.update(|m| m.speed = confirmed);
         Ok(())
@@ -2095,10 +2111,7 @@ impl WindowsVideoDecoder {
         self.rate.as_ref().and_then(|r| r.current())
     }
 
-    fn seek_reader(&mut self, position: Duration) -> Result<(), VideoError> {
-        if self.debug_logging {
-            debug!("Seeking to {:?}", position);
-        }
+    fn seek_reader_on(reader: &IMFSourceReader, position: Duration) -> Result<(), VideoError> {
         let position_100ns = (position.as_nanos() / 100) as i64;
         let mut prop_variant = PROPVARIANT::default();
         unsafe {
@@ -2107,25 +2120,51 @@ impl WindowsVideoDecoder {
             inner.Anonymous.hVal = position_100ns;
         }
         unsafe {
-            self.source_reader
+            reader
                 .SetCurrentPosition(&windows::core::GUID::zeroed(), &prop_variant)
                 .map_err(|e| VideoError::SeekFailed(format!("SetCurrentPosition failed: {}", e)))?;
         }
+        Ok(())
+    }
+
+    fn seek_reader(&mut self, position: Duration) -> Result<(), VideoError> {
+        if self.debug_logging {
+            debug!("Seeking to {:?}", position);
+        }
+        Self::seek_reader_on(&self.source_reader, position)?;
         self.position = position;
         self.eof.store(false, Ordering::SeqCst);
         self.audio_eof.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    fn reapply_speed(&mut self) {
+    fn reapply_speed(&mut self) -> Result<(), VideoError> {
         if (self.speed - 1.0).abs() < f32::EPSILON {
-            return;
+            return Ok(());
         }
-        let confirmed = self.rate.as_ref().and_then(|r| r.set(self.speed).ok());
-        if let Some(confirmed) = confirmed {
-            self.speed = confirmed;
-            self.media.update(|m| m.speed = confirmed);
+        let wanted = self.speed;
+        let result = self
+            .rate
+            .as_ref()
+            .ok_or_else(|| VideoError::UnsupportedFormat("source has no rate control".to_string()))
+            .and_then(|r| r.set(wanted));
+        match result {
+            Ok(confirmed) => {
+                self.speed = confirmed;
+                self.media.update(|m| m.speed = confirmed);
+                Ok(())
+            }
+            Err(e) => {
+                self.record_native_rate();
+                Err(e)
+            }
         }
+    }
+
+    fn record_native_rate(&mut self) {
+        let native = self.rate.as_ref().and_then(|r| r.current()).unwrap_or(1.0);
+        self.speed = native;
+        self.media.update(|m| m.speed = native);
     }
 
     fn switch_audio_stream(&mut self, index: u32) -> Result<(), VideoError> {
@@ -2153,7 +2192,7 @@ impl WindowsVideoDecoder {
         self.audio_stream = target;
         self.audio_format = Some(format);
         self.audio_enabled = true;
-        self.reapply_speed();
+        let _ = self.reapply_speed();
         self.media.update(|m| m.selected_audio = Some(index));
         Ok(())
     }
@@ -2167,32 +2206,57 @@ impl WindowsVideoDecoder {
             Self::create_source_reader(&source_url, &self.dxgi_manager, self.debug_logging)?;
         let streams = windows_media::enumerate_streams(&reader);
         let audio = windows_media::audio_streams(&streams);
-        let audio_stream = audio
+        let chosen = audio
             .get(wanted_audio as usize)
-            .or(audio.first())
-            .map(|s| s.reader_index);
+            .map(|s| (wanted_audio, s.reader_index))
+            .or_else(|| audio.first().map(|s| (0, s.reader_index)));
         for s in &audio {
             unsafe {
                 let _ = reader.SetStreamSelection(s.reader_index, false);
             }
         }
-        let audio_format = audio_stream
-            .and_then(|s| Self::configure_audio_stream(&reader, s, self.debug_logging).ok());
+        let audio_format = chosen.and_then(|(_, s)| {
+            Self::configure_audio_stream(&reader, s, self.debug_logging).ok()
+        });
         let rate = RateControl::new(&reader);
+        let metadata = Self::extract_metadata(&reader, self.debug_logging)
+            .unwrap_or_else(|_| self.metadata.clone());
+        let tracks = windows_media::audio_tracks(&streams);
+
+        let wanted_speed = self.speed;
+        if (wanted_speed - 1.0).abs() >= f32::EPSILON {
+            let restored = rate
+                .as_ref()
+                .ok_or_else(|| {
+                    VideoError::UnsupportedFormat("source has no rate control".to_string())
+                })?
+                .set(wanted_speed)?;
+            if (restored - wanted_speed).abs() > 1e-3 {
+                return Err(VideoError::Generic("rate not restored".to_string()));
+            }
+        }
+        Self::seek_reader_on(&reader, position)?;
 
         self.source_reader = reader;
         self.temp_source = temp_source;
         self.output_format = output_format;
         self.streams = streams;
-        self.audio_stream = audio_stream.unwrap_or(self.audio_stream);
+        if let Some((_, stream)) = chosen {
+            self.audio_stream = stream;
+        }
         self.audio_enabled = audio_format.is_some();
         self.audio_format = audio_format;
         self.rate = rate;
         self.staging_texture = None;
-        self.metadata = Self::extract_metadata(&self.source_reader, self.debug_logging)
-            .unwrap_or_else(|_| self.metadata.clone());
-        self.seek_reader(position)?;
-        self.reapply_speed();
+        self.metadata = metadata;
+        self.position = position;
+        self.eof.store(false, Ordering::SeqCst);
+        self.audio_eof.store(false, Ordering::SeqCst);
+        let selected = chosen.filter(|_| self.audio_enabled).map(|(i, _)| i);
+        self.media.update(|m| {
+            m.audio_tracks = tracks;
+            m.selected_audio = selected;
+        });
         Ok(())
     }
 }
