@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "gstreamer"))]
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;

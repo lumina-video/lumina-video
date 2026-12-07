@@ -138,4 +138,4 @@ pollster = "0.4"
 
 [[example]]
 name = "hwmedia_bench"
-required-features = ["hwmedia"]
+required-features = ["hwmedia", "gstreamer"]

@@ -55,6 +55,17 @@ The shortest path on the others is the same shape: hwmedia gives a `Native` fram
 | Android | AHardwareBuffer from MediaCodec | `VK_ANDROID_external_memory_android_hardware_buffer` | hwmedia import, lumina `AndroidGpuSurface` mapping |
 | webOS | None. The TV draws on its own plane (D21 presented output) | No texture. A transparent hole and `PresentTarget::Layer` | A lumina presented output player that never calls `import_frame` |
 
+## Features
+
+| Feature | Crate | Effect |
+| --- | --- | --- |
+| `gstreamer` (default) | `lumina-video-core`, `lumina-video` | Linux GStreamer decoders, `linux_media`, the MoQ GStreamer decoder and every `gstreamer*` dependency |
+| `hwmedia` (off) | `lumina-video-core`, `lumina-video` | `HwmediaDecoder`, the pure Rust Matroska demux, the `hwmedia` dependency. Builds on every native target |
+
+Linux without GStreamer: `default-features = false, features = ["hwmedia"]`. `cargo tree` for that build lists no `gstreamer` or `ffmpeg` crate, and `CorePlayer::init_decoder` opens `HwmediaDecoder` (test `core_player_plays_the_file_through_hwmedia_without_gstreamer`, NVDEC on GPU1). With both off, opening a video fails with a message naming the two features.
+
+Not yet replaced by hwmedia: macOS AVFoundation and FFmpeg, Android ExoPlayer, Windows Media Foundation (`windows-native-video`), the audio paths (cpal, symphonia, opus, FFmpeg audio), HLS and MP4 demux, subtitles and track selection. `CorePlayer` selects `HwmediaDecoder` only on Linux builds without `gstreamer`. The other platforms keep their current decoders until the follow up issues land.
+
 ## Measurements
 
 Machine: NVIDIA RTX PRO 6000 Blackwell on GPU1 only (`gpu-run 1`), driver 595.112.07, NVDEC through hwmedia main 69e35ae and through GStreamer nvh265dec and nvh264dec. Files are made by ffmpeg from `testsrc2` with the frame number burned in, 240 frames each, 30 fps, GOP 30 with 3 B frames for HEVC: `h264_1080p.mkv` 8 Mbps, `hevc_1632p.mkv` 2900x1632 19 Mbps, `hevc_2160p.mkv` 30 Mbps.
