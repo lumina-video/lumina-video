@@ -8,6 +8,7 @@ use matroska_demuxer::{Frame, TrackEntry, TrackType};
 use parking_lot::Mutex;
 
 use crate::mkv::{self, MkvFile};
+use crate::stream_info::{vp9_config_from_keyframe, PacketFailures, ReorderTracker, Vp9Config};
 use crate::video::{
     CpuFrame, DecodedFrame, HwAccelType, MacOSGpuSurface, PixelFormat, Plane, VideoDecoderBackend,
     VideoError, VideoFrame, VideoMetadata,
@@ -18,11 +19,36 @@ const FOURCC_VP9: u32 = 0x7670_3039;
 pub const FOURCC_AV01: u32 = 0x6176_3031;
 
 pub fn hardware_decode_supported(codec: u32) -> bool {
-    unsafe {
-        VTRegisterSupplementalVideoDecoderIfAvailable(codec);
-        VTIsHardwareDecodeSupported(codec)
+    register_supplemental_decoder(codec);
+    unsafe { VTIsHardwareDecodeSupported(codec) }
+}
+
+type RegisterFn = unsafe extern "C" fn(u32);
+
+fn supplemental_register_symbol() -> Option<RegisterFn> {
+    static SYMBOL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let address = *SYMBOL.get_or_init(|| {
+        let name = c"VTRegisterSupplementalVideoDecoderIfAvailable";
+        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        (!found.is_null()).then_some(found as usize)
+    });
+    address.map(|a| unsafe { std::mem::transmute::<usize, RegisterFn>(a) })
+}
+
+fn call_register(symbol: Option<RegisterFn>, codec: u32) -> bool {
+    match symbol {
+        Some(register) => {
+            unsafe { register(codec) };
+            true
+        }
+        None => false,
     }
 }
+
+fn register_supplemental_decoder(codec: u32) -> bool {
+    call_register(supplemental_register_symbol(), codec)
+}
+
 const BGRA: i32 = 0x4247_5241;
 
 #[repr(C)]
@@ -189,7 +215,6 @@ extern "C" {
     ) -> i32;
     fn VTDecompressionSessionWaitForAsynchronousFrames(session: *mut c_void) -> i32;
     fn VTDecompressionSessionInvalidate(session: *mut c_void);
-    fn VTRegisterSupplementalVideoDecoderIfAvailable(codec_type: u32);
     fn VTIsHardwareDecodeSupported(codec_type: u32) -> bool;
 }
 
@@ -284,11 +309,11 @@ fn hvcc_sets(private: &[u8]) -> Option<(Vec<&[u8]>, i32)> {
     Some((sets, nal_length))
 }
 
-fn vpcc_box(_track: &TrackEntry) -> Vec<u8> {
+fn vpcc_box(config: Vp9Config) -> Vec<u8> {
     let mut body = vec![1u8, 0, 0, 0];
+    body.push(config.profile);
     body.push(0);
-    body.push(0);
-    body.push(8 << 4 | 1 << 1);
+    body.push((config.bit_depth << 4) | (config.chroma_subsampling << 1));
     body.extend_from_slice(&[1, 1, 1]);
     body.extend_from_slice(&0u16.to_be_bytes());
     body
@@ -314,6 +339,7 @@ fn format_description(
     track: &TrackEntry,
     width: u32,
     height: u32,
+    vp9: Option<Vp9Config>,
 ) -> Result<*mut c_void, VideoError> {
     let private = track.codec_private().unwrap_or(&[]);
     let mut out: *mut c_void = ptr::null_mut();
@@ -361,8 +387,8 @@ fn format_description(
         }
         "V_AV1" => {
             let av1c = track.codec_private().unwrap_or(&[]).to_vec();
+            register_supplemental_decoder(FOURCC_AV01);
             let status = unsafe {
-                VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_AV01);
                 let atoms = new_dict();
                 let key = cf_string("av1C");
                 let data = CFDataCreate(ptr::null(), av1c.as_ptr(), av1c.len() as isize);
@@ -390,9 +416,12 @@ fn format_description(
             }
         }
         "V_VP9" => {
-            let vpcc = vpcc_box(track);
+            let config = vp9.ok_or_else(|| {
+                VideoError::DecoderInit("VP9 profile and bit depth could not be read".into())
+            })?;
+            let vpcc = vpcc_box(config);
+            register_supplemental_decoder(FOURCC_VP9);
             let status = unsafe {
-                VTRegisterSupplementalVideoDecoderIfAvailable(FOURCC_VP9);
                 let atoms = new_dict();
                 let key = cf_string("vpcC");
                 let data = CFDataCreate(ptr::null(), vpcc.as_ptr(), vpcc.len() as isize);
@@ -456,7 +485,8 @@ pub struct MkvVideoDecoder {
     refcon: *const Shared,
     reorder: BTreeMap<u64, Vec<PixelBuffer>>,
     reorder_len: usize,
-    reorder_depth: usize,
+    depth_tracker: ReorderTracker,
+    failures: PacketFailures,
     frame: Frame,
     metadata: VideoMetadata,
     eof: bool,
@@ -465,22 +495,24 @@ pub struct MkvVideoDecoder {
 
 unsafe impl Send for MkvVideoDecoder {}
 
-fn probe_reorder_depth(file: &mut MkvFile, track: u64) -> usize {
-    let mut seen: Vec<u64> = Vec::new();
-    let mut depth = 0;
+const VP9_CONFIG_PROBE_PACKETS: usize = 16;
+
+fn vp9_config(file: &MkvFile, track: u64) -> Result<Vp9Config, VideoError> {
+    let mut probe = file.reopen().map_err(|e| VideoError::DecoderInit(e.0))?;
     let mut frame = Frame::default();
-    while seen.len() < 48 {
-        match mkv::next_frame_of(file, track, &mut frame) {
+    for _ in 0..VP9_CONFIG_PROBE_PACKETS {
+        match mkv::next_frame_of(&mut probe, track, &mut frame) {
             Ok(true) => {
-                let ahead = seen.iter().filter(|p| **p > frame.timestamp).count();
-                depth = depth.max(ahead);
-                seen.push(frame.timestamp);
+                if let Some(config) = vp9_config_from_keyframe(&frame.data) {
+                    return Ok(config);
+                }
             }
             _ => break,
         }
     }
-    let _ = file.seek_keyframe(track, 0);
-    depth
+    Err(VideoError::DecoderInit(
+        "VP9 profile and bit depth could not be read from the first keyframe".into(),
+    ))
 }
 
 impl MkvVideoDecoder {
@@ -489,7 +521,7 @@ impl MkvVideoDecoder {
         Self::from_file(file)
     }
 
-    pub fn from_file(mut file: MkvFile) -> Result<Self, VideoError> {
+    pub fn from_file(file: MkvFile) -> Result<Self, VideoError> {
         let track = mkv::first_track(&file, TrackType::Video, VIDEO_CODECS).ok_or_else(|| {
             let ids: Vec<&str> = file.tracks().iter().map(|t| t.codec_id()).collect();
             VideoError::DecoderInit(format!("no VideoToolbox decodable video track in {ids:?}"))
@@ -499,7 +531,12 @@ impl MkvVideoDecoder {
             .ok_or_else(|| VideoError::DecoderInit("video track without video settings".into()))?;
         let width = video.pixel_width().get() as u32;
         let height = video.pixel_height().get() as u32;
-        let format = format_description(&track, width, height)?;
+        let vp9 = if track.codec_id() == "V_VP9" {
+            Some(vp9_config(&file, track.track_number().get())?)
+        } else {
+            None
+        };
+        let format = format_description(&track, width, height, vp9)?;
         let shared = Arc::new(Shared::default());
         let refcon = Arc::into_raw(Arc::clone(&shared));
         let record = CallbackRecord {
@@ -529,7 +566,8 @@ impl MkvVideoDecoder {
             )));
         }
         let scale_ns = file.info().timestamp_scale().get();
-        let reorder_depth = probe_reorder_depth(&mut file, track.track_number().get());
+        let depth_tracker =
+            ReorderTracker::new(track.codec_id(), track.codec_private().unwrap_or(&[]));
         let frame_rate = track
             .default_duration()
             .map(|d| 1_000_000_000.0 / d.get() as f32)
@@ -566,7 +604,8 @@ impl MkvVideoDecoder {
             refcon,
             reorder: BTreeMap::new(),
             reorder_len: 0,
-            reorder_depth,
+            depth_tracker,
+            failures: PacketFailures::default(),
             frame: Frame::default(),
             metadata,
             eof: false,
@@ -733,7 +772,7 @@ impl VideoDecoderBackend for MkvVideoDecoder {
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
         loop {
-            if self.reorder_len > self.reorder_depth || (self.eof && self.reorder_len > 0) {
+            if self.reorder_len > self.depth_tracker.depth() || (self.eof && self.reorder_len > 0) {
                 if let Some((pts, buffer)) = self.pop_oldest() {
                     return Ok(Some(self.make_frame(pts, buffer)));
                 }
@@ -752,8 +791,15 @@ impl VideoDecoderBackend for MkvVideoDecoder {
                 self.eof = true;
                 continue;
             }
-            if let Err(e) = self.submit() {
-                tracing::debug!("video packet skipped: {e}");
+            self.depth_tracker.observe(&self.frame.data);
+            match self.submit() {
+                Ok(()) => self.failures.succeeded(),
+                Err(e) => {
+                    tracing::debug!("video packet skipped: {e}");
+                    if self.failures.failed() {
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -770,6 +816,7 @@ impl VideoDecoderBackend for MkvVideoDecoder {
         self.reorder_len = 0;
         self.eof = false;
         self.flushed = false;
+        self.failures = PacketFailures::default();
         Ok(())
     }
 

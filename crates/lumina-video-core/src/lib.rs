@@ -63,6 +63,8 @@ pub mod mkv;
 pub mod mkv_video;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod rust_audio;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod stream_info;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod video_decoder;
 

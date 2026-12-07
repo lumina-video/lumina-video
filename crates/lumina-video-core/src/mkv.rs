@@ -317,6 +317,10 @@ fn cue_at_or_before(cues: &[CuePoint], track: u64, ticks: u64) -> Option<CuePoin
 }
 
 impl MkvFile {
+    pub fn reopen(&self) -> Result<MkvFile, MkvError> {
+        open(&self.url)
+    }
+
     pub fn tracks(&self) -> &[TrackEntry] {
         self.file.tracks()
     }
