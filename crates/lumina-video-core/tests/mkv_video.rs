@@ -93,20 +93,32 @@ fn every_packet_rejected_is_a_decode_error_not_a_clean_end() {
         return;
     };
     let mut bytes = std::fs::read(&path).unwrap();
-    let cluster_id = [0x1F, 0x43, 0xB6, 0x75];
-    let first_cluster = bytes
-        .windows(4)
-        .position(|w| w == cluster_id)
-        .expect("a Cluster");
-    for b in bytes[first_cluster..].iter_mut().skip(64).step_by(7) {
-        *b = 0xFF;
+    let mut file = lumina_video_core::mkv::open(path.to_str().unwrap()).unwrap();
+    let track = lumina_video_core::mkv::playback_track(&file, matroska_demuxer::TrackType::Video)
+        .unwrap()
+        .track_number()
+        .get();
+    let mut packet = matroska_demuxer::Frame::default();
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    while lumina_video_core::mkv::next_frame_of(&mut file, track, &mut packet).unwrap() {
+        payloads.push(packet.data.clone());
+    }
+    assert!(payloads.len() >= 90);
+    let mut cursor = 0;
+    for payload in &payloads {
+        let at = bytes[cursor..]
+            .windows(payload.len().min(32))
+            .position(|w| w == &payload[..payload.len().min(32)])
+            .expect("payload in file");
+        let start = cursor + at;
+        for b in &mut bytes[start..start + payload.len()] {
+            *b = 0xFF;
+        }
+        cursor = start + payload.len();
     }
     let broken = dir.join("broken.mkv");
     std::fs::write(&broken, bytes).unwrap();
-    let mut decoder = match open_matroska_video(broken.to_str().unwrap()) {
-        Ok(d) => d,
-        Err(_) => return,
-    };
+    let mut decoder = open_matroska_video(broken.to_str().unwrap()).unwrap();
     let mut frames = 0;
     let outcome = loop {
         match decoder.decode_next() {
@@ -115,9 +127,9 @@ fn every_packet_rejected_is_a_decode_error_not_a_clean_end() {
             Err(e) => break Err(e),
         }
     };
+    eprintln!("outcome {outcome:?}");
     match outcome {
         Err(VideoError::DecodeFailed(_)) => {}
-        Ok(count) => assert!(count > 0, "clean end of stream with no frames decoded"),
-        Err(other) => panic!("unexpected error {other:?}"),
+        other => panic!("expected a decode error, got {other:?}"),
     }
 }
