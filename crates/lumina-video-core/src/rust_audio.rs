@@ -28,6 +28,12 @@ const AUDIO_CODECS: &[&str] = &[
     "A_PCM/FLOAT/IEEE",
 ];
 const RESAMPLE_CHUNK: usize = 1024;
+const GAP_TOLERANCE: Duration = Duration::from_millis(30);
+const MAX_GAP_FRAMES_FACTOR: usize = 10;
+
+fn frames_to_duration(frames: u64, rate: u32) -> Duration {
+    Duration::from_nanos((frames as u128 * 1_000_000_000 / rate.max(1) as u128) as u64)
+}
 
 fn make_resampler(from: u32, to: u32) -> Result<Box<dyn Resampler<f32>>, String> {
     let ratio = to as f64 / from as f64;
@@ -74,6 +80,54 @@ enum Codec {
 struct Decoded {
     interleaved: Vec<f32>,
     channels: usize,
+}
+
+pub fn pcm_channel_layout(channels: usize) -> Option<symphonia_core::audio::Channels> {
+    use symphonia_core::audio::Channels as C;
+    Some(match channels {
+        1 => C::FRONT_LEFT,
+        2 => C::FRONT_LEFT | C::FRONT_RIGHT,
+        3 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTRE,
+        4 => C::FRONT_LEFT | C::FRONT_RIGHT | C::REAR_LEFT | C::REAR_RIGHT,
+        5 => C::FRONT_LEFT | C::FRONT_RIGHT | C::FRONT_CENTRE | C::REAR_LEFT | C::REAR_RIGHT,
+        6 => {
+            C::FRONT_LEFT
+                | C::FRONT_RIGHT
+                | C::FRONT_CENTRE
+                | C::LFE1
+                | C::REAR_LEFT
+                | C::REAR_RIGHT
+        }
+        _ => return None,
+    })
+}
+
+pub fn downmix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+    const CENTRE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let ch = channels.max(1);
+    out.reserve(interleaved.len() / ch * 2);
+    for frame in interleaved.chunks_exact(ch) {
+        let (left, right) = match ch {
+            1 => (frame[0], frame[0]),
+            2 => (frame[0], frame[1]),
+            3 => (frame[0] + CENTRE * frame[2], frame[1] + CENTRE * frame[2]),
+            4 => (frame[0] + CENTRE * frame[2], frame[1] + CENTRE * frame[3]),
+            5 => (
+                frame[0] + CENTRE * frame[2] + CENTRE * frame[3],
+                frame[1] + CENTRE * frame[2] + CENTRE * frame[4],
+            ),
+            _ => (
+                frame[0] + CENTRE * frame[2] + CENTRE * frame[4],
+                frame[1] + CENTRE * frame[2] + CENTRE * frame[5],
+            ),
+        };
+        let gain = match ch {
+            3..=6 => 1.0 / (1.0 + 2.0 * CENTRE),
+            _ => 1.0,
+        };
+        out.push(left * gain);
+        out.push(right * gain);
+    }
 }
 
 impl Codec {
@@ -182,12 +236,9 @@ impl Codec {
                         )))
                     }
                 };
-                let layout = if channels >= 2 {
-                    symphonia_core::audio::Channels::FRONT_LEFT
-                        | symphonia_core::audio::Channels::FRONT_RIGHT
-                } else {
-                    symphonia_core::audio::Channels::FRONT_LEFT
-                };
+                let layout = pcm_channel_layout(channels).ok_or_else(|| {
+                    AudioError::DecoderInit(format!("unsupported PCM channel count {channels}"))
+                })?;
                 let mut params = CodecParameters::new();
                 params
                     .for_codec(codec)
@@ -204,15 +255,19 @@ impl Codec {
                         name: "pcm",
                     },
                     rate,
-                    channels.min(2),
+                    channels,
                 ))
             }
             _ => {
                 let mut params = CodecParameters::new();
-                params
-                    .for_codec(CODEC_TYPE_AAC)
-                    .with_sample_rate(rate)
-                    .with_extra_data(private.to_vec().into_boxed_slice());
+                params.for_codec(CODEC_TYPE_AAC).with_sample_rate(rate);
+                if private.is_empty() {
+                    params.with_channels(pcm_channel_layout(channels.max(1)).ok_or_else(|| {
+                        AudioError::DecoderInit(format!("aac: {channels} channels not supported"))
+                    })?);
+                } else {
+                    params.with_extra_data(private.to_vec().into_boxed_slice());
+                }
                 let decoder =
                     symphonia_codec_aac::AacDecoder::try_new(&params, &DecoderOptions::default())
                         .map_err(|e| AudioError::DecoderInit(format!("aac: {e}")))?;
@@ -425,18 +480,25 @@ impl RustAudioDecoder {
     }
 
     fn to_stereo(decoded: &Decoded, out: &mut Vec<f32>) {
-        let ch = decoded.channels.max(1);
-        if ch == 2 {
-            out.extend_from_slice(&decoded.interleaved);
+        downmix_to_stereo(&decoded.interleaved, decoded.channels, out);
+    }
+
+    fn timeline_end(&self) -> Duration {
+        let buffered_source_frames = (self.buffered() / 2) as u64;
+        self.out_base
+            + frames_to_duration(self.out_frames, self.target_rate)
+            + frames_to_duration(buffered_source_frames, self.source_rate)
+    }
+
+    fn insert_gap_silence(&mut self, packet_start: Duration) {
+        let end = self.timeline_end();
+        if packet_start <= end + GAP_TOLERANCE {
             return;
         }
-        out.reserve(decoded.interleaved.len() / ch * 2);
-        for frame in decoded.interleaved.chunks_exact(ch) {
-            let left = frame[0];
-            let right = if ch > 1 { frame[1] } else { frame[0] };
-            out.push(left);
-            out.push(right);
-        }
+        let gap = packet_start - end;
+        let source_frames = (gap.as_nanos() * self.source_rate as u128 / 1_000_000_000) as usize;
+        let silent = source_frames.min(MAX_GAP_FRAMES_FACTOR * self.source_rate as usize);
+        self.pending.extend(std::iter::repeat_n(0.0f32, silent * 2));
     }
 
     fn take_chunk(&mut self, frames: usize) -> Vec<f32> {
@@ -528,6 +590,9 @@ impl RustAudioDecoder {
                 self.out_base = mkv::ticks_to_duration(self.frame.timestamp, self.scale_ns);
                 self.out_frames = 0;
                 self.base_set = true;
+            } else {
+                let start = mkv::ticks_to_duration(self.frame.timestamp, self.scale_ns);
+                self.insert_gap_silence(start);
             }
             match self.codec.decode(&self.frame.data) {
                 Ok(Some(decoded)) => {

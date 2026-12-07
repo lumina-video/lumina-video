@@ -3,32 +3,23 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
-use lumina_video_core::rust_audio::RustAudioDecoder;
+use lumina_video_core::rust_audio::{downmix_to_stereo, RustAudioDecoder};
 
-fn make(dir: &Path, name: &str, codec: &str, rate: u32, vcodec: &str) -> Option<PathBuf> {
-    if !common::ffmpeg_available() {
-        eprintln!("ffmpeg missing, skipping");
-        return None;
-    }
-    let out = dir.join(name);
-    let ok = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=4"])
-        .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency=440:sample_rate={rate}:duration=4"))
-        .args(["-c:v", vcodec, "-g", "10", "-c:a", codec])
-        .arg(&out)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        eprintln!("ffmpeg cannot build {name}, skipping");
-        return None;
-    }
-    Some(out)
+fn make(dir: &Path, name: &str, codec: &str, rate: u32) -> Option<PathBuf> {
+    common::ffmpeg_fixture(
+        dir,
+        name,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:sample_rate={rate}:duration=4"),
+            "-c:a",
+            codec,
+        ],
+    )
 }
 
 fn drain(decoder: &mut RustAudioDecoder, limit: usize) -> (usize, Vec<f32>, Duration) {
@@ -59,12 +50,8 @@ fn dominant_hz(left: &[f32], rate: f32) -> f32 {
 }
 
 fn check(codec: &str, name: &str, rate: u32) {
-    check_with(codec, name, rate, "libvpx")
-}
-
-fn check_with(codec: &str, name: &str, rate: u32, vcodec: &str) {
     let dir = common::scratch_dir("rust-audio");
-    let Some(path) = make(&dir, name, codec, rate, vcodec) else {
+    let Some(path) = make(&dir, name, codec, rate) else {
         return;
     };
     let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
@@ -105,17 +92,17 @@ fn codec_name(codec: &str) -> &'static str {
 
 #[test]
 fn flac_in_mkv_decodes_and_seeks() {
-    check_with("flac", "c.mkv", 48_000, "libx264");
+    check("flac", "c.mka", 48_000);
 }
 
 #[test]
 fn mp3_in_mkv_resamples_and_seeks() {
-    check_with("libmp3lame", "d.mkv", 44_100, "libx264");
+    check("libmp3lame", "d.mka", 44_100);
 }
 
 #[test]
 fn pcm_in_mkv_decodes_and_seeks() {
-    check_with("pcm_s16le", "e.mkv", 48_000, "libx264");
+    check("pcm_s16le", "e.mka", 48_000);
 }
 
 #[test]
@@ -126,4 +113,139 @@ fn opus_in_webm_decodes_and_seeks() {
 #[test]
 fn vorbis_in_webm_resamples_and_seeks() {
     check("libvorbis", "b.webm", 44_100);
+}
+
+#[test]
+fn aac_in_mkv_decodes_and_seeks() {
+    check("aac", "f.mka", 48_000);
+}
+
+fn six_channel_pcm(dir: &Path) -> Option<PathBuf> {
+    common::ffmpeg_fixture(
+        dir,
+        "surround.mka",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0|0|0|0|0:channel_layout=5.1:sample_rate=48000:duration=2",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    )
+}
+
+#[test]
+fn five_one_pcm_keeps_its_timeline_and_mixes_the_front_left() {
+    let dir = common::scratch_dir("rust-audio-51");
+    let Some(path) = six_channel_pcm(&dir) else {
+        return;
+    };
+    let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
+    let (frames, samples, _) = drain(&mut decoder, usize::MAX);
+    let seconds = frames as f32 / 48_000.0;
+    assert!(
+        (1.9..2.1).contains(&seconds),
+        "6 channel PCM played for {seconds}s"
+    );
+    let hz = dominant_hz(&samples, 48_000.0);
+    assert!((425.0..455.0).contains(&hz), "tone at {hz} Hz");
+    let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.1 && peak < 0.5, "front left level {peak}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn downmix_matches_the_itu_coefficients() {
+    let mut out = Vec::new();
+    downmix_to_stereo(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], 6, &mut out);
+    let gain = 1.0 / (1.0 + 2.0 * std::f32::consts::FRAC_1_SQRT_2);
+    assert!((out[0] - gain).abs() < 1e-6 && out[1].abs() < 1e-6);
+    out.clear();
+    downmix_to_stereo(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0], 6, &mut out);
+    let centre = std::f32::consts::FRAC_1_SQRT_2 * gain;
+    assert!((out[0] - centre).abs() < 1e-6 && (out[1] - centre).abs() < 1e-6);
+    out.clear();
+    downmix_to_stereo(&[0.25, 0.75], 2, &mut out);
+    assert_eq!(out, vec![0.25, 0.75]);
+    out.clear();
+    downmix_to_stereo(&[0.5], 1, &mut out);
+    assert_eq!(out, vec![0.5, 0.5]);
+}
+
+#[test]
+fn legacy_aac_lc_without_codec_private_decodes() {
+    let dir = common::scratch_dir("rust-audio-lc");
+    let Some(adts) = common::ffmpeg_fixture(
+        &dir,
+        "lc.aac",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:a",
+            "aac",
+            "-f",
+            "adts",
+        ],
+    ) else {
+        return;
+    };
+    let Some(path) = common::ffmpeg_fixture(
+        &dir,
+        "legacy.mka",
+        &[
+            "-i",
+            adts.to_str().unwrap(),
+            "-c:a",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+        ],
+    ) else {
+        return;
+    };
+    let mut bytes = std::fs::read(&path).unwrap();
+    common::matroska_patch::void_first_track_child(&mut bytes, &[0x63, 0xA2]);
+    let legacy = dir.join("legacy-patched.mka");
+    std::fs::write(&legacy, &bytes).unwrap();
+    let mut decoder = RustAudioDecoder::new(legacy.to_str().unwrap(), 48_000).unwrap();
+    assert_eq!(decoder.metadata().codec, "aac");
+    let (frames, _, _) = drain(&mut decoder, usize::MAX);
+    assert!(frames as f32 / 48_000.0 > 1.8);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_gap_between_packets_is_kept_as_silence() {
+    let dir = common::scratch_dir("rust-audio-gap");
+    let tone: Vec<i16> = (0..1920)
+        .flat_map(|i| {
+            let v = ((i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin() * 12_000.0)
+                as i16;
+            [v, v]
+        })
+        .collect();
+    let bytes = common::mkv_writer::pcm_mka_with_gap(
+        48_000,
+        &[(0, tone.clone()), (40, tone.clone()), (240, tone)],
+    );
+    let path = dir.join("gap.mka");
+    std::fs::write(&path, bytes).unwrap();
+    let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
+    let (frames, samples, _) = drain(&mut decoder, usize::MAX);
+    let seconds = frames as f32 / 48_000.0;
+    assert!(
+        (0.27..0.30).contains(&seconds),
+        "three 40 ms packets with a 160 ms hole should span 0.28 s, got {seconds}"
+    );
+    let third_starts = (0.24 * 48_000.0) as usize;
+    let hole = &samples[(0.09 * 48_000.0) as usize..(0.20 * 48_000.0) as usize];
+    assert!(hole.iter().all(|v| v.abs() < 1e-3), "the gap is not silent");
+    let after: f32 = samples[third_starts + 100..third_starts + 1000]
+        .iter()
+        .fold(0.0, |m, v| m.max(v.abs()));
+    assert!(after > 0.1, "the packet after the gap landed too early");
+    let _ = std::fs::remove_dir_all(dir);
 }

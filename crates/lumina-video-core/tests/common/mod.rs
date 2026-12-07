@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod matroska_patch;
+pub mod mkv_writer;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
