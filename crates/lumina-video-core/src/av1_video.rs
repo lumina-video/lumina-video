@@ -196,8 +196,10 @@ impl Av1Decoder {
                     data.extend_from_slice(line);
                 } else {
                     data.extend(
-                        line.chunks_exact(2)
-                            .map(|s| (u16::from_le_bytes([s[0], s[1]]) >> shift) as u8),
+                        line.iter()
+                            .step_by(2)
+                            .zip(line.iter().skip(1).step_by(2))
+                            .map(|(lo, hi)| (u16::from_le_bytes([*lo, *hi]) >> shift) as u8),
                     );
                 }
             }
