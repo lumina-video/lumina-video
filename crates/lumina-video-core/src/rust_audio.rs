@@ -545,7 +545,7 @@ impl RustAudioDecoder {
     pub fn seek(&mut self, position: Duration) -> Result<(), AudioError> {
         let ticks = mkv::duration_to_ticks(position, self.scale_ns);
         self.file
-            .seek(ticks)
+            .seek(self.track, ticks)
             .map_err(|e| AudioError::SeekFailed(e.0))?;
         self.codec.reset();
         if self.resampler.is_some() {

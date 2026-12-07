@@ -140,7 +140,7 @@ fn count_frames_after_seek(url: &str, secs: f64) -> (usize, f64) {
     let track = video_track(&file);
     let scale = file.info().timestamp_scale().get();
     let ticks = mkv::duration_to_ticks(Duration::from_secs_f64(secs), scale);
-    file.seek_keyframe(ticks).unwrap();
+    file.seek_keyframe(track, ticks).unwrap();
     let mut frame = Frame::default();
     assert!(mkv::next_frame_of(&mut file, track, &mut frame).unwrap());
     let landed = mkv::ticks_to_duration(frame.timestamp, scale).as_secs_f64();
@@ -176,8 +176,11 @@ fn seek_over_http_reads_far_less_than_the_whole_file() {
     let mut file = mkv::open(&server.url("v.webm")).unwrap();
     let track = video_track(&file);
     let scale = file.info().timestamp_scale().get();
-    file.seek_keyframe(mkv::duration_to_ticks(Duration::from_secs(15), scale))
-        .unwrap();
+    file.seek_keyframe(
+        track,
+        mkv::duration_to_ticks(Duration::from_secs(15), scale),
+    )
+    .unwrap();
     let mut frame = Frame::default();
     assert!(mkv::next_frame_of(&mut file, track, &mut frame).unwrap());
     assert!(

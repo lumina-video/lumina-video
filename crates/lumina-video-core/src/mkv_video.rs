@@ -479,7 +479,7 @@ fn probe_reorder_depth(file: &mut MkvFile, track: u64) -> usize {
             _ => break,
         }
     }
-    let _ = file.seek_keyframe(0);
+    let _ = file.seek_keyframe(track, 0);
     depth
 }
 
@@ -761,7 +761,7 @@ impl VideoDecoderBackend for MkvVideoDecoder {
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         let ticks = mkv::duration_to_ticks(position, self.scale_ns);
         self.file
-            .seek_keyframe(ticks)
+            .seek_keyframe(self.track, ticks)
             .map_err(|e| VideoError::SeekFailed(e.0))?;
         unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
         self.shared.frames.lock().clear();

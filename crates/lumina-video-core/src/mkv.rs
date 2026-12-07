@@ -14,6 +14,14 @@ const CUE_POINT: u32 = 0xBB;
 const CUE_TIME: u32 = 0xB3;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
+const CUE_TRACK: u32 = 0xF7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CuePoint {
+    track: u64,
+    time: u64,
+    position: u64,
+}
 
 #[derive(Debug)]
 pub struct MkvError(pub String);
@@ -140,7 +148,7 @@ pub struct MkvFile {
     file: MatroskaFile<SeekGuard>,
     state: Arc<GuardState>,
     url: String,
-    cues: Option<Vec<(u64, u64)>>,
+    cues: Option<Vec<CuePoint>>,
 }
 
 pub fn local_path(url: &str) -> Result<&str, MkvError> {
@@ -218,7 +226,7 @@ fn read_uint<R: Read>(r: &mut R, size: u64) -> Option<u64> {
     Some(v)
 }
 
-fn parse_cues(url: &str) -> Option<Vec<(u64, u64)>> {
+fn parse_cues(url: &str) -> Option<Vec<CuePoint>> {
     let (source, _) = Source::open(url).ok()?;
     let mut f = BufReader::new(source);
     if read_id(&mut f)? != EBML_HEADER {
@@ -249,7 +257,7 @@ fn parse_cue_points<R: Read + Seek>(
     r: &mut R,
     end: u64,
     segment_start: u64,
-) -> Option<Vec<(u64, u64)>> {
+) -> Option<Vec<CuePoint>> {
     let mut points = Vec::new();
     while r.stream_position().ok()? < end {
         let id = read_id(r)?;
@@ -257,7 +265,7 @@ fn parse_cue_points<R: Read + Seek>(
         let body_end = r.stream_position().ok()? + size;
         if id == CUE_POINT {
             let mut time = None;
-            let mut position = None;
+            let mut positions: Vec<(u64, u64)> = Vec::new();
             while r.stream_position().ok()? < body_end {
                 let cid = read_id(r)?;
                 let csize = read_size(r)?;
@@ -265,28 +273,47 @@ fn parse_cue_points<R: Read + Seek>(
                 match cid {
                     CUE_TIME => time = read_uint(r, csize),
                     CUE_TRACK_POSITIONS => {
+                        let mut track = None;
+                        let mut position = None;
                         while r.stream_position().ok()? < cend {
                             let tid = read_id(r)?;
                             let tsize = read_size(r)?;
-                            if tid == CUE_CLUSTER_POSITION && position.is_none() {
-                                position = read_uint(r, tsize);
-                            } else {
-                                r.seek(SeekFrom::Current(tsize as i64)).ok()?;
+                            match tid {
+                                CUE_TRACK => track = read_uint(r, tsize),
+                                CUE_CLUSTER_POSITION => position = read_uint(r, tsize),
+                                _ => {
+                                    r.seek(SeekFrom::Current(tsize as i64)).ok()?;
+                                }
                             }
+                        }
+                        if let (Some(t), Some(p)) = (track, position) {
+                            positions.push((t, p));
                         }
                     }
                     _ => {}
                 }
                 r.seek(SeekFrom::Start(cend)).ok()?;
             }
-            if let (Some(t), Some(p)) = (time, position) {
-                points.push((t, segment_start + p));
+            if let Some(time) = time {
+                for (track, p) in positions {
+                    points.push(CuePoint {
+                        track,
+                        time,
+                        position: segment_start + p,
+                    });
+                }
             }
         }
         r.seek(SeekFrom::Start(body_end)).ok()?;
     }
-    points.sort_by_key(|p| p.0);
+    points.sort_by_key(|p| p.time);
     Some(points)
+}
+
+fn cue_at_or_before(cues: &[CuePoint], track: u64, ticks: u64) -> Option<CuePoint> {
+    cues.iter()
+        .rfind(|c| c.track == track && c.time <= ticks)
+        .copied()
 }
 
 impl MkvFile {
@@ -308,33 +335,58 @@ impl MkvFile {
             .map_err(|e| MkvError(format!("matroska read: {e}")))
     }
 
-    pub fn seek(&mut self, ticks: u64) -> Result<(), MkvError> {
-        self.seek_with(ticks, false)
+    pub fn seek(&mut self, track: u64, ticks: u64) -> Result<u64, MkvError> {
+        self.seek_with(track, ticks, false)
     }
 
-    pub fn seek_keyframe(&mut self, ticks: u64) -> Result<(), MkvError> {
-        self.seek_with(ticks, true)
+    pub fn seek_keyframe(&mut self, track: u64, ticks: u64) -> Result<u64, MkvError> {
+        self.seek_with(track, ticks, true)
     }
 
-    fn seek_with(&mut self, mut ticks: u64, snap_to_cue: bool) -> Result<(), MkvError> {
+    fn seek_with(&mut self, track: u64, ticks: u64, keyframe: bool) -> Result<u64, MkvError> {
         if self.cues.is_none() {
             self.cues = Some(parse_cues(&self.url).unwrap_or_default());
         }
         let cues = self.cues.as_deref().unwrap_or(&[]);
-        let idx = cues.partition_point(|c| c.0 <= ticks).saturating_sub(1);
-        if let Some(&(time, pos)) = cues.get(idx) {
-            self.state.redirect_to.store(pos, Ordering::Relaxed);
-            self.state.armed.store(1, Ordering::Relaxed);
-            if snap_to_cue {
-                ticks = time;
-            }
-        }
+        let cue = cue_at_or_before(cues, track, ticks);
+        let Some(cue) = cue else {
+            let target = if keyframe {
+                self.keyframe_at_or_before(track, ticks)?
+            } else {
+                ticks
+            };
+            return self.demuxer_seek(target).map(|_| target);
+        };
+        self.state
+            .redirect_to
+            .store(cue.position, Ordering::Relaxed);
+        self.state.armed.store(1, Ordering::Relaxed);
+        let target = if keyframe { cue.time } else { ticks };
+        self.demuxer_seek(target).map(|_| target)
+    }
+
+    fn demuxer_seek(&mut self, ticks: u64) -> Result<(), MkvError> {
         let result = self
             .file
             .seek(ticks)
             .map_err(|e| MkvError(format!("matroska seek: {e}")));
         self.state.armed.store(0, Ordering::Relaxed);
         result
+    }
+
+    fn keyframe_at_or_before(&mut self, track: u64, ticks: u64) -> Result<u64, MkvError> {
+        self.demuxer_seek(0)?;
+        let mut frame = Frame::default();
+        let mut last = 0;
+        while next_frame_of(self, track, &mut frame)? {
+            if frame.timestamp > ticks {
+                break;
+            }
+            if frame.is_keyframe == Some(true) {
+                last = frame.timestamp;
+            }
+        }
+        Ok(last)
     }
 }
 
@@ -385,5 +437,28 @@ pub fn next_frame_of(file: &mut MkvFile, track: u64, frame: &mut Frame) -> Resul
         if frame.track == track {
             return Ok(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cue(track: u64, time: u64) -> CuePoint {
+        CuePoint {
+            track,
+            time,
+            position: time * 10,
+        }
+    }
+
+    #[test]
+    fn video_seek_ignores_audio_cues() {
+        let cues = [cue(1, 0), cue(2, 1000), cue(1, 2000)];
+        let hit = cue_at_or_before(&cues, 1, 1500).unwrap();
+        assert_eq!((hit.track, hit.time), (1, 0));
+        let hit = cue_at_or_before(&cues, 2, 1500).unwrap();
+        assert_eq!((hit.track, hit.time), (2, 1000));
+        assert!(cue_at_or_before(&cues, 3, 1500).is_none());
     }
 }

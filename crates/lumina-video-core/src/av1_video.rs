@@ -238,7 +238,7 @@ impl VideoDecoderBackend for Av1Decoder {
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         let ticks = mkv::duration_to_ticks(position, self.scale_ns);
         self.file
-            .seek_keyframe(ticks)
+            .seek_keyframe(self.track, ticks)
             .map_err(|e| VideoError::SeekFailed(e.0))?;
         if let Some(ctx) = self.ctx {
             unsafe { dav1d_flush(ctx) };

@@ -106,6 +106,26 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn ffmpeg_fixture(dir: &Path, name: &str, args: &[&str]) -> Option<PathBuf> {
+    if !ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping {name}");
+        return None;
+    }
+    let out = dir.join(name);
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .arg(&out)
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg could not build fixture {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(out)
+}
+
 pub fn scratch_dir(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
