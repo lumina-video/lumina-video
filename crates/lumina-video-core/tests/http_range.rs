@@ -5,13 +5,20 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use lumina_video_core::mkv;
 use matroska_demuxer::{Frame, TrackType};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Ranges,
+    NoRanges,
+    DowngradeAfterFirst,
+    Stall,
+}
 
 struct Server {
     port: u16,
@@ -21,6 +28,15 @@ struct Server {
 
 impl Server {
     fn start(body: Vec<u8>, honour_ranges: bool) -> Self {
+        let mode = if honour_ranges {
+            Mode::Ranges
+        } else {
+            Mode::NoRanges
+        };
+        Self::start_mode(body, mode)
+    }
+
+    fn start_mode(body: Vec<u8>, mode: Mode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -34,7 +50,7 @@ impl Server {
                     Ok((conn, _)) => {
                         let body = Arc::clone(&body);
                         let r = Arc::clone(&r);
-                        std::thread::spawn(move || serve(conn, &body, honour_ranges, &r));
+                        std::thread::spawn(move || serve(conn, &body, mode, &r));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
@@ -54,7 +70,7 @@ impl Drop for Server {
     }
 }
 
-fn serve(mut conn: TcpStream, body: &[u8], honour_ranges: bool, ranges: &AtomicUsize) {
+fn serve(mut conn: TcpStream, body: &[u8], mode: Mode, ranges: &AtomicUsize) {
     conn.set_nonblocking(false).unwrap();
     let mut reader = BufReader::new(conn.try_clone().unwrap());
     loop {
@@ -76,8 +92,17 @@ fn serve(mut conn: TcpStream, body: &[u8], honour_ranges: bool, ranges: &AtomicU
                 range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
             }
         }
+        if mode == Mode::Stall {
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let honour = match mode {
+            Mode::Ranges => true,
+            Mode::DowngradeAfterFirst => ranges.load(Ordering::Relaxed) == 0,
+            _ => false,
+        };
         match range {
-            Some((a, b)) if honour_ranges => {
+            Some((a, b)) if honour => {
                 ranges.fetch_add(1, Ordering::Relaxed);
                 let b = b.min(body.len() - 1);
                 let part = &body[a..=b];
@@ -101,17 +126,19 @@ fn serve(mut conn: TcpStream, body: &[u8], honour_ranges: bool, ranges: &AtomicU
 }
 
 fn build() -> Option<PathBuf> {
-    if !common::ffmpeg_available() {
-        eprintln!("ffmpeg missing, skipping");
-        return None;
-    }
     let dir = common::scratch_dir("mkv-http");
-    let out = dir.join("v.webm");
-    Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=s=160x120:r=25:d=20"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=20"])
-        .args([
+    common::ffmpeg_fixture(
+        &dir,
+        "v.webm",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=160x120:r=25:d=20",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=20",
             "-c:v",
             "libvpx-vp9",
             "-b:v",
@@ -120,12 +147,8 @@ fn build() -> Option<PathBuf> {
             "25",
             "-c:a",
             "libopus",
-        ])
-        .arg(&out)
-        .status()
-        .ok()?
-        .success()
-        .then_some(out)
+        ],
+    )
 }
 
 fn video_track(file: &mkv::MkvFile) -> u64 {
@@ -198,4 +221,36 @@ fn server_without_range_support_still_plays() {
     let (file_frames, _) = count_frames_after_seek(path.to_str().unwrap(), 7.2);
     assert_eq!(http_frames, file_frames);
     assert_eq!(server.ranges.load(Ordering::Relaxed), 0);
+}
+
+fn patterned_body(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+#[test]
+fn downgrade_to_full_body_mid_stream_reads_the_right_bytes() {
+    use lumina_video_core::http_range::HttpRangeReader;
+    use std::io::{Read, Seek, SeekFrom};
+    let body = patterned_body(1_500_000);
+    let server = Server::start_mode(body.clone(), Mode::DowngradeAfterFirst);
+    let mut reader = HttpRangeReader::open(&server.url("x.bin")).unwrap();
+    assert!(reader.supports_ranges());
+    reader.seek(SeekFrom::Start(524_288)).unwrap();
+    let mut got = vec![0u8; 4096];
+    reader.read_exact(&mut got).unwrap();
+    assert!(got == body[524_288..524_288 + 4096]);
+    reader.seek(SeekFrom::Start(1_000_000)).unwrap();
+    reader.read_exact(&mut got).unwrap();
+    assert!(got == body[1_000_000..1_000_000 + 4096]);
+}
+
+#[test]
+fn stalled_server_times_out_instead_of_hanging() {
+    use lumina_video_core::http_range::HttpRangeReader;
+    let server = Server::start_mode(patterned_body(1000), Mode::Stall);
+    let started = std::time::Instant::now();
+    let result =
+        HttpRangeReader::open_with_deadline(&server.url("x.bin"), Duration::from_millis(300));
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
 }

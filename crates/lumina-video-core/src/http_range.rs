@@ -1,5 +1,6 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -12,6 +13,7 @@ use url::Url;
 const MAX_REDIRECTS: usize = 5;
 const CHUNK: u64 = 256 * 1024;
 const MAX_WHOLE_BODY: usize = 256 * 1024 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -35,7 +37,18 @@ fn resolve(current: &Uri, location: &str) -> Option<Uri> {
     base.join(location).ok()?.as_str().parse().ok()
 }
 
-async fn fetch_range(url: &str, start: u64, len: u64) -> Result<RangeResponse, String> {
+async fn fetch_range(
+    url: &str,
+    start: u64,
+    len: u64,
+    deadline: Duration,
+) -> Result<RangeResponse, String> {
+    tokio::time::timeout(deadline, fetch_range_unbounded(url, start, len))
+        .await
+        .map_err(|_| format!("{url}: range request timed out"))?
+}
+
+async fn fetch_range_unbounded(url: &str, start: u64, len: u64) -> Result<RangeResponse, String> {
     let mut current: Uri = url.parse().map_err(|_| "bad uri".to_string())?;
     let https = HttpsConnectorBuilder::new()
         .with_native_roots()
@@ -121,11 +134,16 @@ pub struct HttpRangeReader {
     window: Vec<u8>,
     window_start: u64,
     whole: Option<Vec<u8>>,
+    deadline: Duration,
 }
 
 impl HttpRangeReader {
     pub fn open(url: &str) -> Result<Self, String> {
-        let first = runtime().block_on(fetch_range(url, 0, CHUNK))?;
+        Self::open_with_deadline(url, REQUEST_DEADLINE)
+    }
+
+    pub fn open_with_deadline(url: &str, deadline: Duration) -> Result<Self, String> {
+        let first = runtime().block_on(fetch_range(url, 0, CHUNK, deadline))?;
         let mut reader = Self {
             url: url.to_string(),
             len: 0,
@@ -133,6 +151,7 @@ impl HttpRangeReader {
             window: Vec::new(),
             window_start: 0,
             whole: None,
+            deadline,
         };
         if first.status == 206 {
             reader.len = first
@@ -175,8 +194,13 @@ impl Read for HttpRangeReader {
         if self.pos < self.window_start || self.pos >= end {
             let want = CHUNK.max(buf.len() as u64).min(self.len - self.pos);
             let got = runtime()
-                .block_on(fetch_range(&self.url, self.pos, want))
+                .block_on(fetch_range(&self.url, self.pos, want, self.deadline))
                 .map_err(std::io::Error::other)?;
+            if got.status != 206 {
+                self.len = got.bytes.len() as u64;
+                self.whole = Some(got.bytes);
+                return self.read(buf);
+            }
             if got.bytes.is_empty() {
                 return Ok(0);
             }
