@@ -32,11 +32,11 @@ Counted for 8 bit 4:2:0 content. One count is one pass over the whole frame in h
 | Route | Copies | Where |
 | --- | --- | --- |
 | GStreamer, nvh265dec, CPU copy pipeline, before the scheduler change | 4 plus 1 per poll | device to host download inside the pipeline, `to_vec` of the Y plane and of the UV plane (one pass together), the staging copy in `write_texture`, and a deep clone of both planes in every `FrameScheduler::get_next_frame` call that returns a frame |
-| hwmedia NVDEC to CPU frame, this issue | 3 plus 1 per poll before the scheduler change, 3 after | `cuMemcpy2D` device to host into one vector, `split_off` of the chroma half (half a pass), the staging copy in `write_texture` |
+| hwmedia NVDEC to CPU frame, this issue | 3 | `cuMemcpy2D` device to host into one vector, `split_off` of the chroma half (half a pass), the staging copy in `write_texture`. The scheduler hands the frame out by `Arc`, so polls add none |
 | hwmedia NVDEC to Vulkan external memory | not built, planned 0 over PCIe and 2 on the GPU | see below |
 | hwmedia VA-API DMABuf | planned 0 | `vaExportSurfaceHandle` gives DMABuf planes and `gpu_video.rs` already imports `LinuxGpuSurface`. Not run: hwmedia main has no VA-API yet and this machine has no Intel or AMD GPU |
 
-The scheduler change is `CpuFrame.planes: Arc<Vec<Plane>>`. A poll that returns the held frame, or a frame that goes on to `PendingFrame`, now copies a pointer. `crates/lumina-video-core/tests/frame_sharing.rs` fails on the old code (three polls gave three allocations) and passes now. The player calls `poll_frame` once per tick (`video_player.rs update_frame`), there is no drain loop to fix in this tree.
+Frame sharing is the scheduler's `Arc<VideoFrame>` from the `issue-playback-no-frame-copy` branch (`get_next_frame` and `poll_frame` return `Arc<VideoFrame>`, `poll_new_frame` skips a frame already seen). My own `CpuFrame.planes: Arc<Vec<Plane>>` change was dropped: with the scheduler Arc a held frame is one pointer, and `CpuFrame` clones no longer happen on the poll path, so a second Arc removed no copy. `crates/lumina-video-core/tests/frame_sharing.rs` polls three times and asserts the same `Arc` and the same plane memory; it failed against the old scheduler (three polls gave three allocations) and passes on the merged head. The player polls once per tick, there is no drain loop to fix in this tree. In the table below the `plane clone` column is the benchmark deep cloning each frame once, as the old scheduler did on every poll, to show what that cost; the merged scheduler does not do it.
 
 NVIDIA zero copy, not implemented: NVDEC surfaces cannot be exported, so the floor is one device to device copy into a CUDA allocation made with `cuMemCreate` and an exportable handle, imported in Vulkan as a buffer through `VK_KHR_external_memory_fd`, then a buffer to texture copy. That needs hwmedia to hand out a `Native` CUDA frame kind (D5, D14 item 7, issue 1982) and an `import_to_wgpu` (D10) in the hwmedia repo. Filed as follow ups, see the issue list at the end.
 
@@ -70,12 +70,23 @@ What runs: `crates/lumina-video-core/examples/hwmedia_bench.rs`, driven by `benc
 | 2160p HEVC | hwmedia | 232 (215 to 245) | 1.2% | 126 | 2.13 / 0.97 / 7.18 | 0.001 / 0.001 / 0.003 | 0.000 / 0.000 / 0.001 | 0.213 / 0.174 / 0.664 | 0.760 / 0.742 / 1.649 | 0.726 / 0.690 / 1.354 |
 | 2160p HEVC | GStreamer | 506 (501 to 508) | 0.2% | 112 | 1.06 / 0.43 / 4.15 | | | | 0.345 / 0.288 / 1.225 | 0.566 / 0.528 / 1.167 |
 
+Merged head re-run, 1632p HEVC, one round of A, B, A2, B2 (pasted from the benchmark, trimmed to fps, CPU and decode):
+
+```
+A  route=hwmedia fps=399.01 cpu_pct=123.2 decode=1.229,0.617,4.695 import=0.625,0.591,1.295
+B  route=gst     fps=837.94 cpu_pct=113.6 decode=0.498,0.190,2.014 import=0.564,0.521,1.120
+A2 route=hwmedia fps=405.86 cpu_pct=122.6 decode=1.249,0.597,4.187 import=0.605,0.586,1.113
+B2 route=gst     fps=838.65 cpu_pct=110.2 decode=0.509,0.194,2.086 import=0.554,0.518,1.152
+```
+
+A against A2 differs by 1.7%, B against B2 by 0.1%, and the table above (made before the merge, same code on the decode and import path) is reproduced.
+
 The A/A spread is the gap between the two interleaved halves of the same route as a share of their mean. Every route and file is within 1.3%, so a difference under about 2% between routes would not be a finding. The differences here are 37% to 55%, far outside it.
 
 What the numbers say:
 
 1. On this machine neither decode route is slow. Both decode a 1632p 19 Mbps HEVC stream at several hundred frames per second, so the 2 s per frame seen in a downstream player is not decode time here. It is not reproduced by this benchmark, which has no egui, no clock pacing and no audio. The plane clone costs 0.14 to 0.76 ms per frame, which is small next to 33 ms but is a per poll cost that scales with every extra poll and with 4K, and it is gone after the Arc change.
-2. hwmedia is slower than GStreamer on this hardware, about half the frame rate. The per frame cost of the hwmedia calls themselves is nothing (submit and poll under 3 microseconds, the work is in the decode call that waits for its worker thread). Likely reasons, unverified: hwmedia blocks per picture on `cuMemcpy2D` into a fresh vector on its worker, one picture in flight (`ulMaxNumDecodeSurfaces` is 1 and `ulMaxDisplayDelay` 0 in `nvidia/decoder.rs`), while nvh265dec keeps several in flight. That is a hwmedia change, filed below.
+2. hwmedia is slower than GStreamer on this hardware, about half the frame rate (401 against 836 fps at 1632p, re-run on the merged head: 399 and 406 against 838 and 839). It is not the single picture in flight. `nvidia/decoder.rs` already allocates `min_num_decode_surfaces + 2` decode surfaces (the 1 in `ulMaxNumDecodeSurfaces` is only the parser setting). I timed `read_frame` inside the hwmedia worker with a temporary patch on a scratch copy of hwmedia: it averages 2.46 ms per 1632p frame over 240 frames, and 1 / 2.46 ms is 407 fps, which is the measured rate. The worker does the parser callback, the `cuvidMapVideoFrame` and a synchronous `cuMemcpy2D` of 7.1 MB into a freshly zeroed `Vec` for every picture on one thread, so decode and download never overlap. nvh265dec overlaps them. The fix is in hwmedia (overlap the download with decode, reuse host buffers), and issue 2021 is rewritten to say so.
 3. GStreamer here is the CPU copy pipeline, not the zero copy one (`mode=CpuCopy`). The benchmark records the mode.
 4. `order_breaks` is 1 for every GStreamer run and 0 for hwmedia: one frame has a pts that is not greater than the one before it. Cause not investigated, it does not affect the fps.
 

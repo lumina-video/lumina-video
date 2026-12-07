@@ -92,7 +92,7 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
         last_pts = frame.pts;
         if let DecodedFrame::Cpu(cpu) = &frame.frame {
             let t = Instant::now();
-            let copy: Vec<_> = cpu.planes.iter().cloned().collect();
+            let copy: Vec<_> = cpu.planes.to_vec();
             bytes = copy.iter().map(|p| p.data.len()).sum();
             std::hint::black_box(&copy);
             deep_clone.push(t.elapsed());
