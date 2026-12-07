@@ -61,6 +61,45 @@ fn x264(name: &str, extra: &[&str]) -> Option<std::path::PathBuf> {
 }
 
 #[test]
+fn h264_sps_reports_the_encoders_own_reorder_count() {
+    let dir = common::scratch_dir("stream-info-exact");
+    let Some(path) = x264(
+        "two.mkv",
+        &[
+            "-x264-params",
+            "bframes=2:b-pyramid=none:keyint=50:scenecut=0",
+        ],
+    ) else {
+        return;
+    };
+    let _ = dir;
+    let (_, track) = video(&path);
+    let bound = lumina_video_core::stream_info::reorder_bound(
+        track.codec_id(),
+        track.codec_private().unwrap(),
+    );
+    assert_eq!(
+        bound, 1,
+        "x264 with two plain B frames signals one frame of reordering"
+    );
+    let Some(deep) = x264(
+        "deep6.mkv",
+        &[
+            "-x264-params",
+            "bframes=6:b-pyramid=normal:keyint=50:scenecut=0",
+        ],
+    ) else {
+        return;
+    };
+    let (_, track) = video(&deep);
+    let bound = lumina_video_core::stream_info::reorder_bound(
+        track.codec_id(),
+        track.codec_private().unwrap(),
+    );
+    assert!(bound >= 2, "six B frames with a pyramid signal {bound}");
+}
+
+#[test]
 fn h264_bound_covers_deep_bframe_pyramids() {
     let Some(path) = x264(
         "deep.mkv",

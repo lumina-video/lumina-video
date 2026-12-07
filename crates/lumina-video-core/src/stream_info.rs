@@ -216,7 +216,7 @@ fn h264_sps_reorder(sps_nal: &[u8]) -> Option<usize> {
         return Some(level_bound);
     }
     b.skip(1)?;
-    for _ in 0..5 {
+    for _ in 0..4 {
         b.ue()?;
     }
     let reorder = b.ue()? as usize;
