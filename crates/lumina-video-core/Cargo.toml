@@ -13,7 +13,7 @@ bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "b1b044ec652ed77e75ab50b2ea767a077a7f6249", optional = true }
+hwmedia = { version = "0.1.0", optional = true }
 matroska-demuxer = { version = "0.8", optional = true }
 web-time = { version = "1", optional = true }
 

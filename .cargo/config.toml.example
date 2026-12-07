@@ -1,2 +1,2 @@
-[patch."https://github.com/v0l/hwmedia"]
+[patch.crates-io]
 hwmedia = { path = "../hwmedia/crates/hwmedia" }
