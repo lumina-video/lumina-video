@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 use parking_lot::Mutex;
 use poll_promise::Promise;
 
@@ -20,7 +20,7 @@ use crate::audio::AudioHandle;
 #[cfg(target_os = "macos")]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 use crate::linux_video::ZeroCopyGStreamerDecoder;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::macos_video::MacOSVideoDecoder;
@@ -93,7 +93,7 @@ pub struct CorePlayer {
     #[cfg(target_os = "android")]
     android_player_id: u64,
     /// Linux zero-copy metrics
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     linux_zero_copy_metrics: Arc<Mutex<Option<Arc<crate::linux_video::ZeroCopyMetrics>>>>,
 }
 
@@ -122,7 +122,7 @@ impl CorePlayer {
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
             linux_zero_copy_metrics: Arc::new(Mutex::new(None)),
         }
     }
@@ -160,7 +160,7 @@ impl CorePlayer {
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
             linux_zero_copy_metrics: Arc::new(Mutex::new(None)),
         }
     }
@@ -213,7 +213,7 @@ impl CorePlayer {
             }
         };
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "gstreamer"))]
         let linux_metrics_holder = Arc::clone(&self.linux_zero_copy_metrics);
 
         let handle = std::thread::spawn(move || {
@@ -264,7 +264,7 @@ impl CorePlayer {
                     .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
             };
 
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "gstreamer"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 match ZeroCopyGStreamerDecoder::new(&url) {
                     Ok(decoder) => {
@@ -273,6 +273,23 @@ impl CorePlayer {
                     }
                     Err(e) => Err(e),
                 }
+            };
+
+            #[cfg(all(target_os = "linux", not(feature = "gstreamer"), feature = "hwmedia"))]
+            let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> =
+                crate::hwmedia_video::HwmediaDecoder::open(&url)
+                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>);
+
+            #[cfg(all(
+                target_os = "linux",
+                not(feature = "gstreamer"),
+                not(feature = "hwmedia")
+            ))]
+            let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
+                let _ = &url;
+                Err(VideoError::DecoderInit(
+                    "enable the gstreamer or hwmedia feature to decode on Linux".to_string(),
+                ))
             };
 
             #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
@@ -735,7 +752,7 @@ impl CorePlayer {
     }
 
     /// Returns Linux zero-copy metrics snapshot.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     pub fn linux_zero_copy_metrics(
         &self,
     ) -> Option<crate::linux_video::LinuxZeroCopyMetricsSnapshot> {

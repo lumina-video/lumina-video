@@ -3962,7 +3962,7 @@ pub mod android {
 ///    → video/x-raw(memory:DMABuf),format=NV12
 ///    → appsink (max-buffers=2, drop=true)
 /// ```
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub struct MoqGStreamerDecoder {
     /// GStreamer pipeline
     pipeline: gstreamer::Pipeline,
@@ -4002,7 +4002,7 @@ pub struct MoqGStreamerDecoder {
 }
 
 /// Video codec type for MoQ streams on Linux.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoqVideoCodec {
     H264,
@@ -4010,7 +4010,7 @@ pub enum MoqVideoCodec {
     Unknown,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 impl MoqGStreamerDecoder {
     /// Creates a new MoQ GStreamer decoder for the given URL.
     pub fn new(url: &str) -> Result<Self, VideoError> {
@@ -4629,7 +4629,7 @@ impl MoqGStreamerDecoder {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 impl Drop for MoqGStreamerDecoder {
     fn drop(&mut self) {
         use gstreamer::prelude::*;
@@ -4644,7 +4644,7 @@ impl Drop for MoqGStreamerDecoder {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 impl VideoDecoderBackend for MoqGStreamerDecoder {
     fn open(url: &str) -> Result<Self, VideoError>
     where

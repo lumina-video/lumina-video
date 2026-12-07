@@ -141,6 +141,48 @@ fn render(
 }
 
 #[test]
+fn core_player_plays_the_file_through_hwmedia_without_gstreamer() {
+    use lumina_video_core::player::CorePlayer;
+    use lumina_video_core::video::VideoState;
+    use std::time::{Duration, Instant};
+
+    if !hardware_h264_hevc() {
+        eprintln!("no hardware H.264 and HEVC decode here, skipping");
+        return;
+    }
+    let mut player = CorePlayer::new(format!("file://{}", fixture("counter_h264.mkv")));
+    player.init_decoder();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !player.check_init_complete() {
+        assert!(Instant::now() < deadline, "init timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !matches!(player.state(), VideoState::Error(_)),
+        "{:?}",
+        player.state()
+    );
+    player.play_with_muted(true);
+    let mut counters = Vec::new();
+    while counters.len() < 5 {
+        assert!(Instant::now() < deadline, "no frames, got {counters:?}");
+        if let Some(frame) = player.poll_new_frame() {
+            let DecodedFrame::Cpu(cpu) = &frame.frame else {
+                panic!("expected a CPU frame");
+            };
+            let y = &cpu.planes[0];
+            counters.push(counter_from_luma(|x, yy| {
+                y.data[yy as usize * y.stride + x as usize]
+            }));
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(counters[0], 0);
+    assert!(counters.windows(2).all(|w| w[1] > w[0]), "{counters:?}");
+}
+
+#[test]
 fn open_without_a_capability_names_hwmedia() {
     let empty = hwmedia::EmptyBackend::new("none");
     let err = HwmediaDecoder::open_with(&fixture("counter_h264.mkv"), &empty)

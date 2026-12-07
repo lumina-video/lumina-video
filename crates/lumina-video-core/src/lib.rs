@@ -55,18 +55,18 @@ pub mod macos_video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod video_decoder;
 
-#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
 pub mod http_range;
-#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
 pub mod hwmedia_video;
-#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
 pub mod mkv;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub mod linux_media;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub mod linux_video;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub mod linux_video_gst;
 
 #[cfg(target_os = "android")]

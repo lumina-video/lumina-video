@@ -65,9 +65,9 @@ pub use lumina_video_core::macos_video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use lumina_video_core::video_decoder;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub use lumina_video_core::linux_video;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub use lumina_video_core::linux_video_gst;
 
 #[cfg(target_os = "android")]
@@ -143,9 +143,9 @@ pub use android_video::{AndroidVideoDecoder, AndroidZeroCopySnapshot, ZeroCopySt
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use macos_video::{MacOSVideoDecoder, MacOSZeroCopyStatsSnapshot};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub use linux_video::{LinuxZeroCopyMetricsSnapshot, ZeroCopyGStreamerDecoder};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "gstreamer"))]
 pub use linux_video_gst::GStreamerDecoder;
 
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]

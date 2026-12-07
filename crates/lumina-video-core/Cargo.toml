@@ -31,18 +31,16 @@ webpki-roots = { workspace = true }
 wgpu = { version = "30" }
 wgpu-hal = { version = "30", features = ["vulkan"] }
 
-# Linux GStreamer-based video decoder + zero-copy
+# Linux video decoder and zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
 cpal = { workspace = true }
 drm-fourcc = { version = "2.2" }
-gstreamer = { version = "0.24" }
-gstreamer-allocators = { version = "0.24" }
-gstreamer-app = { version = "0.24", features = ["v1_24"] }
-gstreamer-video = { version = "0.24" }
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d", optional = true }
+gstreamer = { version = "0.24", optional = true }
+gstreamer-allocators = { version = "0.24", optional = true }
+gstreamer-app = { version = "0.24", features = ["v1_24"], optional = true }
+gstreamer-video = { version = "0.24", optional = true }
 libc = { version = "0.2" }
-matroska-demuxer = { version = "0.8", optional = true }
 opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
@@ -117,9 +115,12 @@ parking_lot = { workspace = true }
 poll-promise = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d", optional = true }
+matroska-demuxer = { version = "0.8", optional = true }
 
 [features]
-default = []
+default = ["gstreamer"]
+gstreamer = ["dep:gstreamer", "dep:gstreamer-allocators", "dep:gstreamer-app", "dep:gstreamer-video"]
 vendored-runtime = []
 hwmedia = ["dep:hwmedia", "dep:matroska-demuxer"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]

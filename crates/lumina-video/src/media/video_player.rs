@@ -507,7 +507,7 @@ impl VideoPlayer {
     }
 
     /// Returns a snapshot of Linux zero-copy metrics (Linux GStreamer only).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
     pub fn linux_zero_copy_metrics(
         &self,
     ) -> Option<super::linux_video::LinuxZeroCopyMetricsSnapshot> {
