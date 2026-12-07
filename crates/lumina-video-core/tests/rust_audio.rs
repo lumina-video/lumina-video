@@ -213,6 +213,50 @@ fn legacy_aac_lc_without_codec_private_decodes() {
 }
 
 #[test]
+fn audio_seek_works_when_only_the_video_track_has_cues() {
+    let dir = common::scratch_dir("rust-audio-videocues");
+    let Some(path) = common::ffmpeg_fixture(
+        &dir,
+        "av.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=160x120:r=25:d=20",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=20",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "25",
+            "-c:a",
+            "libopus",
+        ],
+    ) else {
+        return;
+    };
+    let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
+    for secs in [12.0, 3.0, 17.5, 8.2] {
+        decoder.seek(Duration::from_secs_f64(secs)).unwrap();
+        let first = decoder
+            .decode_next()
+            .unwrap()
+            .unwrap_or_else(|| panic!("no audio after seeking to {secs}"));
+        assert!(
+            first.pts <= Duration::from_secs_f64(secs + 0.5)
+                && Duration::from_secs_f64(secs) < first.pts + Duration::from_secs(3),
+            "seek {secs} gave pts {:?}",
+            first.pts
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_gap_between_packets_is_kept_as_silence() {
     let dir = common::scratch_dir("rust-audio-gap");
     let tone: Vec<i16> = (0..1920)

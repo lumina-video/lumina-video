@@ -316,6 +316,10 @@ fn cue_at_or_before(cues: &[CuePoint], track: u64, ticks: u64) -> Option<CuePoin
         .copied()
 }
 
+fn cluster_cue_at_or_before(cues: &[CuePoint], ticks: u64) -> Option<CuePoint> {
+    cues.iter().rfind(|c| c.time <= ticks).copied()
+}
+
 impl MkvFile {
     pub fn reopen(&self) -> Result<MkvFile, MkvError> {
         open(&self.url)
@@ -352,7 +356,13 @@ impl MkvFile {
             self.cues = Some(parse_cues(&self.url).unwrap_or_default());
         }
         let cues = self.cues.as_deref().unwrap_or(&[]);
-        let cue = cue_at_or_before(cues, track, ticks);
+        let cue = cue_at_or_before(cues, track, ticks).or_else(|| {
+            if keyframe {
+                None
+            } else {
+                cluster_cue_at_or_before(cues, ticks)
+            }
+        });
         let Some(cue) = cue else {
             let target = if keyframe {
                 self.keyframe_at_or_before(track, ticks)?
@@ -456,6 +466,14 @@ mod tests {
             time,
             position: time * 10,
         }
+    }
+
+    #[test]
+    fn seek_without_a_keyframe_requirement_may_use_another_tracks_cluster() {
+        let cues = [cue(1, 0), cue(1, 2000)];
+        assert!(cue_at_or_before(&cues, 2, 1500).is_none());
+        let hit = cluster_cue_at_or_before(&cues, 1500).unwrap();
+        assert_eq!(hit.time, 0);
     }
 
     #[test]
