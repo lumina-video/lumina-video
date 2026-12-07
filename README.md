@@ -347,7 +347,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 - **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation, GStreamer)
 - **Zero-copy GPU rendering** where supported — frames go directly from decoder to GPU texture
-- **Minimal dependencies** — no FFmpeg on any platform; macOS reads MKV and WebM with a pure Rust demuxer
+- **Minimal dependencies**: no FFmpeg on any platform; macOS reads MKV and WebM with a pure Rust demuxer
 - **Subtitles** — SRT and WebVTT with customizable styling
 - **HLS streaming** with adaptive bitrate
 - **A/V sync** — callback-based audio clock with proportional drift correction
