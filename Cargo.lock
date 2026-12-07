@@ -231,7 +231,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -1556,7 +1556,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1917,7 +1917,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2109,7 +2109,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.54.0",
 ]
 
 [[package]]
@@ -2477,32 +2477,13 @@ dependencies = [
 [[package]]
 name = "hwmedia"
 version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
+source = "git+https://github.com/v0l/hwmedia?rev=b1b044ec652ed77e75ab50b2ea767a077a7f6249#b1b044ec652ed77e75ab50b2ea767a077a7f6249"
 dependencies = [
- "hwmedia-android",
- "hwmedia-apple",
- "hwmedia-core",
- "hwmedia-linux",
- "hwmedia-web",
- "hwmedia-windows",
-]
-
-[[package]]
-name = "hwmedia-android"
-version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
-dependencies = [
- "hwmedia-core",
+ "cudarc",
+ "js-sys",
+ "kodecs-nvenc",
  "libloading 0.9.1",
  "ndk-sys",
-]
-
-[[package]]
-name = "hwmedia-apple"
-version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
-dependencies = [
- "hwmedia-core",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
  "objc2-core-foundation",
@@ -2510,42 +2491,9 @@ dependencies = [
  "objc2-core-video",
  "objc2-io-surface",
  "objc2-video-toolbox",
-]
-
-[[package]]
-name = "hwmedia-core"
-version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
-
-[[package]]
-name = "hwmedia-linux"
-version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
-dependencies = [
- "cudarc",
- "hwmedia-core",
- "kodecs-nvenc",
- "libloading 0.9.1",
-]
-
-[[package]]
-name = "hwmedia-web"
-version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
-dependencies = [
- "hwmedia-core",
- "js-sys",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "hwmedia-windows"
-version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=69e35ae75527dd54b01b001729d437795f1f170d#69e35ae75527dd54b01b001729d437795f1f170d"
-dependencies = [
- "hwmedia-core",
  "windows 0.62.2",
 ]
 
@@ -2626,7 +2574,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -3210,7 +3158,6 @@ dependencies = [
  "gstreamer-video",
  "http-body-util",
  "hwmedia",
- "hwmedia-web",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -3610,7 +3557,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4618,7 +4565,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4942,7 +4889,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5010,7 +4957,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7000,7 +6947,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -30,7 +30,7 @@ fn counter(rgba: &[u8], stride: usize) -> usize {
 
 #[wasm_bindgen_test]
 async fn browser_webcodecs_decodes_the_counter_stream_through_hwmedia_decoder() {
-    let backend = hwmedia_web::shared_backend();
+    let backend = hwmedia::web::shared_backend();
     backend.probe().await;
     let mut decoder = HwmediaDecoder::open_bytes_with(
         Arc::from(H264),

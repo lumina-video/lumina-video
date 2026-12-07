@@ -182,6 +182,52 @@ fn core_player_plays_the_file_through_hwmedia_without_gstreamer() {
     assert!(counters.windows(2).all(|w| w[1] > w[0]), "{counters:?}");
 }
 
+#[cfg(feature = "gstreamer")]
+#[test]
+fn file_hwmedia_cannot_demux_falls_back_to_the_platform_decoder() {
+    use lumina_video_core::player::CorePlayer;
+    use lumina_video_core::video::VideoState;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("lumina-fallback-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clip.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=320x240:r=25:d=2")
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !made {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
+    let mut player = CorePlayer::new(format!("file://{}", path.display()));
+    player.init_decoder();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !player.check_init_complete() {
+        assert!(Instant::now() < deadline, "init timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !matches!(player.state(), VideoState::Error(_)),
+        "{:?}",
+        player.state()
+    );
+    player.play_with_muted(true);
+    loop {
+        assert!(Instant::now() < deadline, "no frame from the fallback");
+        if player.poll_new_frame().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn open_without_a_capability_names_hwmedia() {
     let empty = hwmedia::EmptyBackend::new("none");

@@ -27,6 +27,15 @@ use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
+#[cfg(feature = "hwmedia")]
+const PLATFORM_DECODER_PLAYS_AUDIO: bool = cfg!(any(
+    all(target_os = "linux", feature = "gstreamer"),
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    all(target_os = "windows", feature = "windows-native-video"),
+));
+
 /// Returns true if the URL points to a container format supported by AVFoundation.
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 fn is_avfoundation_supported_container(url: &str) -> bool {
@@ -217,6 +226,22 @@ impl CorePlayer {
         let linux_metrics_holder = Arc::clone(&self.linux_zero_copy_metrics);
 
         let handle = std::thread::spawn(move || {
+            #[cfg(feature = "hwmedia")]
+            match crate::hwmedia_video::HwmediaDecoder::open(&url) {
+                Ok(decoder) if decoder.has_audio() && PLATFORM_DECODER_PLAYS_AUDIO => {
+                    tracing::info!(
+                        "{} has audio, hwmedia is video only, using the platform decoder",
+                        url
+                    );
+                }
+                Ok(decoder) => {
+                    tracing::info!("Using hwmedia decoder for {}", url);
+                    sender.send(Ok(Box::new(decoder) as Box<dyn VideoDecoderBackend + Send>));
+                    return;
+                }
+                Err(e) => tracing::info!("hwmedia cannot play {}: {}", url, e),
+            }
+
             #[cfg(target_os = "macos")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 use crate::video_decoder::FfmpegDecoder;
@@ -275,20 +300,11 @@ impl CorePlayer {
                 }
             };
 
-            #[cfg(all(target_os = "linux", not(feature = "gstreamer"), feature = "hwmedia"))]
-            let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> =
-                crate::hwmedia_video::HwmediaDecoder::open(&url)
-                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>);
-
-            #[cfg(all(
-                target_os = "linux",
-                not(feature = "gstreamer"),
-                not(feature = "hwmedia")
-            ))]
+            #[cfg(all(target_os = "linux", not(feature = "gstreamer")))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 let _ = &url;
                 Err(VideoError::DecoderInit(
-                    "enable the gstreamer or hwmedia feature to decode on Linux".to_string(),
+                    "hwmedia cannot play this file and the gstreamer feature is off".to_string(),
                 ))
             };
 

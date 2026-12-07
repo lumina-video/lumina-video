@@ -449,3 +449,12 @@ impl VideoDecoderBackend for HwmediaDecoder {
         self.eof
     }
 }
+
+impl HwmediaDecoder {
+    pub fn has_audio(&self) -> bool {
+        self.file
+            .tracks()
+            .iter()
+            .any(|t| t.track_type() == TrackType::Audio && t.flag_enabled())
+    }
+}

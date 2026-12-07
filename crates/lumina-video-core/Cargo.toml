@@ -13,7 +13,7 @@ bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d", optional = true }
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "b1b044ec652ed77e75ab50b2ea767a077a7f6249", optional = true }
 matroska-demuxer = { version = "0.8", optional = true }
 web-time = { version = "1", optional = true }
 
@@ -142,7 +142,6 @@ wasm-bindgen-test = "0.3"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
-hwmedia-web = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d" }
 
 [[example]]
 name = "hwmedia_bench"
