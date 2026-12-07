@@ -156,6 +156,19 @@ pub fn shallow_then_deep_bframe_mkv(dir: &Path) -> Option<PathBuf> {
     ffmpeg_fixture(dir, "joined.mkv", &["-i", &joined, "-c", "copy"])
 }
 
+pub fn vorbis_encoder() -> &'static str {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if output.contains("libvorbis") {
+        "libvorbis"
+    } else {
+        "vorbis"
+    }
+}
+
 pub fn ffmpeg_fixture(dir: &Path, name: &str, args: &[&str]) -> Option<PathBuf> {
     if !ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping {name}");

@@ -8,18 +8,13 @@ use std::time::Duration;
 use lumina_video_core::rust_audio::{downmix_to_stereo, RustAudioDecoder};
 
 fn make(dir: &Path, name: &str, codec: &str, rate: u32) -> Option<PathBuf> {
-    common::ffmpeg_fixture(
-        dir,
-        name,
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("sine=frequency=440:sample_rate={rate}:duration=4"),
-            "-c:a",
-            codec,
-        ],
-    )
+    let mut args = vec!["-f", "lavfi", "-i", "", "-c:a", codec];
+    let source = format!("sine=frequency=440:sample_rate={rate}:duration=4");
+    args[3] = &source;
+    if codec == "vorbis" {
+        args.extend_from_slice(&["-strict", "-2", "-ac", "2"]);
+    }
+    common::ffmpeg_fixture(dir, name, &args)
 }
 
 fn drain(decoder: &mut RustAudioDecoder, limit: usize) -> (usize, Vec<f32>, Duration) {
@@ -82,7 +77,7 @@ fn check(codec: &str, name: &str, rate: u32) {
 fn codec_name(codec: &str) -> &'static str {
     match codec {
         "libopus" => "opus",
-        "libvorbis" => "vorbis",
+        "libvorbis" | "vorbis" => "vorbis",
         "flac" => "flac",
         "libmp3lame" => "mp3",
         "pcm_s16le" => "pcm",
@@ -112,7 +107,7 @@ fn opus_in_webm_decodes_and_seeks() {
 
 #[test]
 fn vorbis_in_webm_resamples_and_seeks() {
-    check("libvorbis", "b.webm", 44_100);
+    check(common::vorbis_encoder(), "b.webm", 44_100);
 }
 
 #[test]
