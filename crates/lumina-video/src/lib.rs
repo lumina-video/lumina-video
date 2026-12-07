@@ -37,8 +37,6 @@
 //!   - Requires runtime packages: `gstreamer1.0-plugins-good`, `gstreamer1.0-libav`,
 //!     `gstreamer1.0-vaapi`, and platform-specific VA-API drivers
 //! - `windows-native-video`: Media Foundation + DXVA2 on Windows
-//!
-//! Native platform decoders only: no FFmpeg is linked on any platform.
 
 #![deny(clippy::disallowed_methods)]
 
