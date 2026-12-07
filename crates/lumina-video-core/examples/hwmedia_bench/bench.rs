@@ -131,7 +131,7 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     );
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (route, url) = (&args[1], &args[2]);
     let (device, queue, name) = gpu_device();
