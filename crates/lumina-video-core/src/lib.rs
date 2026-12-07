@@ -57,9 +57,9 @@ pub mod video_decoder;
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
 pub mod http_range;
-#[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
+#[cfg(feature = "hwmedia")]
 pub mod hwmedia_video;
-#[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
+#[cfg(feature = "hwmedia")]
 pub mod mkv;
 
 #[cfg(all(target_os = "linux", feature = "gstreamer"))]

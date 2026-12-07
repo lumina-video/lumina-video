@@ -13,6 +13,9 @@ bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d", optional = true }
+matroska-demuxer = { version = "0.8", optional = true }
+web-time = { version = "1", optional = true }
 
 # Android native decoder + zero-copy
 [target.'cfg(target_os = "android")'.dependencies]
@@ -115,14 +118,12 @@ parking_lot = { workspace = true }
 poll-promise = { workspace = true }
 rustls = { workspace = true }
 tokio = { workspace = true }
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d", optional = true }
-matroska-demuxer = { version = "0.8", optional = true }
 
 [features]
 default = ["gstreamer"]
 gstreamer = ["dep:gstreamer", "dep:gstreamer-allocators", "dep:gstreamer-app", "dep:gstreamer-video"]
 vendored-runtime = []
-hwmedia = ["dep:hwmedia", "dep:matroska-demuxer"]
+hwmedia = ["dep:hwmedia", "dep:matroska-demuxer", "dep:web-time"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
 [[test]]
@@ -135,6 +136,13 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-cl
 
 [dev-dependencies]
 pollster = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+hwmedia-web = { git = "https://github.com/v0l/hwmedia", rev = "69e35ae75527dd54b01b001729d437795f1f170d" }
 
 [[example]]
 name = "hwmedia_bench"

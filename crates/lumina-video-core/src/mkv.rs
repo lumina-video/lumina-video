@@ -1,9 +1,10 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::http_range::HttpRangeReader;
 use matroska_demuxer::{Frame, MatroskaFile, TrackEntry, TrackType};
 
@@ -36,15 +37,37 @@ struct GuardState {
 
 pub enum Source {
     File(File),
+    #[cfg(not(target_arch = "wasm32"))]
     Http(Box<HttpRangeReader>),
+    Memory(Cursor<Arc<[u8]>>),
+}
+
+#[derive(Clone)]
+pub enum Location {
+    Url(String),
+    Bytes(Arc<[u8]>),
 }
 
 impl Source {
-    fn open(url: &str) -> Result<(Self, u64), MkvError> {
+    fn open(location: &Location) -> Result<(Self, u64), MkvError> {
+        let url = match location {
+            Location::Bytes(bytes) => {
+                let len = bytes.len() as u64;
+                return Ok((Source::Memory(Cursor::new(Arc::clone(bytes))), len));
+            }
+            Location::Url(url) => url,
+        };
         if url.starts_with("http://") || url.starts_with("https://") {
-            let reader = HttpRangeReader::open(url).map_err(MkvError)?;
-            let len = reader.len();
-            return Ok((Source::Http(Box::new(reader)), len));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let reader = HttpRangeReader::open(url).map_err(MkvError)?;
+                let len = reader.len();
+                return Ok((Source::Http(Box::new(reader)), len));
+            }
+            #[cfg(target_arch = "wasm32")]
+            return Err(MkvError(
+                "fetch the file and use open_bytes in the browser".into(),
+            ));
         }
         let path = local_path(url)?;
         let file = File::open(path).map_err(|e| MkvError(format!("open {path}: {e}")))?;
@@ -60,7 +83,9 @@ impl Read for Source {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Source::File(f) => f.read(buf),
+            #[cfg(not(target_arch = "wasm32"))]
             Source::Http(h) => h.read(buf),
+            Source::Memory(m) => m.read(buf),
         }
     }
 }
@@ -69,7 +94,9 @@ impl Seek for Source {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         match self {
             Source::File(f) => f.seek(pos),
+            #[cfg(not(target_arch = "wasm32"))]
             Source::Http(h) => h.seek(pos),
+            Source::Memory(m) => m.seek(pos),
         }
     }
 }
@@ -139,7 +166,7 @@ impl Seek for SeekGuard {
 pub struct MkvFile {
     file: MatroskaFile<SeekGuard>,
     state: Arc<GuardState>,
-    url: String,
+    location: Location,
     cues: Option<Vec<(u64, u64)>>,
 }
 
@@ -148,7 +175,15 @@ pub fn local_path(url: &str) -> Result<&str, MkvError> {
 }
 
 pub fn open(url: &str) -> Result<MkvFile, MkvError> {
-    let (file, len) = Source::open(url)?;
+    open_location(Location::Url(url.to_string()))
+}
+
+pub fn open_bytes(bytes: Arc<[u8]>) -> Result<MkvFile, MkvError> {
+    open_location(Location::Bytes(bytes))
+}
+
+fn open_location(location: Location) -> Result<MkvFile, MkvError> {
+    let (file, len) = Source::open(&location)?;
     let state = Arc::new(GuardState::default());
     let guard = SeekGuard {
         file,
@@ -164,7 +199,7 @@ pub fn open(url: &str) -> Result<MkvFile, MkvError> {
     Ok(MkvFile {
         file,
         state,
-        url: url.to_string(),
+        location,
         cues: None,
     })
 }
@@ -218,8 +253,8 @@ fn read_uint<R: Read>(r: &mut R, size: u64) -> Option<u64> {
     Some(v)
 }
 
-fn parse_cues(url: &str) -> Option<Vec<(u64, u64)>> {
-    let (source, _) = Source::open(url).ok()?;
+fn parse_cues(location: &Location) -> Option<Vec<(u64, u64)>> {
+    let (source, _) = Source::open(location).ok()?;
     let mut f = BufReader::new(source);
     if read_id(&mut f)? != EBML_HEADER {
         return None;
@@ -318,7 +353,7 @@ impl MkvFile {
 
     fn seek_with(&mut self, mut ticks: u64, snap_to_cue: bool) -> Result<(), MkvError> {
         if self.cues.is_none() {
-            self.cues = Some(parse_cues(&self.url).unwrap_or_default());
+            self.cues = Some(parse_cues(&self.location).unwrap_or_default());
         }
         let cues = self.cues.as_deref().unwrap_or(&[]);
         let idx = cues.partition_point(|c| c.0 <= ticks).saturating_sub(1);

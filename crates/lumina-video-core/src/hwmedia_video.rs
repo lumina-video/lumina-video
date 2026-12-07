@@ -1,5 +1,8 @@
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
-use std::time::{Duration, Instant};
+use web_time::Instant;
 
 use hwmedia::{
     Backend, Chunk, Codec, Direction, Event, FlushId, FrameData, Media, OutputPreference,
@@ -18,6 +21,10 @@ const HEVC_ID: &str = "V_MPEGH/ISO/HEVC";
 const AVC_ID: &str = "V_MPEG4/ISO/AVC";
 const POLL_IDLE: Duration = Duration::from_micros(200);
 const STALL_LIMIT: Duration = Duration::from_secs(5);
+#[cfg(target_arch = "wasm32")]
+const OUTPUT_FORMAT: HwFormat = HwFormat::Rgba8;
+#[cfg(not(target_arch = "wasm32"))]
+const OUTPUT_FORMAT: HwFormat = HwFormat::Nv12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -45,7 +52,6 @@ struct Headers {
     sets: Vec<Vec<u8>>,
     nal_length: usize,
 }
-
 fn be16(data: &[u8], pos: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize)
 }
@@ -128,6 +134,22 @@ fn map_frame(frame: HwFrame) -> Result<VideoFrame, VideoError> {
             "hwmedia delivered a native frame, this route maps CPU frames".into(),
         ));
     };
+    if format == HwFormat::Rgba8 {
+        let plane = planes
+            .drain(..)
+            .next()
+            .ok_or_else(|| VideoError::DecodeFailed("hwmedia frame has no plane".into()))?;
+        let cpu = CpuFrame::new(
+            PixelFormat::Rgba,
+            frame.width,
+            frame.height,
+            vec![Plane {
+                data: plane.data,
+                stride: plane.stride,
+            }],
+        );
+        return Ok(VideoFrame::new(pts, DecodedFrame::Cpu(cpu)));
+    }
     if format != HwFormat::Nv12 {
         return Err(VideoError::UnsupportedFormat(format!(
             "hwmedia frame format {format:?}"
@@ -174,6 +196,7 @@ pub struct HwmediaDecoder {
     track: u64,
     kind: Kind,
     nal_length: usize,
+    parameter_sets: Vec<u8>,
     scale_ns: u64,
     decoder: Box<VideoDecoder>,
     metadata: VideoMetadata,
@@ -185,9 +208,31 @@ pub struct HwmediaDecoder {
     skip_before: Option<Duration>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HwmediaOptions {
+    pub allow_not_hardware: bool,
+}
+
 impl HwmediaDecoder {
     pub fn open_with(url: &str, backend: &dyn Backend) -> Result<Self, VideoError> {
         let file = mkv::open(url).map_err(|e| VideoError::OpenFailed(e.0))?;
+        Self::from_file(file, backend, HwmediaOptions::default())
+    }
+
+    pub fn open_bytes_with(
+        bytes: std::sync::Arc<[u8]>,
+        backend: &dyn Backend,
+        options: HwmediaOptions,
+    ) -> Result<Self, VideoError> {
+        let file = mkv::open_bytes(bytes).map_err(|e| VideoError::OpenFailed(e.0))?;
+        Self::from_file(file, backend, options)
+    }
+
+    fn from_file(
+        file: MkvFile,
+        backend: &dyn Backend,
+        options: HwmediaOptions,
+    ) -> Result<Self, VideoError> {
         let (track, kind) = video_track(&file)?;
         let private = track.codec_private().unwrap_or(&[]);
         let headers = match kind {
@@ -202,6 +247,11 @@ impl HwmediaDecoder {
             video.pixel_width().get() as u32,
             video.pixel_height().get() as u32,
         );
+        let parameter_sets = headers
+            .sets
+            .iter()
+            .flat_map(|set| [&[0u8, 0, 0, 1][..], set.as_slice()].concat())
+            .collect();
         let config = VideoDecoderConfig {
             codec: kind.codec(),
             width,
@@ -209,7 +259,8 @@ impl HwmediaDecoder {
             bit_depth: 8,
             packaging: Packaging::AnnexB,
             side_data: vec![SideData::ParameterSets(headers.sets)],
-            output: OutputPreference::Cpu(HwFormat::Nv12),
+            output: OutputPreference::Cpu(OUTPUT_FORMAT),
+            allow_not_hardware: options.allow_not_hardware,
             ..Default::default()
         };
         backend
@@ -239,6 +290,7 @@ impl HwmediaDecoder {
             file,
             kind,
             nal_length: headers.nal_length,
+            parameter_sets,
             scale_ns,
             decoder,
             metadata,
@@ -269,8 +321,11 @@ impl HwmediaDecoder {
         {
             return Ok(None);
         }
-        let (data, key) = to_annex_b(&self.packet.data, self.nal_length, self.kind)
+        let (mut data, key) = to_annex_b(&self.packet.data, self.nal_length, self.kind)
             .ok_or_else(|| VideoError::DecodeFailed("malformed length prefixed sample".into()))?;
+        if key {
+            data.splice(0..0, self.parameter_sets.iter().copied());
+        }
         Ok(Some(Chunk::new(
             data,
             micros(self.packet.timestamp, self.scale_ns),
@@ -324,6 +379,7 @@ impl VideoDecoderBackend for HwmediaDecoder {
     }
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+        #[cfg(not(target_arch = "wasm32"))]
         let started = Instant::now();
         while !self.eof {
             self.feed()?;
@@ -352,10 +408,15 @@ impl VideoDecoderBackend for HwmediaDecoder {
                 }
                 Some(_) => {}
                 None => {
-                    if started.elapsed() > STALL_LIMIT {
-                        return Err(VideoError::DecodeFailed("hwmedia decoder stalled".into()));
+                    #[cfg(target_arch = "wasm32")]
+                    return Ok(None);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if started.elapsed() > STALL_LIMIT {
+                            return Err(VideoError::DecodeFailed("hwmedia decoder stalled".into()));
+                        }
+                        thread::sleep(POLL_IDLE);
                     }
-                    thread::sleep(POLL_IDLE);
                 }
             }
         }
