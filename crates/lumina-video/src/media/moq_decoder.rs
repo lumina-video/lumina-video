@@ -1712,11 +1712,11 @@ impl MoqDecoder {
         let u_plane = vec![128u8; uv_size]; // Neutral U
         let v_plane = vec![128u8; uv_size]; // Neutral V
 
-        let cpu_frame = CpuFrame::new(
-            PixelFormat::Yuv420p,
-            metadata.width,
-            metadata.height,
-            vec![
+        let cpu_frame = CpuFrame {
+            format: PixelFormat::Yuv420p,
+            width: metadata.width,
+            height: metadata.height,
+            planes: vec![
                 Plane {
                     data: y_plane,
                     stride: width,
@@ -1730,7 +1730,7 @@ impl MoqDecoder {
                     stride: width / 2,
                 },
             ],
-        );
+        };
 
         // Calculate PTS from MoQ timestamp
         let pts = Duration::from_micros(moq_frame.timestamp_us);

@@ -807,7 +807,7 @@ pub struct CpuFrame {
     /// Height in pixels
     pub height: u32,
     /// Pixel data planes
-    pub planes: std::sync::Arc<Vec<Plane>>,
+    pub planes: Vec<Plane>,
 }
 
 impl CpuFrame {
@@ -817,7 +817,7 @@ impl CpuFrame {
             format,
             width,
             height,
-            planes: std::sync::Arc::new(planes),
+            planes,
         }
     }
 

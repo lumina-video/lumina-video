@@ -32,4 +32,5 @@ fn repeated_polls_share_the_plane_memory() {
     let third = scheduler.get_next_frame(&queue).expect("held frame");
     assert_eq!(plane_ptr(&first), plane_ptr(&second));
     assert_eq!(plane_ptr(&second), plane_ptr(&third));
+    assert!(std::sync::Arc::ptr_eq(&first, &third));
 }
