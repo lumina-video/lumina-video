@@ -25,11 +25,17 @@ pub fn hardware_decode_supported(codec: u32) -> bool {
 
 type RegisterFn = unsafe extern "C" fn(u32);
 
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+}
+
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
 fn supplemental_register_symbol() -> Option<RegisterFn> {
     static SYMBOL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let address = *SYMBOL.get_or_init(|| {
         let name = c"VTRegisterSupplementalVideoDecoderIfAvailable";
-        let found = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        let found = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
         (!found.is_null()).then_some(found as usize)
     });
     address.map(|a| unsafe { std::mem::transmute::<usize, RegisterFn>(a) })
@@ -830,5 +836,38 @@ impl VideoDecoderBackend for MkvVideoDecoder {
 
     fn is_eof(&self) -> bool {
         self.eof && self.reorder_len == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_register_symbol_is_skipped_without_calling_anything() {
+        assert!(!call_register(None, FOURCC_AV01));
+    }
+
+    #[test]
+    fn present_register_symbol_is_called_once_with_the_codec() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn record(codec: u32) {
+            SEEN.store(codec, Ordering::SeqCst);
+        }
+        assert!(call_register(Some(record), FOURCC_VP9));
+        assert_eq!(SEEN.load(Ordering::SeqCst), FOURCC_VP9);
+    }
+
+    #[test]
+    fn vpcc_record_carries_profile_and_bit_depth() {
+        let record = vpcc_box(Vp9Config {
+            profile: 2,
+            bit_depth: 10,
+            chroma_subsampling: 1,
+        });
+        assert_eq!(record[4], 2);
+        assert_eq!(record[6] >> 4, 10);
+        assert_eq!((record[6] >> 1) & 7, 1);
     }
 }
