@@ -4,19 +4,27 @@ use matroska_demuxer::TrackType;
 
 const HARDWARE_CODECS: &[&str] = &["V_MPEG4/ISO/AVC", "V_MPEGH/ISO/HEVC", "V_VP9"];
 
-pub fn is_matroska_url(url: &str) -> bool {
+pub fn has_matroska_extension(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or(url).to_lowercase();
     path.ends_with(".mkv") || path.ends_with(".webm") || path.ends_with(".mka")
 }
 
-pub fn video_codec_ids(url: &str) -> Result<Vec<String>, VideoError> {
-    let file = mkv::open(url).map_err(|e| VideoError::OpenFailed(e.0))?;
-    Ok(file
-        .tracks()
-        .iter()
-        .filter(|t| t.track_type() == TrackType::Video)
-        .map(|t| t.codec_id().to_string())
-        .collect())
+pub fn is_matroska_url(url: &str) -> bool {
+    has_matroska_extension(url) || starts_with_ebml_magic(url)
+}
+
+const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+
+fn starts_with_ebml_magic(url: &str) -> bool {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return false;
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .map(|_| head == EBML_MAGIC)
+        .unwrap_or(false)
 }
 
 pub fn codec_display_name(codec_id: &str) -> &str {
@@ -84,15 +92,16 @@ fn hardware_av1_available() -> bool {
     })
 }
 
+pub fn routed_codec(file: &mkv::MkvFile) -> Result<String, VideoError> {
+    mkv::playback_track(file, TrackType::Video)
+        .map(|t| t.codec_id().to_string())
+        .ok_or_else(|| VideoError::UnsupportedFormat("no video track in container".into()))
+}
+
 pub fn open_matroska_video(url: &str) -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
     let file = mkv::open(url).map_err(|e| VideoError::OpenFailed(e.0))?;
-    let first = file
-        .tracks()
-        .iter()
-        .find(|t| t.track_type() == TrackType::Video)
-        .map(|t| t.codec_id().to_string())
-        .ok_or_else(|| VideoError::UnsupportedFormat("no video track in container".into()))?;
-    let first = first.as_str();
+    let codec = routed_codec(&file)?;
+    let first = codec.as_str();
     if HARDWARE_CODECS.contains(&first) {
         #[cfg(target_os = "macos")]
         return Ok(Box::new(crate::mkv_video::MkvVideoDecoder::from_file(

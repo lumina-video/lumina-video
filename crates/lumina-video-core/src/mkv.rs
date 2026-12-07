@@ -390,18 +390,20 @@ impl MkvFile {
     }
 }
 
-pub fn first_track(file: &MkvFile, kind: TrackType, codecs: &[&str]) -> Option<TrackEntry> {
+pub fn playback_track(file: &MkvFile, kind: TrackType) -> Option<TrackEntry> {
     let tracks = file.tracks();
-    let default = tracks.iter().find(|t| {
-        t.track_type() == kind
-            && t.flag_enabled()
-            && codecs.contains(&t.codec_id())
-            && t.flag_default()
-    });
+    let default = tracks
+        .iter()
+        .find(|t| t.track_type() == kind && t.flag_enabled() && t.flag_default());
     let any = tracks
         .iter()
-        .find(|t| t.track_type() == kind && t.flag_enabled() && codecs.contains(&t.codec_id()));
+        .find(|t| t.track_type() == kind && t.flag_enabled());
     default.or(any).cloned()
+}
+
+pub fn first_track(file: &MkvFile, kind: TrackType, codecs: &[&str]) -> Option<TrackEntry> {
+    let track = playback_track(file, kind)?;
+    codecs.contains(&track.codec_id()).then_some(track)
 }
 
 pub fn ticks_to_duration(ticks: u64, timestamp_scale_ns: u64) -> Duration {
