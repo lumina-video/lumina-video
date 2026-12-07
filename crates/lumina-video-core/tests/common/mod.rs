@@ -108,6 +108,53 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
+pub fn shallow_then_deep_bframe_mkv(dir: &Path) -> Option<PathBuf> {
+    let segment = |name: &str, seconds: &str, params: &str| {
+        let mp4 = ffmpeg_fixture(
+            dir,
+            &format!("{name}.mp4"),
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("testsrc2=s=160x120:r=25:d={seconds}"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                params,
+            ],
+        )?;
+        ffmpeg_fixture(
+            dir,
+            &format!("{name}.ts"),
+            &[
+                "-i",
+                mp4.to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:v",
+                "h264_mp4toannexb",
+                "-f",
+                "mpegts",
+            ],
+        )
+    };
+    let shallow = segment(
+        "shallow",
+        "2",
+        "bframes=0:keyint=50:min-keyint=50:scenecut=0",
+    )?;
+    let deep = segment(
+        "deep",
+        "4",
+        "bframes=6:b-pyramid=normal:keyint=50:min-keyint=50:scenecut=0",
+    )?;
+    let joined = format!("concat:{}|{}", shallow.display(), deep.display());
+    ffmpeg_fixture(dir, "joined.mkv", &["-i", &joined, "-c", "copy"])
+}
+
 pub fn ffmpeg_fixture(dir: &Path, name: &str, args: &[&str]) -> Option<PathBuf> {
     if !ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping {name}");

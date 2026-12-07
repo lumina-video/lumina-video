@@ -19,68 +19,18 @@ fn drain(decoder: &mut dyn VideoDecoderBackend) -> Vec<Duration> {
 #[test]
 fn later_gop_with_deeper_reordering_still_outputs_in_order() {
     let dir = common::scratch_dir("mkv-video-reorder");
-    let Some(shallow) = common::ffmpeg_fixture(
-        &dir,
-        "a.mkv",
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=160x120:r=25:d=2",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-x264-params",
-            "bframes=0:keyint=50:min-keyint=50:scenecut=0",
-        ],
-    ) else {
+    let Some(joined) = common::shallow_then_deep_bframe_mkv(&dir) else {
         return;
     };
-    let deep = common::ffmpeg_fixture(
-        &dir,
-        "b.mkv",
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=160x120:r=25:d=4",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-x264-params",
-            "bframes=6:b-pyramid=normal:keyint=50:min-keyint=50:scenecut=0",
-        ],
-    )
-    .unwrap();
-    let list = dir.join("list.txt");
-    std::fs::write(
-        &list,
-        format!("file '{}'\nfile '{}'\n", shallow.display(), deep.display()),
-    )
-    .unwrap();
-    let joined = common::ffmpeg_fixture(
-        &dir,
-        "joined.mkv",
-        &[
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            list.to_str().unwrap(),
-            "-c",
-            "copy",
-        ],
-    )
-    .unwrap();
     let mut decoder = MkvVideoDecoder::new(joined.to_str().unwrap()).unwrap();
     let pts = drain(&mut decoder);
     assert!(pts.len() >= 140, "got {}", pts.len());
+    let first_bad = pts.windows(2).position(|w| w[0] >= w[1]);
     assert!(
-        pts.windows(2).all(|w| w[0] < w[1]),
-        "frames left the decoder out of order"
+        first_bad.is_none(),
+        "out of order at frame {:?}: {:?}",
+        first_bad,
+        first_bad.map(|i| &pts[i.saturating_sub(2)..(i + 4).min(pts.len())])
     );
 }
 

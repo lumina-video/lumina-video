@@ -84,62 +84,9 @@ fn h264_bound_covers_deep_bframe_pyramids() {
 #[test]
 fn h264_bound_covers_a_later_gop_that_reorders_deeper_than_the_first() {
     let dir = common::scratch_dir("stream-info-concat");
-    let Some(shallow) = common::ffmpeg_fixture(
-        &dir,
-        "a.mkv",
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=160x120:r=25:d=2",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-x264-params",
-            "bframes=0:keyint=50:min-keyint=50:scenecut=0",
-        ],
-    ) else {
+    let Some(joined) = common::shallow_then_deep_bframe_mkv(&dir) else {
         return;
     };
-    let deep = common::ffmpeg_fixture(
-        &dir,
-        "b.mkv",
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=s=160x120:r=25:d=4",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-x264-params",
-            "bframes=6:b-pyramid=normal:keyint=50:min-keyint=50:scenecut=0",
-        ],
-    )
-    .unwrap();
-    let list = dir.join("list.txt");
-    std::fs::write(
-        &list,
-        format!("file '{}'\nfile '{}'\n", shallow.display(), deep.display()),
-    )
-    .unwrap();
-    let joined = common::ffmpeg_fixture(
-        &dir,
-        "joined.mkv",
-        &[
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            list.to_str().unwrap(),
-            "-c",
-            "copy",
-        ],
-    )
-    .unwrap();
     let first_gop = {
         let (mut file, track) = video(&joined);
         let number = track.track_number().get();
