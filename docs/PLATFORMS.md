@@ -131,8 +131,8 @@ Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the 
 | Opus | Yes | Yes | Yes | Yes |
 | **Containers** |||||
 | MP4/M4V | Yes | Yes | Yes | Yes |
-| WebM | FFmpeg | Yes | No | Yes |
-| MKV | FFmpeg | Yes | Partial | Yes |
+| WebM | Rust demux + VideoToolbox (VP8 unsupported) | Yes | No | Yes |
+| MKV | Rust demux + VideoToolbox | Yes | Partial | Yes |
 | HLS (m3u8) | Yes | Yes | Yes | Yes |
 
 \* Windows HEVC requires HEVC Video Extensions from Microsoft Store (included in Windows 11)
@@ -142,6 +142,8 @@ Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the 
 
 ## Why Native Decoders Over FFmpeg?
 
+lumina-video links no FFmpeg on any platform. The measured comparison on the Mac, where FFmpeg was removed, is in [ffmpeg-removal.md](ffmpeg-removal.md): VideoToolbox frames go straight to the GPU, playback of a 1080p MKV used 2.7 percent of a core against 19 percent through FFmpeg, and peak memory was 19 MB against 68 MB.
+
 | Aspect | Native Decoder | FFmpeg |
 |--------|---------------|--------|
 | **HW Integration** | Direct API access | Abstraction layer overhead |
@@ -150,21 +152,14 @@ Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the 
 | **Binary Size** | Uses system libraries (0 MB) | +15-30 MB for FFmpeg libs |
 | **Codec Updates** | Automatic via OS updates | Must rebuild/redeploy |
 
-## FFmpeg Fallback
+## Unsupported on macOS
 
-When the `ffmpeg` feature is enabled, lumina-video automatically falls back to FFmpeg for unsupported containers:
-
-| Platform | FFmpeg Fallback When |
-|----------|---------------------|
-| **macOS** | MKV, WebM, OGG containers; unsupported codecs |
-| **Linux** | GStreamer init fails; missing plugins |
-| **Windows** | *(FFmpeg primary currently)* |
-| **Android** | *(No FFmpeg on Android)* |
-
-Enable with:
-```toml
-lumina-video = { git = "https://github.com/lumina-video/lumina-video", features = ["ffmpeg"] }
-```
+| Container and codec | Result |
+|---|---|
+| VP8 in MKV or WebM | Not supported. No hardware decoder and no pure Rust decoder under an allowed licence. Opening it fails with `Unsupported format: VP8 video in MKV or WebM is not supported on this platform` |
+| MPEG-2, MPEG-4 Part 2 in MKV | Not supported, same error naming the codec |
+| AV1 in MKV or WebM | Works: VideoToolbox on M3 and later, `rav1d` software decode on earlier Macs |
+| OGG containers | Not supported |
 
 ## Packaging Recommendations
 

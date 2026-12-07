@@ -18,8 +18,8 @@ vendor/
 |----------|---------|---------|---------|
 | Linux | GStreamer 1.24 | `vendored-runtime` | Video playback, zero-copy |
 
-**macOS note**: macOS uses native AVFoundation for video. For MKV/WebM support via FFmpeg,
-run `./scripts/setup-macos-ffmpeg.sh` (one-time setup).
+**macOS note**: macOS uses native AVFoundation and VideoToolbox for video, and a pure Rust
+Matroska path for MKV and WebM. Nothing is vendored on macOS.
 
 ## LGPL Compliance
 

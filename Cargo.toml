@@ -22,7 +22,6 @@ egui-winit = { version = "0.36.2" }
 
 # Video/audio dependencies
 cpal = "0.16"
-ffmpeg-next = "9.1"
 opus = "0.3"
 symphonia-codec-aac = "0.5"
 symphonia-core = "0.5"

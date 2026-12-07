@@ -2,10 +2,6 @@
 //!
 //! ## Linux (vendored-runtime feature)
 //! Downloads pre-built GStreamer libraries from GitHub releases.
-//!
-//! ## macOS
-//! Requires one-time setup: run `./scripts/setup-macos-ffmpeg.sh`
-//! This installs FFmpeg and sets SDKROOT for bindgen.
 
 // Allow unused imports when features aren't enabled
 #[allow(unused_imports)]
@@ -32,18 +28,6 @@ fn get_vendor_url() -> String {
 const GSTREAMER_MIN_SIZE: u64 = 100 * 1024 * 1024;
 
 fn main() {
-    // macOS: Check if SDKROOT is set (required for FFmpeg/bindgen)
-    #[cfg(target_os = "macos")]
-    {
-        if env::var("SDKROOT").is_err() {
-            println!("cargo:warning=SDKROOT not set. Build will fail with 'errno.h not found'.");
-            println!("cargo:warning=Run: ./scripts/setup-macos-ffmpeg.sh");
-            println!(
-                "cargo:warning=Or manually: export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)"
-            );
-        }
-    }
-
     // Linux: Setup vendored GStreamer
     #[cfg(all(target_os = "linux", feature = "vendored-runtime"))]
     {

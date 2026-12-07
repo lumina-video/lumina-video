@@ -5,16 +5,16 @@
 //!
 //! Usage:
 //!   # Default test video (Tears of Steel), 30 second duration
-//!   cargo run -p lumina-video --example sync_baseline --features "ffmpeg,macos-native-video"
+//!   cargo run -p lumina-video --example sync_baseline --features "macos-native-video"
 //!
 //!   # Local file test
-//!   cargo run -p lumina-video --example sync_baseline --features "ffmpeg,macos-native-video" -- /path/to/video.mp4
+//!   cargo run -p lumina-video --example sync_baseline --features "macos-native-video" -- /path/to/video.mp4
 //!
 //!   # Local file with custom duration (seconds)
-//!   cargo run -p lumina-video --example sync_baseline --features "ffmpeg,macos-native-video" -- /path/to/video.mp4 60
+//!   cargo run -p lumina-video --example sync_baseline --features "macos-native-video" -- /path/to/video.mp4 60
 //!
 //!   # URL with custom duration
-//!   cargo run -p lumina-video --example sync_baseline --features "ffmpeg,macos-native-video" -- https://example.com/video.mp4 120
+//!   cargo run -p lumina-video --example sync_baseline --features "macos-native-video" -- https://example.com/video.mp4 120
 
 use std::time::{Duration, Instant};
 

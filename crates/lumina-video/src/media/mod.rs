@@ -133,7 +133,7 @@ pub use video::{
 };
 pub use video_controls::{VideoControls, VideoControlsConfig, VideoControlsResponse};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use video_decoder::{FfmpegDecoder, FfmpegDecoderBuilder, HwAccelConfig};
+pub use video_decoder::HwAccelConfig;
 #[cfg(not(target_arch = "wasm32"))]
 pub use video_player::{VideoPlayer, VideoPlayerExt, VideoPlayerResponse};
 

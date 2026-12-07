@@ -190,7 +190,7 @@ impl CorePlayer {
                 Some(MacOSVideoDecoder::new(&url))
             } else {
                 tracing::info!(
-                    "Skipping macOS decoder for unsupported container, using FFmpeg: {}",
+                    "Skipping macOS decoder for non AVFoundation container: {}",
                     url
                 );
                 None
@@ -221,30 +221,19 @@ impl CorePlayer {
         let handle = std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                use crate::video_decoder::FfmpegDecoder;
                 match macos_decoder_result {
                     Some(Ok(d)) => {
                         tracing::info!("Using macOS VideoToolbox hardware decoder");
                         Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
                     }
-                    Some(Err(e)) => {
-                        tracing::warn!(
-                            "macOS VideoToolbox decoder failed, falling back to FFmpeg: {:?}",
-                            e
-                        );
-                        FfmpegDecoder::new(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                    Some(Err(e)) => Err(e),
+                    None if is_matroska_url(&url) => {
+                        tracing::info!("Using Rust Matroska path for {}", url);
+                        crate::matroska_route::open_matroska_video(&url)
                     }
-                    None => {
-                        if is_matroska_url(&url) {
-                            tracing::info!("Using Rust Matroska path for {}", url);
-                            crate::matroska_route::open_matroska_video(&url)
-                        } else {
-                            tracing::info!("Using FFmpeg for unsupported container format");
-                            FfmpegDecoder::new(&url)
-                                .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
-                        }
-                    }
+                    None => Err(VideoError::UnsupportedFormat(format!(
+                        "Unsupported container format: {url}"
+                    ))),
                 }
             };
 
@@ -370,13 +359,12 @@ impl CorePlayer {
 
                 self.decode_thread = Some(decode_thread);
 
-                // Start FFmpeg audio thread on macOS if decoder doesn't handle audio
                 #[cfg(target_os = "macos")]
                 if !uses_native_audio {
                     if let Some(audio_thread) = AudioThread::new(&self.url, metadata.start_time) {
                         self.audio_handle = audio_thread.handle();
                         self.scheduler.set_audio_handle(self.audio_handle.clone());
-                        tracing::info!("FFmpeg audio playback initialized for {}", self.url);
+                        tracing::info!("Audio playback initialized for {}", self.url);
                         self.audio_thread = Some(audio_thread);
                     }
                 }

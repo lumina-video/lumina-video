@@ -97,7 +97,7 @@ MediaCodec (YUV) → HardwareBuffer → Vulkan Import → YCbCr Blit Pass → RG
 |----------|------------|------------|------------------|
 | VkSamplerYcbcrConversion (PR #22) | 0 | 1 | ~1x frame size |
 | CPU-assisted fallback | 1+ | 1 | ~2x frame size |
-| FFmpeg (CPU path) | 2+ | 1 | ~3x frame size |
+| CPU copy decode path | 2+ | 1 | ~3x frame size |
 
 See [PR #22](https://github.com/lumina-video/lumina-video/pull/22) for implementation details.
 

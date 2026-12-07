@@ -38,8 +38,7 @@
 //!     `gstreamer1.0-vaapi`, and platform-specific VA-API drivers
 //! - `windows-native-video`: Media Foundation + DXVA2 on Windows
 //!
-//! Optional fallback:
-//! - `ffmpeg`: FFmpeg decoder (cross-platform fallback, requires FFmpeg installation)
+//! Native platform decoders only: no FFmpeg is linked on any platform.
 
 #![deny(clippy::disallowed_methods)]
 
@@ -68,7 +67,7 @@ pub use media::{
 };
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub use media::{FfmpegDecoder, FfmpegDecoderBuilder, HwAccelConfig};
+pub use media::HwAccelConfig;
 
 #[cfg(target_os = "android")]
 pub use media::android_video::{

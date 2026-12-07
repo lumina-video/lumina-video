@@ -49,14 +49,7 @@ Be respectful and constructive. We're all here to build great software.
 
    **Windows** - No additional dependencies (uses system Media Foundation)
 
-   **Optional: FFmpeg fallback** (if native decoders are unavailable):
-   ```bash
-   # macOS
-   brew install ffmpeg
-
-   # Ubuntu/Debian
-   sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
-   ```
+   **macOS** - `brew install nasm` for the AV1 software decoder
 
 3. **Build and test:**
    ```bash
@@ -64,9 +57,6 @@ Be respectful and constructive. We're all here to build great software.
    cargo build --features macos-native-video    # macOS - VideoToolbox
    cargo build --features linux-gstreamer-video # Linux - GStreamer
    cargo build --features windows-native-video  # Windows - Media Foundation
-
-   # FFmpeg fallback (optional, requires FFmpeg installed)
-   cargo build --features ffmpeg
 
    # Run tests
    cargo test
@@ -232,7 +222,9 @@ crates/lumina-video/src/media/
 ├── windows_video.rs     # Windows Media Foundation (native)
 ├── android_video.rs     # Android MediaCodec (native)
 │
-└── video_decoder.rs     # FFmpeg decoder (optional fallback)
+├── mkv.rs               # Matroska demuxer wrapper (local files and HTTP ranges)
+├── mkv_video.rs         # macOS MKV/WebM video through VideoToolbox
+└── rust_audio.rs        # MKV/WebM audio decode and resample
 ```
 
 ### Key Abstractions

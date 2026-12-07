@@ -37,9 +37,6 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { workspace = true, optional = true }
 
-# macOS: FFmpeg is always enabled (for MKV/WebM support)
-# No feature flag needed - just requires one-time setup: ./scripts/setup-macos-ffmpeg.sh
-
 # Windows needs explicit feature flag for native video
 [target.'cfg(target_os = "windows")'.dependencies]
 lumina-video = { path = "../lumina-video", features = ["windows-native-video"] }

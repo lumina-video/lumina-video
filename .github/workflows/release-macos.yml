@@ -56,8 +56,8 @@ jobs:
         with:
           key: macos-release-${{ matrix.arch }}
 
-      - name: Install FFmpeg via Homebrew
-        run: brew install ffmpeg
+      - name: Install nasm for the AV1 decoder
+        run: brew install nasm
 
       - name: Build release binary
         env:
@@ -81,7 +81,7 @@ jobs:
           cp "$BINARY" "${APP_DIR}/Contents/MacOS/lumina-video-demo"
           chmod 755 "${APP_DIR}/Contents/MacOS/lumina-video-demo"
 
-          # Bundle FFmpeg dylibs the binary links against
+          # Bundle any Homebrew dylibs the binary links against
           LIBS_DIR="${APP_DIR}/Contents/Frameworks"
           mkdir -p "$LIBS_DIR"
           for lib in $(otool -L "${APP_DIR}/Contents/MacOS/lumina-video-demo" \

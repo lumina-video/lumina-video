@@ -105,9 +105,6 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 wgpu = { version = "30" }
 # Profiling support
 profiling = { version = "1.0" }
-# FFmpeg for MKV/WebM container support (AVFoundation doesn't support these)
-# Requires one-time setup: ./scripts/setup-macos-ffmpeg.sh
-ffmpeg-next = { workspace = true }
 cpal = { workspace = true }
 opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
@@ -246,8 +243,7 @@ wgpu = { version = "30" }
 # lumina-video uses native hardware decoders and zero-copy GPU rendering by default.
 # No feature flags needed - it "just works" on supported platforms:
 #
-#   - macOS: AVFoundation + VideoToolbox + FFmpeg (MKV/WebM)
-#            Requires one-time setup: ./scripts/setup-macos-ffmpeg.sh
+#   - macOS: AVFoundation + VideoToolbox, with a pure Rust Matroska path for MKV and WebM
 #   - Linux: GStreamer + VA-API → DMABuf → Vulkan → wgpu
 #   - Android: MediaCodec → AHardwareBuffer → Vulkan → wgpu
 #   - Web: HTMLVideoElement → WebGPU
@@ -270,8 +266,7 @@ profiling = ["dep:profiling"]
 vendored-runtime = ["lumina-video-core/vendored-runtime"]
 
 # MoQ: Media over QUIC live streaming transport
-# Feeds encoded media into FFmpeg for decoding, reusing existing frame queue and A/V sync
-# Note: Requires FFmpeg to be available (always included on macOS, requires setup on other platforms)
+# Feeds encoded media into the native decoders, reusing existing frame queue and A/V sync
 # Includes Nostr discovery (NIP-53) for finding live MoQ streams
 moq = ["async-channel", "bytes", "hang", "moq-lite", "moq-native", "nostr-sdk", "quinn"]
 

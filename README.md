@@ -46,18 +46,13 @@ egui::CentralPanel::default().show(ctx, |ui| {
 
 ### macOS
 
-**Prerequisites:** macOS 10.13+, [Rust toolchain](https://rustup.rs/)
+**Prerequisites:** macOS 10.13+, [Rust toolchain](https://rustup.rs/), `nasm` (`brew install nasm`, for the AV1 software decoder)
 
 ```bash
-# One-time setup for MKV/WebM support (FFmpeg)
-./scripts/setup-macos-ffmpeg.sh
-
-# Set SDKROOT and run demo
-export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 cargo run --package lumina-video-demo
 ```
 
-> **Note:** FFmpeg is required on macOS for MKV/WebM container support. MP4 files work without it via VideoToolbox.
+> **Note:** MKV and WebM play through a pure Rust demuxer and VideoToolbox. VP8 in MKV or WebM is not supported on macOS.
 
 <details>
 <summary><b>Linux</b></summary>
@@ -534,9 +529,8 @@ if let Some(duration) = player.duration() {
 ## Building
 
 ```bash
-# macOS (one-time FFmpeg setup, then set SDKROOT for each terminal session)
-./scripts/setup-macos-ffmpeg.sh
-export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+# macOS (needs nasm for the AV1 software decoder)
+brew install nasm
 cargo build
 
 # Linux (install GStreamer dev libs + VA-API for zero-copy)

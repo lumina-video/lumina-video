@@ -51,7 +51,6 @@ wgpu = { version = "30" }
 block2 = { workspace = true }
 dispatch2 = "0.3"
 cpal = { workspace = true }
-ffmpeg-next = { workspace = true }
 objc2-io-surface = { version = "0.3" }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLAllocation", "MTLLibrary", "MTLTypes", "objc2-io-surface"] }
 objc2 = { workspace = true }

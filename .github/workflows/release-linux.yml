@@ -48,9 +48,7 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libasound2-dev libavutil-dev libavformat-dev libavcodec-dev \
-            libavdevice-dev libavfilter-dev libswscale-dev libswresample-dev \
-            libclang-dev
+            libasound2-dev nasm libclang-dev
 
       - name: Build release binary
         run: cargo build --release --locked --package lumina-video-demo

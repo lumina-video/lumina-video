@@ -8,7 +8,7 @@ lumina-video supports three audio playback modes:
 
 1. **Native audio** (MP4, MOV via VideoToolbox/GStreamer/ExoPlayer): The platform decoder handles A/V sync internally with perfect synchronization.
 
-2. **FFmpeg fallback** (MKV, WebM): Separate audio thread with sample-based clock synchronization via cpal.
+2. **Matroska path** (MKV, WebM): Separate audio thread with sample-based clock synchronization via cpal.
 
 3. **MoQ live streaming** (AAC/Opus over QUIC): Wall-clock pacing with proportional drift correction and stall-on-underrun.
 
@@ -23,13 +23,13 @@ For natively-supported formats (MP4, MOV, HLS), the platform decoder handles bot
 
 **No drift measurement** — sync is handled internally by the platform.
 
-## FFmpeg Fallback (MKV/WebM)
+## Matroska Path (MKV/WebM)
 
-For containers not supported natively, FFmpeg decodes video while a separate audio thread handles playback via cpal. This requires explicit synchronization.
+For containers AVFoundation cannot open, a pure Rust demuxer feeds VideoToolbox while a separate audio thread handles playback via cpal. This requires explicit synchronization.
 
 ### Audio Pipeline
 
-FFmpeg decodes audio → samples written to a lock-free SPSC ring buffer → cpal output stream callback reads samples for playback. The ring buffer (`audio_ring_buffer.rs`) uses atomic operations for zero-lock producer/consumer coordination.
+Rust decoders (Opus, Vorbis, AAC, FLAC, MP3) decode audio → samples written to a lock-free SPSC ring buffer → cpal output stream callback reads samples for playback. The ring buffer (`audio_ring_buffer.rs`) uses atomic operations for zero-lock producer/consumer coordination.
 
 ### Measured Performance (MKV on macOS)
 
@@ -46,7 +46,7 @@ FFmpeg decodes audio → samples written to a lock-free SPSC ring buffer → cpa
 
 ### Implementation Details
 
-The FFmpeg fallback uses a **callback-based audio clock** for synchronization:
+The Matroska path uses a **callback-based audio clock** for synchronization:
 
 - **Sample counting**: Audio samples counted as consumed by the cpal callback, batched every 256 samples to minimize atomic operations
 - **Shared playback epoch**: Video and audio clocks synchronize when the first video frame is displayed
@@ -185,10 +185,10 @@ Run the sync baseline tool to measure A/V sync on your system:
 
 ```bash
 # Default: 30 seconds with remote test video
-cargo run -p lumina-video --example sync_baseline --features "ffmpeg,macos-native-video"
+cargo run -p lumina-video --example sync_baseline --features "macos-native-video"
 
 # Local file with custom duration
-cargo run -p lumina-video --example sync_baseline --features "ffmpeg,macos-native-video" -- /path/to/video.mp4 60
+cargo run -p lumina-video --example sync_baseline --features "macos-native-video" -- /path/to/video.mp4 60
 ```
 
 ## Further Reading

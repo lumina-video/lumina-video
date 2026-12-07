@@ -37,9 +37,7 @@ jobs:
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libasound2-dev libavutil-dev libavformat-dev libavcodec-dev \
-            libavdevice-dev libavfilter-dev libswscale-dev libswresample-dev \
-            libclang-dev
+            libasound2-dev nasm libclang-dev
       # Exclude lumina-video-android from non-Android builds (ndk-sys only compiles for Android)
       - run: cargo clippy --package lumina-video --package lumina-video-demo --all-targets -- -D warnings
 
@@ -57,9 +55,7 @@ jobs:
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            libasound2-dev libavutil-dev libavformat-dev libavcodec-dev \
-            libavdevice-dev libavfilter-dev libswscale-dev libswresample-dev \
-            libclang-dev
+            libasound2-dev nasm libclang-dev
       # Exclude lumina-video-android from non-Android builds
       - name: Build
         run: cargo build --package lumina-video --package lumina-video-demo --verbose
@@ -72,22 +68,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install FFmpeg and pkg-config
-        run: brew install ffmpeg pkg-config
-      - name: Get FFmpeg version for cache key
-        id: ffmpeg-version
-        # jq is pre-installed on GitHub macOS runners
-        run: echo "version=$(brew info ffmpeg --json | jq -r '.[0].versions.stable')" >> $GITHUB_OUTPUT
+      - name: Install nasm for the AV1 decoder
+        run: brew install nasm
       - uses: Swatinem/rust-cache@v2
-        with:
-          # Include FFmpeg version in cache key to avoid stale library paths
-          key: macos-ffmpeg-${{ steps.ffmpeg-version.outputs.version }}
-      - name: Set FFmpeg library paths
-        run: |
-          FFMPEG_PREFIX=$(brew --prefix ffmpeg)
-          echo "PKG_CONFIG_PATH=${FFMPEG_PREFIX}/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=${FFMPEG_PREFIX}/lib:$LIBRARY_PATH" >> $GITHUB_ENV
-          echo "DYLD_LIBRARY_PATH=${FFMPEG_PREFIX}/lib:$DYLD_LIBRARY_PATH" >> $GITHUB_ENV
       # Exclude lumina-video-android from non-Android builds
       - name: Build
         run: cargo build --package lumina-video --package lumina-video-demo --verbose
@@ -100,8 +83,6 @@ jobs:
     # Windows support is in progress - disabled until other platforms are stable
     if: false
     continue-on-error: true
-    env:
-      VCPKGRS_DYNAMIC: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -110,10 +91,6 @@ jobs:
         run: choco install llvm -y
       - name: Set LIBCLANG_PATH
         run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
-      - name: Install FFmpeg via vcpkg
-        run: |
-          vcpkg install ffmpeg:x64-windows
-          echo "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
       # Exclude lumina-video-android from non-Android builds
       - name: Build
         run: cargo build --package lumina-video --package lumina-video-demo --verbose
@@ -160,9 +137,7 @@ jobs:
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            libasound2-dev libavutil-dev libavformat-dev libavcodec-dev \
-            libavdevice-dev libavfilter-dev libswscale-dev libswresample-dev \
-            libclang-dev
+            libasound2-dev nasm libclang-dev
       - run: cargo clippy -p lumina-video --features moq --all-targets -- -D warnings
       - run: cargo test -p lumina-video --features moq
       - run: cargo test -p lumina-video-core
@@ -186,16 +161,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
-      - name: Install FFmpeg and pkg-config
-        run: brew install ffmpeg pkg-config
+      - name: Install nasm for the AV1 decoder
+        run: brew install nasm
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-extra
-      - name: Set FFmpeg library paths
-        run: |
-          FFMPEG_PREFIX=$(brew --prefix ffmpeg)
-          echo "PKG_CONFIG_PATH=${FFMPEG_PREFIX}/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=${FFMPEG_PREFIX}/lib:$LIBRARY_PATH" >> $GITHUB_ENV
       - run: cargo check -p lumina-video-ios --target aarch64-apple-ios-sim
       - run: cargo check -p lumina-video --features moq
 

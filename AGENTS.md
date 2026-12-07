@@ -19,7 +19,6 @@ For platform-specific changes, also verify relevant features:
 cargo check --features macos-native-video
 cargo check --features linux-gstreamer-video
 cargo check --features windows-native-video
-cargo check --features ffmpeg
 cargo check --features moq
 ```
 
@@ -52,5 +51,4 @@ cargo check --features moq
 | `macos-native-video` | macOS | AVFoundation + VideoToolbox |
 | `linux-gstreamer-video` | Linux | GStreamer + VA-API |
 | `windows-native-video` | Windows | Media Foundation + DXVA2 |
-| `ffmpeg` | All | FFmpeg fallback |
 | `moq` | All | MoQ live streaming |
