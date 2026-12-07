@@ -105,6 +105,10 @@ pub fn pcm_channel_layout(channels: usize) -> Option<symphonia_core::audio::Chan
 pub fn downmix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     const CENTRE: f32 = std::f32::consts::FRAC_1_SQRT_2;
     let ch = channels.max(1);
+    if ch == 2 {
+        out.extend_from_slice(interleaved);
+        return;
+    }
     out.reserve(interleaved.len() / ch * 2);
     for frame in interleaved.chunks_exact(ch) {
         let (left, right) = match ch {
