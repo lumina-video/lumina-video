@@ -351,15 +351,11 @@ static AUDIO_SINK_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex:
 static SINK_CHANNEL_LIMIT: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 
 pub fn set_audio_sink_channel_limit(limit: Option<u32>) {
-    *SINK_CHANNEL_LIMIT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = limit;
+    *SINK_CHANNEL_LIMIT.lock().unwrap_or_else(|e| e.into_inner()) = limit;
 }
 
 fn sink_channel_limit() -> Option<u32> {
-    *SINK_CHANNEL_LIMIT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    *SINK_CHANNEL_LIMIT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn probe_sink_caps(sink: &gst::Element) -> crate::audio_policy::SinkCaps {
@@ -1162,7 +1158,10 @@ impl ZeroCopyGStreamerDecoder {
             .property(
                 "caps",
                 gst::Caps::builder("audio/x-raw")
-                    .field("channels", gst::IntRange::new(1i32, caps.max_channels as i32))
+                    .field(
+                        "channels",
+                        gst::IntRange::new(1i32, caps.max_channels as i32),
+                    )
                     .build(),
             )
             .build()
@@ -1186,8 +1185,9 @@ impl ZeroCopyGStreamerDecoder {
                 gst::PadProbeReturn::Ok
             });
         }
-        let ghost = gst::GhostPad::with_target(&pad)
-            .map_err(|e| VideoError::DecoderInit(format!("Failed to create sink ghost pad: {e}")))?;
+        let ghost = gst::GhostPad::with_target(&pad).map_err(|e| {
+            VideoError::DecoderInit(format!("Failed to create sink ghost pad: {e}"))
+        })?;
         bin.add_pad(&ghost)
             .map_err(|e| VideoError::DecoderInit(format!("Failed to add sink ghost pad: {e}")))?;
         Ok(bin.upcast())

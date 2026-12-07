@@ -2326,8 +2326,8 @@ impl FrameScheduler {
                             );
                             self.current_position = frame.pts;
                             let frame = Arc::new(frame);
-            self.current_frame = Some(frame.clone());
-            self.frame_serial += 1;
+                            self.current_frame = Some(frame.clone());
+                            self.frame_serial += 1;
                             self.playback_start_time = Some(std::time::Instant::now());
                             self.playback_start_position = frame.pts;
                             self.advance_frame_pacing();
@@ -2354,8 +2354,8 @@ impl FrameScheduler {
                         if let Some(frame) = queue.pop() {
                             self.current_position = frame.pts;
                             let frame = Arc::new(frame);
-            self.current_frame = Some(frame.clone());
-            self.frame_serial += 1;
+                            self.current_frame = Some(frame.clone());
+                            self.frame_serial += 1;
                             self.playback_start_time = Some(std::time::Instant::now());
                             self.playback_start_position = frame.pts;
                             self.advance_frame_pacing();
