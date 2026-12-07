@@ -14,6 +14,7 @@ pub struct AudioTrack {
     pub sample_rate: Option<u32>,
     pub bitrate: Option<u32>,
     pub default: bool,
+    pub unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

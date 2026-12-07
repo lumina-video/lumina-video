@@ -18,6 +18,7 @@
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod audio;
+pub mod audio_policy;
 pub mod media_info;
 pub mod subtitles;
 pub mod video;

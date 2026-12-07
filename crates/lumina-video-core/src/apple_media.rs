@@ -381,6 +381,7 @@ impl AppleMediaTracker {
                         .as_ref()
                         .map(|o| o.isEqual(Some(option)))
                         .unwrap_or(i == 0),
+                    unavailable: None,
                 }
             })
             .collect()
