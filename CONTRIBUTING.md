@@ -31,15 +31,15 @@ Be respectful and constructive. We're all here to build great software.
    sudo add-apt-repository ppa:savoury1/multimedia
    sudo apt update
 
-   # Ubuntu/Debian - development libraries
-   sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+   # Ubuntu/Debian - development libraries (nasm builds the AV1 software decoder)
+   sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev nasm
 
    # Ubuntu/Debian - runtime plugins (needed for playback)
    sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
                     gstreamer1.0-libav
 
-   # Fedora - development libraries
-   sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel
+   # Fedora - development libraries (nasm builds the AV1 software decoder)
+   sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel nasm
 
    # Fedora - runtime plugins (enable RPM Fusion for patent-encumbered codecs)
    sudo dnf install gstreamer1-plugins-good gstreamer1-plugins-bad-free \

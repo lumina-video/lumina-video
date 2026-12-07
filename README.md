@@ -332,12 +332,9 @@ player.dispose();
 <details>
 <summary><b>Windows</b></summary>
 
-**Prerequisites:** Windows 10+, [Rust toolchain](https://rustup.rs/), LLVM (for FFmpeg audio)
+**Prerequisites:** Windows 10+, [Rust toolchain](https://rustup.rs/)
 
 ```bash
-# Install LLVM for FFmpeg compilation
-choco install llvm
-
 # Run demo with native video feature
 cargo run --package lumina-video-demo --features windows-native-video
 ```
@@ -350,7 +347,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 - **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation, GStreamer)
 - **Zero-copy GPU rendering** where supported — frames go directly from decoder to GPU texture
-- **Minimal dependencies** — Linux/Android/Web need no FFmpeg; macOS uses FFmpeg for MKV/WebM containers
+- **Minimal dependencies** — no FFmpeg on any platform; macOS reads MKV and WebM with a pure Rust demuxer
 - **Subtitles** — SRT and WebVTT with customizable styling
 - **HLS streaming** with adaptive bitrate
 - **A/V sync** — callback-based audio clock with proportional drift correction
@@ -360,7 +357,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 | Platform | Decoder | Zero-Copy | Status |
 |----------|---------|-----------|--------|
-| macOS | VideoToolbox + FFmpeg | Yes (IOSurface) | **Tested** |
+| macOS | VideoToolbox + Rust MKV/WebM | Yes (IOSurface) | **Tested** |
 | iOS | VideoToolbox (AVPlayer) | Yes (IOSurface → Metal) | **Tested** |
 | Linux | GStreamer + VA-API | Yes (DMABuf) | **Tested** |
 | Android | ExoPlayer | 1 GPU hop* | **Tested** |
@@ -388,7 +385,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 | Platform | What's Included | Feature Flag |
 |----------|-----------------|--------------|
-| macOS | VideoToolbox + FFmpeg (MKV/WebM) | None (always-on) |
+| macOS | VideoToolbox + pure Rust MKV/WebM | None (always-on) |
 | iOS | VideoToolbox (AVPlayer) + Metal | None (always-on) |
 | Linux | GStreamer + Vulkan DMABuf | None (always-on) |
 | Android | MediaCodec + Vulkan AHardwareBuffer | None (always-on) |
@@ -533,11 +530,12 @@ if let Some(duration) = player.duration() {
 brew install nasm
 cargo build
 
-# Linux (install GStreamer dev libs + VA-API for zero-copy)
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-vaapi
+# Linux (install GStreamer dev libs + VA-API for zero-copy, and nasm for the AV1 software decoder)
+sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-vaapi nasm
 cargo build
 
-# Linux (alternative: vendored GStreamer, no system deps)
+# Linux (alternative: vendored GStreamer, no GStreamer packages, still needs nasm)
+sudo apt install nasm
 cargo build --features vendored-runtime
 
 # Windows (native video is opt-in)
@@ -555,7 +553,7 @@ lumina-video                            GPU backend: wgpu (Vulkan, Metal, DX12, 
 ├── zero_copy.rs       # Platform zero-copy: IOSurface, DMA-BUF, D3D11→D3D12, AHB
 ├── frame_queue.rs     # Frame buffer + A/V sync (drift correction, stall-on-underrun)
 ├── audio.rs           # Audio playback via cpal, lock-free ring buffer
-├── audio_ring_buffer.rs # Lock-free SPSC ring buffer (MoQ live + FFmpeg VOD)
+├── audio_ring_buffer.rs # Lock-free SPSC ring buffer (MoQ live + Rust MKV/WebM audio)
 ├── sync_metrics.rs    # A/V drift tracking and quality metrics
 ├── moq_audio.rs       # MoQ audio pipeline (AAC/Opus decode → ring buffer)
 ├── moq_decoder.rs     # MoQ video decode + shared state (VTDecoder, MediaCodec)
@@ -598,7 +596,7 @@ packages/lumina_video_flutter/  # Flutter plugin
 | **HW Decode** | Yes (native) | Web only | No | No |
 | **Rendering** | Zero-copy GPU | CPU decode, GPU convert | CPU upload | CPU upload |
 | **iOS/Android/Web** | Yes / Yes / Yes | No / No / Yes | No | No |
-| **External deps** | macOS: FFmpeg; others: none | FFmpeg | FFmpeg+SDL2 | FFmpeg |
+| **External deps** | macOS and Linux build: nasm; others: none | FFmpeg | FFmpeg+SDL2 | FFmpeg |
 | **License** | MIT/Apache-2.0 | MIT/Apache | MIT | MIT |
 
 **lumina-video**: Hardware-accelerated decoding + zero-copy GPU rendering. iOS, Android, Web, and desktop (macOS/Linux tested; Windows WIP).
