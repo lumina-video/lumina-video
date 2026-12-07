@@ -64,6 +64,12 @@ The shortest path on the others is the same shape: hwmedia gives a `Native` fram
 
 Linux without GStreamer: `default-features = false, features = ["hwmedia"]`. `cargo tree` for that build lists no `gstreamer` or `ffmpeg` crate, and `CorePlayer::init_decoder` opens `HwmediaDecoder` (test `core_player_plays_the_file_through_hwmedia_without_gstreamer`, NVDEC on GPU1). With both off, opening a video fails with a message naming the two features.
 
+## Web (wasm32)
+
+`hwmedia` builds for `wasm32-unknown-unknown`: `HwmediaDecoder` and the Matroska demux compile there, the native only HTTP range reader does not, and clocks come from `web-time`. The browser has no blocking: the file is fetched by the caller and handed over with `HwmediaDecoder::open_bytes_with(bytes, &backend, HwmediaOptions)`, where `backend` is `hwmedia_web::shared_backend()` after `.probe().await`. `decode_next` returns `Ok(None)` when WebCodecs has no frame yet, so the caller polls it from its own async loop and yields to the event loop between polls. Frames come out as RGBA (`PixelFormat::Rgba`), which is the only conversion WebCodecs offers, so no NV12 is produced on the web. `allow_not_hardware` is an option because a browser may report its decoder as not hardware, and hwmedia then refuses it unless the caller accepts that.
+
+Test: `crates/lumina-video-core/tests/hwmedia_web.rs` decodes the H.264 counter fixture in headless Chrome 157 on the real WebCodecs backend. All 30 frame numbers come back in order from the RGBA pixels. Run it with `wasm-bindgen-test-runner` at the locked wasm-bindgen version and a matching chromedriver (hwmedia's `scripts/web-test.sh` shows the setup). That headless Chrome decoded H.264 without hardware, so the run used `allow_not_hardware`; hardware decode in a browser is unverified. HEVC in the browser is unverified. HTTP range reads and seeking in the browser are not done (the file is read whole), and the egui web player does not use this route yet.
+
 Not yet replaced by hwmedia: macOS AVFoundation and FFmpeg, Android ExoPlayer, Windows Media Foundation (`windows-native-video`), the audio paths (cpal, symphonia, opus, FFmpeg audio), HLS and MP4 demux, subtitles and track selection. `CorePlayer` selects `HwmediaDecoder` only on Linux builds without `gstreamer`. The other platforms keep their current decoders until the follow up issues land.
 
 ## Measurements

@@ -49,9 +49,7 @@ async fn browser_webcodecs_decodes_the_counter_stream_through_hwmedia_decoder() 
                 idle = 0;
                 assert!(last_pts.is_none_or(|p| frame.pts > p), "pts must increase");
                 last_pts = Some(frame.pts);
-                let DecodedFrame::Cpu(cpu) = &frame.frame else {
-                    panic!("expected a CPU frame");
-                };
+                let DecodedFrame::Cpu(cpu) = &frame.frame;
                 assert_eq!((cpu.width, cpu.height), (W, H));
                 assert_eq!(cpu.format, PixelFormat::Rgba);
                 seen.push(counter(&cpu.planes[0].data, cpu.planes[0].stride));

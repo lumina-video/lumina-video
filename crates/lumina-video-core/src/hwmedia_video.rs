@@ -19,7 +19,9 @@ use crate::video::{
 
 const HEVC_ID: &str = "V_MPEGH/ISO/HEVC";
 const AVC_ID: &str = "V_MPEG4/ISO/AVC";
+#[cfg(not(target_arch = "wasm32"))]
 const POLL_IDLE: Duration = Duration::from_micros(200);
+#[cfg(not(target_arch = "wasm32"))]
 const STALL_LIMIT: Duration = Duration::from_secs(5);
 #[cfg(target_arch = "wasm32")]
 const OUTPUT_FORMAT: HwFormat = HwFormat::Rgba8;
