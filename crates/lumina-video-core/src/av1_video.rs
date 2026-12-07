@@ -160,12 +160,22 @@ impl Av1Decoder {
     fn convert(&self, picture: &Dav1dPicture) -> Result<VideoFrame, VideoError> {
         let w = picture.p.w as usize;
         let h = picture.p.h as usize;
-        if picture.p.layout != DAV1D_PIXEL_LAYOUT_I420 || picture.p.bpc != 8 {
+        if picture.p.layout != DAV1D_PIXEL_LAYOUT_I420 {
             return Err(VideoError::UnsupportedFormat(format!(
-                "AV1 layout or bit depth not supported: {} bit",
-                picture.p.bpc
+                "AV1 chroma layout {:?} is not supported, only 4:2:0",
+                picture.p.layout
             )));
         }
+        let bytes_per_sample = match picture.p.bpc {
+            8 => 1,
+            10 | 12 => 2,
+            other => {
+                return Err(VideoError::UnsupportedFormat(format!(
+                    "AV1 bit depth {other} is not supported"
+                )))
+            }
+        };
+        let shift = picture.p.bpc.saturating_sub(8) as u32;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
         let mut planes = Vec::with_capacity(3);
@@ -176,9 +186,20 @@ impl Av1Decoder {
             let stride = picture.stride[usize::from(i > 0)];
             let mut data = Vec::with_capacity(pw * ph);
             for row in 0..ph {
-                let line =
-                    unsafe { std::slice::from_raw_parts(src.offset(row as isize * stride), pw) };
-                data.extend_from_slice(line);
+                let line = unsafe {
+                    std::slice::from_raw_parts(
+                        src.offset(row as isize * stride),
+                        pw * bytes_per_sample,
+                    )
+                };
+                if bytes_per_sample == 1 {
+                    data.extend_from_slice(line);
+                } else {
+                    data.extend(
+                        line.chunks_exact(2)
+                            .map(|s| (u16::from_le_bytes([s[0], s[1]]) >> shift) as u8),
+                    );
+                }
             }
             planes.push(Plane { data, stride: pw });
         }

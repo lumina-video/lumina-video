@@ -79,6 +79,43 @@ fn unsupported_error_names_the_codec() {
 const SVT_AV1: &[&str] = &["-c:v", "libsvtav1", "-preset", "12", "-crf", "40"];
 
 #[test]
+fn ten_bit_av1_decodes_to_the_matching_eight_bit_levels() {
+    let dir = common::scratch_dir("matroska-av1-10bit");
+    let Some(path) = common::ffmpeg_fixture(
+        &dir,
+        "ten.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x808080:s=320x240:r=25:d=1",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "12",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p10le",
+        ],
+    ) else {
+        return;
+    };
+    let mut decoder = Av1Decoder::new(path.to_str().unwrap()).unwrap();
+    let frame = decoder.decode_next().unwrap().unwrap();
+    let lumina_video_core::video::DecodedFrame::Cpu(cpu) = &frame.frame else {
+        panic!("expected a CPU frame");
+    };
+    let luma = &cpu.planes[0].data;
+    assert_eq!(luma.len(), 320 * 240);
+    let mean = luma.iter().map(|v| *v as u32).sum::<u32>() / luma.len() as u32;
+    assert!(
+        (100..140).contains(&mean),
+        "a mid grey 10 bit frame came out as level {mean}"
+    );
+}
+
+#[test]
 fn av1_in_mkv_decodes_every_frame_in_order() {
     let Some(path) = build("av1.mkv", SVT_AV1) else {
         return;
