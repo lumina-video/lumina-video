@@ -1438,6 +1438,11 @@ impl ZeroCopyGStreamerDecoder {
         &self.metrics
     }
 
+    pub fn set_unsynced(&self) {
+        self.appsink.set_sync(false);
+        self.appsink.set_drop(false);
+    }
+
     /// Extracts codec name from pipeline elements or tags.
     ///
     /// Searches for video decoder elements and extracts codec info from:
