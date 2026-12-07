@@ -39,11 +39,9 @@ fn counter_from_luma(luma: impl Fn(u32, u32) -> u8) -> usize {
 
 fn hardware_h264_hevc() -> bool {
     let caps = hwmedia::default_backend().capabilities();
-    [Codec::H264, Codec::Hevc].iter().all(|codec| {
-        !caps
-            .find(Media::Video, Direction::Decode, codec)
-            .is_empty()
-    })
+    [Codec::H264, Codec::Hevc]
+        .iter()
+        .all(|codec| !caps.find(Media::Video, Direction::Decode, codec).is_empty())
 }
 
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -139,8 +137,7 @@ fn render(
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
     rx.recv().expect("map").expect("map ok");
-    let data = slice.get_mapped_range().expect("mapped").to_vec();
-    data
+    slice.get_mapped_range().expect("mapped").to_vec()
 }
 
 #[test]
@@ -198,10 +195,16 @@ fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
             assert_eq!((cpu.width, cpu.height), (W, H));
             let (y, uv) = (&cpu.planes[0], &cpu.planes[1]);
             for row in 0..H as usize {
-                fnv(&mut hash, &y.data[row * y.stride..row * y.stride + W as usize]);
+                fnv(
+                    &mut hash,
+                    &y.data[row * y.stride..row * y.stride + W as usize],
+                );
             }
             for row in 0..H as usize / 2 {
-                fnv(&mut hash, &uv.data[row * uv.stride..row * uv.stride + W as usize]);
+                fnv(
+                    &mut hash,
+                    &uv.data[row * uv.stride..row * uv.stride + W as usize],
+                );
             }
             seen.push(counter_from_luma(|x, yy| {
                 y.data[yy as usize * y.stride + x as usize]
@@ -211,15 +214,23 @@ fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
                     .import_frame(device, queue, &frame.frame, None)
                     .expect("import");
                 let px = render(device, queue, r, &tex);
-                rendered.push(counter_from_luma(|x, yy| {
-                    px[((yy * W + x) * 4) as usize]
-                }));
+                rendered.push(counter_from_luma(|x, yy| px[((yy * W + x) * 4) as usize]));
             }
         }
-        assert_eq!(seen, (0..FRAMES).collect::<Vec<_>>(), "{name} decoded counter");
-        assert_eq!(hash, want_hash, "{name} NV12 checksum against the ffmpeg reference");
+        assert_eq!(
+            seen,
+            (0..FRAMES).collect::<Vec<_>>(),
+            "{name} decoded counter"
+        );
+        assert_eq!(
+            hash, want_hash,
+            "{name} NV12 checksum against the ffmpeg reference"
+        );
         if lavapipe.is_some() {
-            assert_eq!(rendered, seen, "{name} counter read back from lavapipe pixels");
+            assert_eq!(
+                rendered, seen,
+                "{name} counter read back from lavapipe pixels"
+            );
         }
     }
 }

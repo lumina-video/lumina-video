@@ -35,7 +35,11 @@ fn gpu_device() -> (wgpu::Device, wgpu::Queue, String) {
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
     let adapter = adapters
         .into_iter()
-        .find(|a| a.get_info().device_pci_bus_id.eq_ignore_ascii_case(GPU1_BUS))
+        .find(|a| {
+            a.get_info()
+                .device_pci_bus_id
+                .eq_ignore_ascii_case(GPU1_BUS)
+        })
         .expect("GPU1 adapter");
     let name = adapter.get_info().name;
     let (device, queue) =
