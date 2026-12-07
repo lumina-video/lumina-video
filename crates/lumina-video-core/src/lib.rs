@@ -15,6 +15,8 @@
 
 // === Universal modules (compile on all targets including wasm32) ===
 
+#[cfg(any(target_os = "android", test))]
+pub mod android_media;
 pub mod audio;
 pub mod media_info;
 pub mod subtitles;
@@ -80,6 +82,8 @@ pub mod ndk_image_reader;
 
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub mod windows_audio;
+#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+pub mod windows_media;
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub mod windows_video;
 

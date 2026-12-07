@@ -271,11 +271,19 @@ impl CorePlayer {
                 }
             };
 
+            #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+            let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
+                use crate::windows_video::WindowsVideoDecoder;
+                WindowsVideoDecoder::open(&url)
+                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+            };
+
             #[cfg(not(any(
                 target_os = "android",
                 target_os = "ios",
                 target_os = "linux",
                 target_os = "macos",
+                all(target_os = "windows", feature = "windows-native-video"),
             )))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 let _ = &url;
@@ -407,7 +415,8 @@ impl CorePlayer {
                 target_os = "android",
                 target_os = "ios",
                 target_os = "linux",
-                target_os = "macos"
+                target_os = "macos",
+                target_os = "windows"
             ))]
             thread.set_muted(self.audio_handle.is_muted());
             thread.play();
@@ -429,7 +438,8 @@ impl CorePlayer {
                 target_os = "android",
                 target_os = "ios",
                 target_os = "linux",
-                target_os = "macos"
+                target_os = "macos",
+                target_os = "windows"
             ))]
             thread.set_muted(muted);
             thread.play();
@@ -731,7 +741,8 @@ impl CorePlayer {
             target_os = "android",
             target_os = "ios",
             target_os = "linux",
-            target_os = "macos"
+            target_os = "macos",
+            target_os = "windows"
         ))]
         if let Some(ref thread) = self.decode_thread {
             thread.set_muted(muted);
@@ -797,7 +808,8 @@ impl CorePlayer {
             target_os = "android",
             target_os = "ios",
             target_os = "linux",
-            target_os = "macos"
+            target_os = "macos",
+            target_os = "windows"
         ))]
         if let Some(ref decode_thread) = self.decode_thread {
             decode_thread.set_volume(volume as f32 / 100.0);

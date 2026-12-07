@@ -32,8 +32,17 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Metadata
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
+import androidx.media3.common.text.CueGroup
+import androidx.media3.extractor.metadata.id3.ChapterFrame
+import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import java.util.concurrent.CountDownLatch
@@ -98,6 +107,14 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private var nextImageId = 1L
     private var lastImageTimestampNs = Long.MIN_VALUE
     private var imageTimestampRegressions = 0
+
+    private var audioRefs: List<Pair<Tracks.Group, Int>> = emptyList()
+    private var textRefs: List<Pair<Tracks.Group, Int>> = emptyList()
+    @Volatile private var selectedTextId: String? = null
+    private val chapters = ArrayList<ChapterFrame>()
+    private var trackGeneration = 0L
+    var staleSelections = 0
+        private set
 
     // Player listener for cleanup on release
     private var playerListener: Player.Listener? = null
@@ -225,6 +242,33 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                 }
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                publishMediaInfo(tracks)
+            }
+
+            override fun onMetadata(metadata: Metadata) {
+                if (collectChapters(metadata)) {
+                    publishMediaInfo(exoPlayer.currentTracks)
+                }
+            }
+
+            override fun onTrackSelectionParametersChanged(parameters: TrackSelectionParameters) {
+                publishMediaInfo(exoPlayer.currentTracks)
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                if (nativeHandle != 0L) {
+                    nativeOnSpeedChanged(nativeHandle, playbackParameters.speed)
+                }
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                if (nativeHandle == 0L) return
+                val stream = selectedTextId ?: return
+                val text = cueGroup.cues.mapNotNull { it.text?.toString() }.joinToString("\n")
+                nativeOnCues(nativeHandle, stream, cueGroup.presentationTimeUs / 1000, text)
+            }
+
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 Log.e(TAG, "ExoPlayer error: ${error.message}", error)
                 if (nativeHandle != 0L) {
@@ -259,6 +303,10 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                 return@post
             }
             Log.d(TAG, "play($url)")
+            chapters.clear()
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
             val mediaItem = MediaItem.fromUri(url)
             p.setMediaItem(mediaItem)
             p.prepare()
@@ -314,6 +362,168 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                 }
             }
         }
+    }
+
+    fun setSpeed(speed: Float) {
+        handler?.post { player?.playbackParameters = PlaybackParameters(speed) }
+    }
+
+    fun selectAudioTrack(index: Int, generation: Long) {
+        handler?.post {
+            if (generation != trackGeneration) {
+                Log.e(TAG, "selectAudioTrack($index): stale track list, generation $generation but current is $trackGeneration")
+                staleSelections++
+                return@post
+            }
+            val ref = audioRefs.getOrNull(index)
+            val p = player
+            if (ref == null || p == null) {
+                Log.w(TAG, "selectAudioTrack($index): no such track")
+                return@post
+            }
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(ref.first.mediaTrackGroup, listOf(ref.second)))
+                .build()
+        }
+    }
+
+    fun selectSubtitleTrack(index: Int, generation: Long) {
+        handler?.post {
+            if (generation != trackGeneration) {
+                Log.e(TAG, "selectSubtitleTrack($index): stale track list, generation $generation but current is $trackGeneration")
+                staleSelections++
+                return@post
+            }
+            val p = player ?: return@post
+            val builder = p.trackSelectionParameters.buildUpon()
+            if (index < 0) {
+                builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            } else {
+                val ref = textRefs.getOrNull(index)
+                if (ref == null) {
+                    Log.w(TAG, "selectSubtitleTrack($index): no such track")
+                    return@post
+                }
+                builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(ref.first.mediaTrackGroup, listOf(ref.second)))
+            }
+            p.trackSelectionParameters = builder.build()
+        }
+    }
+
+    fun selectVariant(bitrate: Int, width: Int, height: Int) {
+        handler?.post {
+            val p = player ?: return@post
+            val builder = p.trackSelectionParameters.buildUpon()
+            if (bitrate <= 0) {
+                builder.setMaxVideoBitrate(Int.MAX_VALUE)
+                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+            } else {
+                builder.setMaxVideoBitrate(bitrate)
+                    .setMaxVideoSize(
+                        if (width > 0) width else Int.MAX_VALUE,
+                        if (height > 0) height else Int.MAX_VALUE
+                    )
+            }
+            p.trackSelectionParameters = builder.build()
+        }
+    }
+
+    private fun escapeField(value: String?): String {
+        if (value == null) return ""
+        return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "")
+    }
+
+    private fun collectChapters(metadata: Metadata): Boolean {
+        var added = false
+        for (i in 0 until metadata.length()) {
+            val entry = metadata.get(i)
+            if (entry is ChapterFrame && chapters.none { it.chapterId == entry.chapterId }) {
+                chapters.add(entry)
+                added = true
+            }
+        }
+        return added
+    }
+
+    private fun chapterTitle(frame: ChapterFrame): String? {
+        for (i in 0 until frame.subFrameCount) {
+            val sub = frame.getSubFrame(i)
+            if (sub is TextInformationFrame && sub.id == "TIT2") {
+                return sub.values.firstOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun publishMediaInfo(tracks: Tracks) {
+        if (nativeHandle == 0L || isReleased.get()) return
+        val audio = ArrayList<Pair<Tracks.Group, Int>>()
+        val text = ArrayList<Pair<Tracks.Group, Int>>()
+        val sb = StringBuilder()
+        var variantGroup: Tracks.Group? = null
+        var selectedText: String? = null
+        for ((gi, group) in tracks.groups.withIndex()) {
+            for (ti in 0 until group.length) {
+                val f = group.getTrackFormat(ti)
+                f.metadata?.let { collectChapters(it) }
+                val id = "$gi:$ti"
+                val selected = if (group.isTrackSelected(ti)) "1" else "0"
+                val default = if (f.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0) "1" else "0"
+                when (group.type) {
+                    C.TRACK_TYPE_AUDIO -> {
+                        sb.append("A\t${audio.size}\t$id\t${escapeField(f.language)}\t${escapeField(f.label)}\t")
+                            .append("${escapeField(f.codecs ?: f.sampleMimeType)}\t")
+                            .append("${if (f.channelCount > 0) f.channelCount else ""}\t")
+                            .append("${if (f.sampleRate > 0) f.sampleRate else ""}\t")
+                            .append("${if (f.bitrate > 0) f.bitrate else ""}\t$default\t$selected\n")
+                        audio.add(Pair(group, ti))
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        val mime = f.sampleMimeType ?: ""
+                        val bitmap = mime == "application/pgs" || mime == "application/dvbsubs" ||
+                            mime == "application/vobsub" || mime == "application/x-quicktime-tx3g-bitmap"
+                        val forced = if (f.selectionFlags and C.SELECTION_FLAG_FORCED != 0) "1" else "0"
+                        val sdh = if (f.roleFlags and (C.ROLE_FLAG_CAPTION or C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND) != 0) "1" else "0"
+                        sb.append("S\t${text.size}\t$id\t${escapeField(f.language)}\t${escapeField(f.label)}\t")
+                            .append("${escapeField(mime)}\t${if (bitmap) "1" else "0"}\t$forced\t$sdh\t$default\t$selected\n")
+                        if (group.isTrackSelected(ti)) {
+                            selectedText = id
+                        }
+                        text.add(Pair(group, ti))
+                    }
+                }
+            }
+            if (group.type == C.TRACK_TYPE_VIDEO && group.length > 1 && variantGroup == null) {
+                variantGroup = group
+            }
+        }
+        audioRefs = audio
+        textRefs = text
+        selectedTextId = selectedText
+        variantGroup?.let { group ->
+            for (ti in 0 until group.length) {
+                val f = group.getTrackFormat(ti)
+                val bitrate = if (f.bitrate > 0) f.bitrate else f.averageBitrate
+                sb.append("V\t$bitrate\t${maxOf(f.width, 0)}\t${maxOf(f.height, 0)}\t${escapeField(f.codecs)}\n")
+            }
+        }
+        for (c in chapters.sortedBy { it.startTimeMs }) {
+            sb.append("C\t${c.startTimeMs}\t${c.endTimeMs}\t${escapeField(chapterTitle(c))}\n")
+        }
+        val params = player?.trackSelectionParameters
+        val maxBitrate = params?.maxVideoBitrate ?: Int.MAX_VALUE
+        val maxWidth = params?.maxVideoWidth ?: Int.MAX_VALUE
+        val maxHeight = params?.maxVideoHeight ?: Int.MAX_VALUE
+        if (maxBitrate == Int.MAX_VALUE) {
+            sb.append("X\t\n")
+        } else {
+            sb.append("X\t$maxBitrate\t${if (maxWidth == Int.MAX_VALUE) 0 else maxWidth}\t${if (maxHeight == Int.MAX_VALUE) 0 else maxHeight}\n")
+        }
+        trackGeneration += 1
+        sb.append("G\t$trackGeneration\n")
+        nativeOnMediaInfo(nativeHandle, sb.toString())
     }
 
     /**
@@ -593,4 +803,10 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private external fun nativeOnError(nativeHandle: Long, errorMessage: String)
 
     private external fun nativeOnDurationChanged(nativeHandle: Long, durationMs: Long)
+
+    private external fun nativeOnMediaInfo(nativeHandle: Long, payload: String)
+
+    private external fun nativeOnSpeedChanged(nativeHandle: Long, speed: Float)
+
+    private external fun nativeOnCues(nativeHandle: Long, stream: String, startMs: Long, text: String)
 }

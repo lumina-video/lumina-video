@@ -153,6 +153,25 @@ async fn http_req_with_limit(
     url: &str,
     max_body_bytes: usize,
 ) -> Result<HyperHttpResponse, HyperHttpError> {
+    let fetched = http_get(url, max_body_bytes, None).await?;
+    Ok(HyperHttpResponse {
+        content_type: fetched.content_type,
+        bytes: fetched.bytes,
+    })
+}
+
+struct Fetched {
+    final_url: String,
+    status: u16,
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+}
+
+async fn http_get(
+    url: &str,
+    max_body_bytes: usize,
+    range: Option<(u64, u64)>,
+) -> Result<Fetched, HyperHttpError> {
     let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
 
     // On Android, use bundled webpki-roots since native root certs aren't accessible
@@ -188,9 +207,16 @@ async fn http_req_with_limit(
         let authority = current_uri.authority().ok_or(HyperHttpError::Host)?.clone();
 
         // Fetch the url...
-        let req = Request::builder()
+        let mut builder = Request::builder()
             .uri(current_uri.clone())
-            .header(hyper::header::HOST, authority.as_str())
+            .header(hyper::header::HOST, authority.as_str());
+        if let Some((offset, len)) = range {
+            builder = builder.header(
+                header::RANGE,
+                format!("bytes={}-{}", offset, offset + len.saturating_sub(1)),
+            );
+        }
+        let req = builder
             .body(Empty::<Bytes>::new())
             .map_err(|e| HyperHttpError::Hyper(Box::new(e)))?;
 
@@ -228,6 +254,7 @@ async fn http_req_with_limit(
         }
     };
 
+    let status = res.status().as_u16();
     let content_type: Option<String> = res
         .headers()
         .get(hyper::header::CONTENT_TYPE)
@@ -263,7 +290,9 @@ async fn http_req_with_limit(
         }
     }
 
-    Ok(HyperHttpResponse {
+    Ok(Fetched {
+        final_url: current_uri.to_string(),
+        status,
         content_type,
         bytes,
     })
@@ -280,6 +309,138 @@ pub enum HyperHttpError {
     InvalidRedirectLocation,
     TlsConfig,
     HttpStatus(u16),
+}
+
+pub const VARIANT_FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn fetch_variants(url: &str) -> Vec<crate::media_info::Variant> {
+    fetch_variants_within(url, VARIANT_FETCH_DEADLINE)
+}
+
+pub fn fetch_variants_within(
+    url: &str,
+    deadline: std::time::Duration,
+) -> Vec<crate::media_info::Variant> {
+    if !crate::media_info::is_adaptive_url(url) || !url.starts_with("http") {
+        return Vec::new();
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return Vec::new();
+    };
+    let fetch = async { tokio::time::timeout(deadline, http_get(url, MAX_BODY_BYTES, None)).await };
+    match runtime.block_on(fetch) {
+        Ok(Ok(resp)) => crate::media_info::parse_variants(
+            &resp.final_url,
+            &String::from_utf8_lossy(&resp.bytes),
+        ),
+        Ok(Err(e)) => {
+            tracing::debug!("variant fetch failed: {e}");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("variant fetch timed out");
+            Vec::new()
+        }
+    }
+}
+
+const MAX_HLS_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+const HLS_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn hls_fetch(
+    runtime: &tokio::runtime::Runtime,
+    url: &str,
+    max_body_bytes: usize,
+    range: Option<(u64, u64)>,
+    deadline: std::time::Duration,
+) -> Result<Fetched, String> {
+    let fetched = runtime
+        .block_on(async {
+            tokio::time::timeout(deadline, http_get(url, max_body_bytes, range)).await
+        })
+        .map_err(|_| format!("{url}: fetch failed, request timed out"))?
+        .map_err(|e| format!("{url}: fetch failed, {e}"))?;
+    if !(200..300).contains(&fetched.status) {
+        return Err(format!("{url}: HTTP status {}", fetched.status));
+    }
+    Ok(fetched)
+}
+
+fn hls_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub fn fetch_text(url: &str) -> Result<String, String> {
+    let runtime = hls_runtime()?;
+    let fetched = hls_fetch(&runtime, url, MAX_BODY_BYTES, None, HLS_REQUEST_DEADLINE)?;
+    Ok(String::from_utf8_lossy(&fetched.bytes).into_owned())
+}
+
+pub fn download_hls_vod(playlist_url: &str, dest: &std::path::Path) -> Result<(), String> {
+    download_hls_vod_within(playlist_url, dest, HLS_REQUEST_DEADLINE)
+}
+
+pub fn download_hls_vod_within(
+    playlist_url: &str,
+    dest: &std::path::Path,
+    deadline: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let runtime = hls_runtime()?;
+    let mut fetched = match hls_fetch(&runtime, playlist_url, MAX_BODY_BYTES, None, deadline) {
+        Ok(fetched) => fetched,
+        Err(_) => hls_fetch(&runtime, playlist_url, MAX_BODY_BYTES, None, deadline)?,
+    };
+    let mut body = String::from_utf8_lossy(&fetched.bytes).into_owned();
+    let mut media = crate::media_info::parse_hls_media(&fetched.final_url, &body);
+    if body.contains("#EXT-X-STREAM-INF:") {
+        let variants = crate::media_info::parse_variants(&fetched.final_url, &body);
+        let first = variants
+            .first()
+            .and_then(|v| v.uri.clone())
+            .ok_or_else(|| "HLS playlist has no segments".to_string())?;
+        fetched = hls_fetch(&runtime, &first, MAX_BODY_BYTES, None, deadline)?;
+        body = String::from_utf8_lossy(&fetched.bytes).into_owned();
+        media = crate::media_info::parse_hls_media(&fetched.final_url, &body);
+    }
+    if let Some(method) = media.encryption {
+        return Err(format!("encrypted HLS ({method}) is not supported"));
+    }
+    if !media.ended {
+        return Err("live HLS playlists are not supported".to_string());
+    }
+    if media.segment_count() == 0 {
+        return Err("HLS playlist has no segments".to_string());
+    }
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut total = 0u64;
+    for part in &media.parts {
+        let remaining = (MAX_HLS_DOWNLOAD_BYTES - total.min(MAX_HLS_DOWNLOAD_BYTES)) as usize;
+        let resp = hls_fetch(&runtime, &part.uri, remaining, part.range, deadline)?;
+        let bytes: &[u8] = match part.range {
+            Some((offset, len)) if resp.status == 200 => {
+                let start = offset as usize;
+                let end = start.saturating_add(len as usize);
+                resp.bytes
+                    .get(start..end)
+                    .ok_or_else(|| format!("{}: range outside the response", part.uri))?
+            }
+            _ => &resp.bytes,
+        };
+        total += bytes.len() as u64;
+        if total > MAX_HLS_DOWNLOAD_BYTES {
+            return Err("HLS stream is larger than the download limit".to_string());
+        }
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

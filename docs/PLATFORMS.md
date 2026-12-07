@@ -10,9 +10,18 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 | Linux | GStreamer + VA-API | Yes | Zero-copy (DMABuf → Vulkan) | **Tested** |
 | Android | ExoPlayer + MediaCodec | Yes | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement + hls.js | Yes (browser) | GPU-to-GPU (WebGPU) | **Tested** |
-| Windows | Media Foundation | Yes | Pending testing | **WIP/Untested** |
+| Windows | Media Foundation | Yes | CPU copy to wgpu; zero-copy import untested | **Partial**: playback, audio tracks, speed, HLS variants tested on a Windows 11 box; embedded subtitles and chapters not available |
 
 \* Android uses `VkSamplerYcbcrConversion` for GPU-side YUV→RGBA conversion with zero CPU copies. See [#22](https://github.com/lumina-video/lumina-video/pull/22).
+
+### Tracks, chapters, variants and speed
+
+| Platform | Audio and subtitle tracks | Chapters | HLS variants | Speed |
+|----------|---------------------------|----------|--------------|-------|
+| Linux | Yes | Yes | Yes | Yes |
+| Android | Unverified on repeat, see below | MP3 ID3 chapters only | Unverified on repeat, see below | Unverified on repeat, see below |
+
+Android details are in the Android section below.
 
 ## macOS
 
@@ -44,6 +53,24 @@ Image based subtitles are listed as bitmap and are not selectable. The macOS che
   - AMD: GCN 1.0 (HD 7000) or newer
   - Intel: Haswell (4th gen) or newer
 - **Codecs**: H.264, HEVC (may require HEVC Video Extensions on Windows 10; included in Windows 11), AV1 (with AV1 Extensions)
+
+### Windows tracks, chapters, variants and speed
+
+Tested on Windows 11 (build 26100) with the `windows-native-video` feature, a generated MP4 and Matroska file with two AAC tracks, and an HLS master with two variants served on loopback (`crates/lumina-video-core/tests/windows_media_info.rs`).
+
+| Feature | Windows result |
+|---------|----------------|
+| Audio track list | Works for MP4 and Matroska. Language (normalised to two letters), name, codec, channels, sample rate and bitrate are read from the presentation streams. The container default track is listed first. |
+| Audio track selection | Works. The source reader switches stream and restarts at the current position. `selected_audio` changes after the switch succeeds. |
+| Subtitle tracks | Not available. Media Foundation file sources expose only audio and video streams, so `subtitle_tracks` is empty and `select_subtitle_track(Some(_))` is refused. |
+| Chapters | Not available. Neither the MP4 chapter track nor Matroska chapters are exposed by the Media Foundation sources, so `chapters` is empty. |
+| HLS variants | Works for VOD playlists. Media Foundation cannot open `.m3u8` itself, so the master is parsed with the shared parser, the chosen variant playlist is downloaded to a temporary transport stream file and opened from there. Selecting a variant or `None` (the best variant) reopens at the same position. The whole stream is downloaded before playback starts, up to 1 GiB, and live playlists are refused. |
+| Speed | Works from 0.25 to 4.0 through `IMFRateControl`. The value in `media_info().speed` is updated only after the source reports the new rate. Non finite and out of range rates are rejected and the previous rate stays. A seek keeps the rate. |
+| DASH variants | Not available. |
+
+`WindowsVideoDecoder` is marked `Send` by hand. Every COM object it holds is created under the process wide multithreaded apartment (the decoder keeps an MTA usage cookie for its lifetime), so the interfaces are free threaded. The decoder is created on the init thread, moved once to the decode thread and only used by one thread at a time.
+
+Audio output is not connected on Windows yet: the decoder produces PCM through `read_audio_sample`, but nothing feeds it to `WindowsAudioPlayback`, so `CorePlayer` plays video without sound. The tests decode the PCM and check the tone frequency of each track.
 
 ## Linux
 
@@ -102,6 +129,18 @@ Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the 
 - **Codecs**: H.264, HEVC, VP8, VP9, AV1 (Pixel 8+, recent Samsung flagships)
 
 > **Note**: Hardware acceleration availability varies by device manufacturer and Android version. H.264 is universally supported; HEVC/VP9 support is widespread on 2018+ devices.
+
+### Android tracks, chapters, variants and speed
+
+Run on an x86_64 API 34 emulator (SwiftShader, software H.264 decoder, goldfish decoder disabled), through `MediaInfoHandle` and the `VideoDecoderBackend` methods, not on a physical device. The emulator does not give repeatable runs: plain H.264 playback fails during the first ImageReader resize in 5 of 5 runs on main and 5 of 5 on this branch (issue 1981), so the existing bridge is the cause. With player creation retried in the test, 3 attempts per fixture gave full passes in 1 of 3 for MKV, 0 of 3 for MP4 and 1 of 3 for HLS. Earlier single full passes were seen for MKV, MP4 (mov_text) and HLS, but 3 consecutive passes were never reached, so these rows are unverified:
+
+- Audio and subtitle tracks (language, title, forced, bitmap flag) are listed from ExoPlayer `Tracks` for MKV and MP4 (mov_text). Selecting an audio or subtitle track updates `selected_*` only after `onTracksChanged` confirms it. Embedded text cues arrive through `onCues`.
+- HLS variants come from the tracks of the adaptive stream. `select_variant` caps `setMaxVideoBitrate` and `setMaxVideoSize`; `None` returns to automatic.
+- `set_speed` rejects non finite values and values outside 0.25 to 4.0, and `speed` changes only after `onPlaybackParametersChanged`. A seek keeps the speed (about 1.8x measured at 2x).
+- Chapters were read from MP3 ID3 `CHAP` frames only. The app uses media3 1.9.0 and the bridge 1.2.1, and neither exposes an MP4 or Matroska chapter list; MP4 chapter parsing was only added upstream in March 2026 (androidx/media issue 2803), after 1.9.0. Matroska chapters were empty in the test.
+- Bitmap subtitle tracks are listed and refused for selection. They were not exercised on the emulator.
+- The demo's GameActivity cannot start on the emulator because its Vulkan driver crashes, so the check ran through a plain test activity.
+- When a run fails, ExoPlayer reports "Detaching surface timed out" and then a "Released state" error from the existing ImageReader resize path.
 
 ## Web
 
