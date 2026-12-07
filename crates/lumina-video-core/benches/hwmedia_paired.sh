@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+BIN=${BIN:?path to the hwmedia_bench example}
+MEDIA=${MEDIA:?directory with h264_1080p.mkv hevc_1632p.mkv hevc_2160p.mkv}
+PAIRS=${PAIRS:-6}
+OUT=${OUT:-/tmp/hwmedia_paired.txt}
+: > "$OUT"
+run() {
+  local label=$1 route=$2 file=$3
+  echo -n "$label $file " >> "$OUT"
+  timeout 60 ~/.agents/bin/gpu-run 1 -- env EGUI_VID_FAKE_AUDIO=1 "$BIN" "$route" "$MEDIA/$file" 2>&1 | grep RESULT >> "$OUT"
+}
+for file in h264_1080p.mkv hevc_1632p.mkv hevc_2160p.mkv; do
+  for i in $(seq "$PAIRS"); do
+    run A hwmedia "$file"
+    run B gst "$file"
+    run A2 hwmedia "$file"
+    run B2 gst "$file"
+  done
+done

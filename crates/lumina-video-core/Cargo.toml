@@ -134,3 +134,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-cl
 
 [dev-dependencies]
 pollster = "0.4"
+
+[[example]]
+name = "hwmedia_bench"
+required-features = ["hwmedia"]

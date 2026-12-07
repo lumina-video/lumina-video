@@ -161,7 +161,15 @@ fn map_frame(frame: HwFrame) -> Result<VideoFrame, VideoError> {
     Ok(VideoFrame::new(pts, DecodedFrame::Cpu(cpu)))
 }
 
+#[derive(Default, Debug, Clone)]
+pub struct Timings {
+    pub submit: Vec<Duration>,
+    pub poll: Vec<Duration>,
+    pub map: Vec<Duration>,
+}
+
 pub struct HwmediaDecoder {
+    timings: Option<Timings>,
     file: MkvFile,
     track: u64,
     kind: Kind,
@@ -226,6 +234,7 @@ impl HwmediaDecoder {
             start_time: None,
         };
         Ok(Self {
+            timings: None,
             track: track.track_number().get(),
             file,
             kind,
@@ -240,6 +249,18 @@ impl HwmediaDecoder {
             eof: false,
             skip_before: None,
         })
+    }
+
+    pub fn record_timings(&mut self) {
+        self.timings = Some(Timings {
+            submit: Vec::with_capacity(4096),
+            poll: Vec::with_capacity(4096),
+            map: Vec::with_capacity(4096),
+        });
+    }
+
+    pub fn take_timings(&mut self) -> Option<Timings> {
+        self.timings.take()
     }
 
     fn next_chunk(&mut self) -> Result<Option<Chunk>, VideoError> {
@@ -270,7 +291,12 @@ impl HwmediaDecoder {
                     }
                 },
             };
-            match self.decoder.submit(chunk) {
+            let submit_start = Instant::now();
+            let submitted = self.decoder.submit(chunk);
+            if let (Some(t), Ok(())) = (self.timings.as_mut(), &submitted) {
+                t.submit.push(submit_start.elapsed());
+            }
+            match submitted {
                 Ok(()) => {}
                 Err(SubmitError::Full(chunk)) => {
                     self.pending = Some(chunk);
@@ -301,9 +327,17 @@ impl VideoDecoderBackend for HwmediaDecoder {
         let started = Instant::now();
         while !self.eof {
             self.feed()?;
-            match self.decoder.poll() {
+            let poll_start = Instant::now();
+            let polled = self.decoder.poll();
+            let poll_time = poll_start.elapsed();
+            match polled {
                 Some(Event::Output(frame)) => {
+                    let map_start = Instant::now();
                     let mapped = map_frame(frame)?;
+                    if let Some(t) = self.timings.as_mut() {
+                        t.poll.push(poll_time);
+                        t.map.push(map_start.elapsed());
+                    }
                     if self.skip_before.is_some_and(|t| mapped.pts < t) {
                         continue;
                     }
