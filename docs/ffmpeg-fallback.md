@@ -411,6 +411,24 @@ Not run, so unverified:
 4. The flake: `nix` is not installed here, so `flake.nix` was not evaluated.
 5. A real LGPL only FFmpeg on Windows from source: `build-ffmpeg.sh` with `--toolchain=msvc` inside MSYS2 has not been run (the Windows runs used the BtbN LGPL build).
 
+## 16. Slice 7 results (issue 2167): tests off GStreamer
+
+Bases: ab92373 against 3d3d47b (the slice 6 head).
+
+What was left. After slices 3 and 5 the only test that named a GStreamer type was `tests/split_av_hls.rs` (it opened `ZeroCopyGStreamerDecoder` and skipped itself when the `vapostproc` element was missing, which is every machine without VA-API, including this one: it had not run here). Every other integration test already goes through `CorePlayer`, `MediaVideoDecoder` or the provider traits. A search of `tests`, the examples and the demo for `gstreamer`, `linux_video`, `linux_media`, `ZeroCopyGStreamer` finds nothing else; the remaining users are in `src` and are listed for slice 2168.
+
+What changed:
+
+1. `split_av_hls.rs` now opens the same fixture (a master playlist with a separate fMP4 audio rendition and a video track whose decode time starts at 9483 s) through `MediaVideoDecoder`, and runs on Linux, macOS and Windows. It asserts 45 frames, non decreasing timestamps, `buffering_percent() == 100` and the first video pts. A second test decodes one second of the audio rendition with `MediaAudioDecoder`.
+2. A real bug found by running it on the Mac. The shared timeline origin was the start time FFmpeg reports for the video stream. For this fixture that value depends on the FFmpeg version: Linux (FFmpeg 7.1) reports 9483.4 s for the video and 9104.832 s for the audio, the Mac (FFmpeg 9.1) reports 9104.832 s for both while the first video packet is at 9483.4 s. So the first video pts was 0 on Linux and 378.568 s on the Mac, and the first version of the test (the same ported test with the old `origin()`) passed on Linux and failed on the Mac. `ContainerInfo::origin()` is now the earliest start of the video and audio streams, which is 9104.832 s on both, so audio and video share one timeline on every FFmpeg version and the first video frame is at 378.568 s, the gap the playlist itself has between the two renditions. The unit test `origin_is_the_earliest_start_of_the_audio_and_video_streams` covers video first, audio first, one stream only and none.
+3. The assertion on the audio rendition is that the first audio pts on that timeline is under 200 ms, which fails if the audio origin is wrong.
+
+How I got it wrong first: the video assertion was copied from `hls_offset.rs` (first pts under 5 s). That is true for the old origin on Linux only, so it passed there and failed on the Mac with 378.568 s. The test now states the expected gap from the playlist numbers (9483.4 minus 9104.832), which holds on all three platforms. A probe with a plain file path instead of the HTTP flow printed 0 for both origins; it does not go through the separate audio rendition the same way, so it says nothing about this fix and I did not use it.
+
+Gates, with the load beside each: Linux (load 19 to 34 on 48 threads) fmt clean, clippy `-D warnings` for core, lumina-video and the demo, core suite single threaded 122 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 4 gpu_video, 2 split_av_hls, 0 failed. macOS (copy of this tree, load 3.7 to 6.2): core suite 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 2 split_av_hls, the 8 `macos_media_info` cases, and `lumina-video` with `moq` 56 unit, 0 failed. Windows (BtbN LGPL FFmpeg 9.1, CPU load 16 to 25 percent): 130 unit, 12 ffmpeg_media, 4 hls_adaptive, 2 split_av_hls, 0 failed.
+
+Not verified: the 130 unit tests on Windows were run on the earlier and the final tree of this slice but the full Windows suite (hls_download, hls_offset) is not built there; the Linux only suites `hls_variants` and `media_info` do not run on macOS or Windows.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
