@@ -199,7 +199,7 @@ impl FrameDumpHook {
 
 /// Shared async worker for MoQ connection, catalog fetch, and frame receipt.
 ///
-/// All three platform decoders (macOS, Android, Linux/GStreamer) delegate to
+/// All three platform decoders (macOS, Android, FFmpeg on Linux and Windows) delegate to
 /// this function. The `label` parameter is used for tracing prefixes.
 /// Why the worker is re-subscribing to the video track.
 ///

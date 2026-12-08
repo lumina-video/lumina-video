@@ -770,7 +770,6 @@ impl eframe::App for DemoApp {
                                             egui::Color32::GREEN
                                         } else if measured >= metadata.frame_rate * 0.8 {
                                             egui::Color32::from_rgb(255, 165, 0)
-                                        // orange
                                         } else {
                                             egui::Color32::RED
                                         };
@@ -831,7 +830,6 @@ impl eframe::App for DemoApp {
                                                 let trimmed = part.trim_start();
                                                 if let Some(pos) = trimmed.split_whitespace().next()
                                                 {
-                                                    // Try parsing as simple float (e.g., "10.5s")
                                                     if let Ok(num) =
                                                         pos.trim_end_matches('s').parse::<f64>()
                                                     {
@@ -841,7 +839,6 @@ impl eframe::App for DemoApp {
                                                             &trimmed[pos.len()..]
                                                         )
                                                     } else if trimmed.contains("Duration {") {
-                                                        // Try parsing Debug format: "Duration { secs: X, nanos: Y }"
                                                         let secs = trimmed
                                                             .split("secs:")
                                                             .nth(1)
@@ -861,7 +858,6 @@ impl eframe::App for DemoApp {
                                                         if let (Some(s), Some(n)) = (secs, nanos) {
                                                             let seconds = s as f64
                                                                 + n as f64 / 1_000_000_000.0;
-                                                            // Find where Duration block ends
                                                             let end_pos = trimmed
                                                                 .find('}')
                                                                 .map(|p| p + 1)

@@ -86,9 +86,9 @@ struct AudioHandleInner {
     /// Video stream start time (stored as us+1, 0 = not set).
     /// Set by video player after video decoder init.
     video_start_time_us_plus1: AtomicU64,
-    /// Direct position override in microseconds (for native platforms like macOS/GStreamer).
+    /// Direct position override in microseconds (for native platforms like macOS).
     /// When non-zero, position() returns this value instead of calculating from samples.
-    /// This allows native players (AVPlayer, GStreamer) to directly report their position.
+    /// This allows native players (AVPlayer, ExoPlayer) to directly report their position.
     native_position_us: AtomicU64,
     /// True when cpal callback detects sustained ring buffer underrun.
     /// Set by cpal callback (audio thread), read by FrameScheduler (UI thread).
@@ -155,7 +155,7 @@ impl AudioHandle {
 
     /// Returns the current playback position.
     ///
-    /// For native platforms (macOS AVPlayer, GStreamer), uses directly set position.
+    /// For native platforms (macOS AVPlayer), uses directly set position.
     /// For FFmpeg+cpal path, computes as: base_pts + samples_played_duration.
     /// Returns Duration::ZERO if playback epoch hasn't started (video not ready)
     /// or if base PTS hasn't been set yet.
@@ -193,7 +193,7 @@ impl AudioHandle {
         }
     }
 
-    /// Returns true if position is coming from native player (AVPlayer, GStreamer).
+    /// Returns true if position is coming from native player (AVPlayer, ExoPlayer).
     ///
     /// Native players set position directly via set_native_position().
     /// FFmpeg audio calculates position from samples_played.
@@ -201,7 +201,7 @@ impl AudioHandle {
         self.inner.native_position_us.load(Ordering::Relaxed) > 0
     }
 
-    /// Sets the audio position directly (for native platforms like macOS/GStreamer).
+    /// Sets the audio position directly (for native platforms like macOS).
     ///
     /// Native video players handle audio internally, so we can't track samples played.
     /// Instead, the video player updates this position based on its internal clock.

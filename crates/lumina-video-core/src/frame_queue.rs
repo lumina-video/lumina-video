@@ -2505,7 +2505,7 @@ impl FrameScheduler {
             // be selected (next_pts > current_pos is always true).
             //
             // For native platforms where audio is handled internally (macOS AVPlayer,
-            // GStreamer), we should either:
+            // Android ExoPlayer), we should either:
             // 1. Query the native player's audio position (AVPlayer.currentTime), OR
             // 2. Fall back to wall-clock timing (current approach)
             //
@@ -2541,7 +2541,7 @@ impl FrameScheduler {
                 .unwrap_or(false);
 
             if uses_native_audio {
-                // Native audio (AVPlayer, GStreamer): A/V sync is handled internally
+                // Native audio (AVPlayer, ExoPlayer): A/V sync is handled internally
                 // by the native player. We can't meaningfully measure drift since
                 // our frame display may lag behind the native player's internal state.
                 // Mark sync as externally managed so UI shows appropriate message.
