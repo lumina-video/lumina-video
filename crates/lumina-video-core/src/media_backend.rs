@@ -105,6 +105,41 @@ pub struct ContainerInfo {
 }
 
 impl ContainerInfo {
+    pub fn origin(&self) -> Duration {
+        self.best(StreamKind::Video)
+            .and_then(|s| s.start_time)
+            .or_else(|| self.best(StreamKind::Audio).and_then(|s| s.start_time))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn program_streams(&self, program: usize) -> &[usize] {
+        self.programs
+            .iter()
+            .find(|p| p.index == program)
+            .map(|p| p.streams.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn streams_in(&self, program: Option<usize>, kind: StreamKind) -> Vec<&StreamInfo> {
+        match program {
+            None => self.streams_of(kind).collect(),
+            Some(p) => {
+                let members = self.program_streams(p);
+                self.streams_of(kind)
+                    .filter(|s| members.contains(&s.index))
+                    .collect()
+            }
+        }
+    }
+
+    pub fn top_program(&self) -> Option<usize> {
+        self.programs
+            .iter()
+            .filter(|p| p.bit_rate > 0)
+            .max_by_key(|p| p.bit_rate)
+            .map(|p| p.index)
+    }
+
     pub fn streams_of(&self, kind: StreamKind) -> impl Iterator<Item = &StreamInfo> {
         self.streams.iter().filter(move |s| s.kind == kind)
     }
@@ -160,6 +195,43 @@ pub struct AudioOutput {
     pub channels: u16,
 }
 
+pub enum AudioMessage {
+    Packet { generation: u64, packet: Packet },
+    Replace { decoder: Box<dyn AudioDecode> },
+}
+
+pub struct AudioShared {
+    pub generation: std::sync::atomic::AtomicU64,
+    pub seek_target_us: std::sync::atomic::AtomicU64,
+    pub device_rate: std::sync::atomic::AtomicU32,
+}
+
+impl AudioShared {
+    pub fn new() -> Self {
+        Self {
+            generation: std::sync::atomic::AtomicU64::new(0),
+            seek_target_us: std::sync::atomic::AtomicU64::new(0),
+            device_rate: std::sync::atomic::AtomicU32::new(48_000),
+        }
+    }
+}
+
+impl Default for AudioShared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct AudioFeed {
+    pub stream: StreamInfo,
+    pub providers: Arc<MediaProviders>,
+    pub messages: std::sync::mpsc::Receiver<AudioMessage>,
+    pub shared: Arc<AudioShared>,
+    pub origin: Duration,
+}
+
+pub const AUDIO_QUEUE_PACKETS: usize = 2048;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DecoderOptions {
     pub threads: usize,
@@ -191,6 +263,7 @@ pub trait AudioDecode: Send {
     fn drain(&mut self);
     fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError>;
     fn flush(&mut self);
+    fn set_output_rate(&mut self, sample_rate: u32);
 }
 
 pub trait SubtitleDecode: Send {
@@ -305,6 +378,25 @@ mod tests {
         assert_eq!(duration_to_ticks(d, tb), 135_000);
         assert_eq!(ticks_to_duration(135_000, tb), Some(d));
         assert_eq!(ticks_to_duration(-1, tb), None);
+    }
+
+    #[test]
+    fn origin_is_the_video_start_then_the_audio_start() {
+        let mut video = stream(0, StreamKind::Video, true);
+        video.start_time = Some(Duration::from_millis(1400));
+        let mut audio = stream(1, StreamKind::Audio, true);
+        audio.start_time = Some(Duration::from_millis(1450));
+        let both = ContainerInfo {
+            streams: vec![video, audio.clone()],
+            ..Default::default()
+        };
+        assert_eq!(both.origin(), Duration::from_millis(1400));
+        let only_audio = ContainerInfo {
+            streams: vec![audio],
+            ..Default::default()
+        };
+        assert_eq!(only_audio.origin(), Duration::from_millis(1450));
+        assert_eq!(ContainerInfo::default().origin(), Duration::ZERO);
     }
 
     #[test]

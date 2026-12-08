@@ -523,7 +523,20 @@ impl AudioDecode for FfmpegAudioDecode {
                 let Some(resampler) = self.resampler.as_mut() else {
                     return Err(MediaError::Decode("resampler missing".into()));
                 };
-                let mut out = ffmpeg::frame::Audio::empty();
+                let layout = if self.output.channels == 1 {
+                    ffmpeg::ChannelLayout::MONO
+                } else {
+                    ffmpeg::ChannelLayout::STEREO
+                };
+                let capacity = (frame.samples() as u64 * self.output.sample_rate as u64
+                    / frame.rate().max(1) as u64) as usize
+                    + resampler.delay().map_or(0, |d| d.output.max(0) as usize)
+                    + 64;
+                let mut out = ffmpeg::frame::Audio::new(
+                    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+                    capacity,
+                    layout,
+                );
                 resampler
                     .run(&frame, &mut out)
                     .map_err(|e| MediaError::Decode(format!("resample: {e}")))?;
@@ -555,6 +568,11 @@ impl AudioDecode for FfmpegAudioDecode {
 
     fn flush(&mut self) {
         self.decoder.flush();
+        self.resampler = None;
+    }
+
+    fn set_output_rate(&mut self, sample_rate: u32) {
+        self.output.sample_rate = sample_rate.max(1);
         self.resampler = None;
     }
 }

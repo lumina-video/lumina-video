@@ -47,19 +47,34 @@ mod imp {
 
     impl AudioDecoder {
         pub fn new(url: &str, target_sample_rate: u32) -> Result<Self, AudioError> {
+            Self::open(url, target_sample_rate, false)
+        }
+
+        pub fn new_on_video_timeline(
+            url: &str,
+            target_sample_rate: u32,
+        ) -> Result<Self, AudioError> {
+            Self::open(url, target_sample_rate, true)
+        }
+
+        fn open(url: &str, target_sample_rate: u32, relative: bool) -> Result<Self, AudioError> {
             let providers = default_providers()
                 .ok_or_else(|| AudioError::DecoderInit("no media backend built".into()))?;
             let output = AudioOutput {
                 sample_rate: target_sample_rate,
                 channels: 2,
             };
-            let inner = MediaAudioDecoder::open(url, &providers, output).map_err(|e| match e {
-                MediaError::Open(s) if s.contains("No audio stream") => AudioError::NoAudioStream,
-                MediaError::Open(s) => AudioError::OpenFailed(s),
-                MediaError::Unsupported(s) => AudioError::DecoderInit(s),
-                MediaError::Decode(s) => AudioError::DecodeFailed(s),
-                MediaError::Seek(s) => AudioError::SeekFailed(s),
-            })?;
+            let inner =
+                MediaAudioDecoder::open(url, std::sync::Arc::new(providers), output, relative)
+                    .map_err(|e| match e {
+                        MediaError::Open(s) if s.contains("No audio stream") => {
+                            AudioError::NoAudioStream
+                        }
+                        MediaError::Open(s) => AudioError::OpenFailed(s),
+                        MediaError::Unsupported(s) => AudioError::DecoderInit(s),
+                        MediaError::Decode(s) => AudioError::DecodeFailed(s),
+                        MediaError::Seek(s) => AudioError::SeekFailed(s),
+                    })?;
             let stream = inner.stream();
             let metadata = AudioMetadata {
                 sample_rate: stream.sample_rate,
@@ -92,6 +107,16 @@ mod imp {
             self.inner
                 .seek(position)
                 .map_err(|e| AudioError::SeekFailed(e.to_string()))
+        }
+
+        pub fn set_output_rate(&mut self, sample_rate: u32) {
+            self.inner.set_output_rate(sample_rate);
+        }
+
+        pub fn select_track(&mut self, track: u32) -> Result<(), AudioError> {
+            self.inner
+                .select_track(track)
+                .map_err(|e| AudioError::DecoderInit(e.to_string()))
         }
     }
 }

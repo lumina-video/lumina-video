@@ -1,7 +1,7 @@
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::abr::{AbrController, AbrDecision};
 use crate::audio::AudioSamples;
 use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
@@ -36,8 +36,16 @@ pub fn stream_params(stream: &StreamInfo) -> StreamParams {
 }
 
 pub fn tracks_from_info(info: &ContainerInfo, media: &MediaInfoHandle) {
+    let program_streams: Vec<usize> = info
+        .programs
+        .iter()
+        .skip(1)
+        .flat_map(|p| p.streams.iter().copied())
+        .collect();
+    let in_extra_program = |index: usize| program_streams.contains(&index);
     let audio: Vec<AudioTrack> = info
         .streams_of(StreamKind::Audio)
+        .filter(|s| !in_extra_program(s.index))
         .enumerate()
         .map(|(i, s)| AudioTrack {
             index: i as u32,
@@ -96,8 +104,14 @@ pub fn tracks_from_info(info: &ContainerInfo, media: &MediaInfoHandle) {
     });
 }
 
-pub fn variants_from_programs(info: &ContainerInfo) -> Vec<Variant> {
-    let found = info
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantMap {
+    pub variants: Vec<Variant>,
+    pub program_of: Vec<usize>,
+}
+
+pub fn variant_map(info: &ContainerInfo) -> VariantMap {
+    let found: Vec<Variant> = info
         .programs
         .iter()
         .filter(|p| p.bit_rate > 0)
@@ -107,10 +121,50 @@ pub fn variants_from_programs(info: &ContainerInfo) -> Vec<Variant> {
             width: p.width,
             height: p.height,
             codecs: None,
-            uri: None,
+            uri: Some(p.index.to_string()),
         })
         .collect();
-    crate::media_info::finish_variants(found)
+    let variants = crate::media_info::finish_variants(found);
+    let program_of = variants
+        .iter()
+        .map(|v| {
+            v.uri
+                .as_deref()
+                .and_then(|u| u.parse().ok())
+                .unwrap_or_default()
+        })
+        .collect();
+    let variants = variants
+        .into_iter()
+        .map(|mut v| {
+            v.uri = None;
+            v
+        })
+        .collect();
+    VariantMap {
+        variants,
+        program_of,
+    }
+}
+
+fn program_video_stream(info: &ContainerInfo, program: usize) -> Option<usize> {
+    info.programs
+        .get(program)?
+        .streams
+        .iter()
+        .copied()
+        .find(|&i| {
+            info.streams
+                .get(i)
+                .is_some_and(|s| s.kind == StreamKind::Video)
+        })
+}
+
+struct Adaptive {
+    map: VariantMap,
+    abr: AbrController,
+    pinned: Option<usize>,
+    active: usize,
 }
 
 pub struct MediaVideoDecoder {
@@ -123,12 +177,14 @@ pub struct MediaVideoDecoder {
     media: MediaInfoHandle,
     subtitle: Option<(usize, Box<dyn SubtitleDecode>)>,
     subtitle_streams: Vec<usize>,
-    pending: VecDeque<Packet>,
-    stream_start: Duration,
+    origin: Duration,
     discard_until: Option<Duration>,
+    last_pts: Option<Duration>,
     eof_sent: bool,
     eof: bool,
+    hardware_disabled: bool,
     path: DecodePathInfo,
+    adaptive: Option<Adaptive>,
 }
 
 impl MediaVideoDecoder {
@@ -141,17 +197,41 @@ impl MediaVideoDecoder {
         providers: Arc<MediaProviders>,
         hardware_disabled: bool,
     ) -> Result<Self, VideoError> {
-        let demuxer = providers.demuxer.open(url).map_err(video_error)?;
+        let mut demuxer = providers.demuxer.open(url).map_err(video_error)?;
         let info = demuxer.info().clone();
-        let video = info
-            .best(StreamKind::Video)
-            .cloned()
-            .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
+        let map = variant_map(&info);
+        let adaptive = AbrController::new(&map.variants).map(|abr| {
+            let active = abr.current();
+            Adaptive {
+                map,
+                abr,
+                pinned: None,
+                active,
+            }
+        });
+        let video = match &adaptive {
+            Some(a) => a
+                .map
+                .program_of
+                .get(a.active)
+                .and_then(|&p| program_video_stream(&info, p))
+                .and_then(|i| info.streams.get(i))
+                .cloned(),
+            None => info.best(StreamKind::Video).cloned(),
+        }
+        .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media);
-        let variants = variants_from_programs(&info);
-        media.update(|m| m.variants = variants);
+        let variants = adaptive
+            .as_ref()
+            .map(|a| a.map.variants.clone())
+            .unwrap_or_default();
+        let active = adaptive.as_ref().map(|a| a.active as u32);
+        media.update(|m| {
+            m.variants = variants;
+            m.active_variant = active;
+        });
         let metadata = VideoMetadata {
             width: video.width,
             height: video.height,
@@ -165,8 +245,11 @@ impl MediaVideoDecoder {
             .streams_of(StreamKind::Subtitle)
             .map(|s| s.index)
             .collect();
-        let stream_start = video.start_time.unwrap_or(Duration::ZERO);
-        let mut this = Self {
+        let origin = info.origin();
+        demuxer
+            .set_active_streams(&[video.index])
+            .map_err(video_error)?;
+        Ok(Self {
             providers,
             demuxer,
             info,
@@ -176,15 +259,15 @@ impl MediaVideoDecoder {
             media,
             subtitle: None,
             subtitle_streams,
-            pending: VecDeque::new(),
-            stream_start,
+            origin,
             discard_until: None,
+            last_pts: None,
             eof_sent: false,
             eof: false,
+            hardware_disabled,
             path,
-        };
-        this.apply_active_streams()?;
-        Ok(this)
+            adaptive,
+        })
     }
 
     fn pick_decoder(
@@ -228,14 +311,6 @@ impl MediaVideoDecoder {
         Ok((decoder, DecodePathInfo::software(reason)))
     }
 
-    fn selected_audio_stream(&self) -> Option<usize> {
-        let sel = self.media.snapshot().selected_audio?;
-        self.info
-            .streams_of(StreamKind::Audio)
-            .nth(sel as usize)
-            .map(|s| s.index)
-    }
-
     fn selected_subtitle_stream(&self) -> Option<usize> {
         let sel = self.media.snapshot().selected_subtitle?;
         self.subtitle_streams.get(sel as usize).copied()
@@ -257,6 +332,53 @@ impl MediaVideoDecoder {
 
     pub fn container(&self) -> &ContainerInfo {
         &self.info
+    }
+
+    pub fn active_variant(&self) -> Option<u32> {
+        self.adaptive.as_ref().map(|a| a.active as u32)
+    }
+
+    fn switch_variant(&mut self, variant: usize) -> Result<(), VideoError> {
+        let Some(adaptive) = self.adaptive.as_ref() else {
+            return Ok(());
+        };
+        if variant == adaptive.active {
+            return Ok(());
+        }
+        let stream = adaptive
+            .map
+            .program_of
+            .get(variant)
+            .and_then(|&p| program_video_stream(&self.info, p))
+            .and_then(|i| self.info.streams.get(i))
+            .cloned()
+            .ok_or_else(|| VideoError::Generic(format!("no variant {variant}")))?;
+        let (decoder, path) = Self::pick_decoder(&self.providers, &stream, self.hardware_disabled)?;
+        tracing::info!(
+            "variant switch {:?} -> {variant} ({}x{})",
+            self.adaptive.as_ref().map(|a| a.active),
+            stream.width,
+            stream.height
+        );
+        self.video = stream;
+        self.decoder = decoder;
+        self.path = path;
+        self.metadata.width = self.video.width;
+        self.metadata.height = self.video.height;
+        self.eof_sent = false;
+        self.discard_until = self.last_pts;
+        self.apply_active_streams()?;
+        if let Some(resume) = self.last_pts {
+            self.demuxer
+                .seek(resume.saturating_add(self.origin))
+                .map_err(video_error)?;
+        }
+        if let Some(a) = self.adaptive.as_mut() {
+            a.active = variant;
+        }
+        self.media
+            .update(|m| m.active_variant = Some(variant as u32));
+        Ok(())
     }
 
     fn subtitle_packet(&mut self, packet: &Packet) {
@@ -285,24 +407,39 @@ impl MediaVideoDecoder {
         if let Ok(cues) = dec.decode(packet) {
             for cue in cues {
                 self.media.push_cue(EmbeddedCue {
-                    start: cue.start.saturating_sub(self.stream_start),
-                    end: cue.end.saturating_sub(self.stream_start),
+                    start: cue.start.saturating_sub(self.origin),
+                    end: cue.end.saturating_sub(self.origin),
                     text: strip_markup(&cue.text),
                     stream: Some(id.clone()),
                 });
             }
         }
     }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>, VideoError> {
+        let started = Instant::now();
+        let packet = self.demuxer.read().map_err(video_error)?;
+        let decision = match (&packet, self.adaptive.as_mut()) {
+            (Some(p), Some(a)) if a.pinned.is_none() => {
+                a.abr.record_read(p.bytes().len(), started.elapsed())
+            }
+            _ => AbrDecision::Stay,
+        };
+        if let AbrDecision::Switch(target) = decision {
+            self.switch_variant(target)?;
+        }
+        Ok(packet)
+    }
 }
 
 impl VideoDecoderBackend for MediaVideoDecoder {
-    fn open(_url: &str) -> Result<Self, VideoError>
+    fn open(url: &str) -> Result<Self, VideoError>
     where
         Self: Sized,
     {
         let providers = crate::media_backend::default_providers()
             .ok_or_else(|| VideoError::DecoderInit("no media backend built".into()))?;
-        Self::open(_url, Arc::new(providers))
+        Self::open(url, Arc::new(providers))
     }
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
@@ -312,13 +449,17 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         loop {
             match self.decoder.receive().map_err(video_error)? {
                 Receive::Item(frame) => {
-                    let pts = frame.pts.saturating_sub(self.stream_start);
+                    let pts = frame.pts.saturating_sub(self.origin);
                     if let Some(target) = self.discard_until {
+                        if pts <= target && self.last_pts.is_some() {
+                            continue;
+                        }
                         if pts < target {
                             continue;
                         }
                         self.discard_until = None;
                     }
+                    self.last_pts = Some(pts);
                     return Ok(Some(VideoFrame::new(pts, DecodedFrame::Cpu(frame.frame))));
                 }
                 Receive::Finished => {
@@ -330,11 +471,7 @@ impl VideoDecoderBackend for MediaVideoDecoder {
                         self.eof = true;
                         return Ok(None);
                     }
-                    let packet = match self.pending.pop_front() {
-                        Some(p) => Some(p),
-                        None => self.demuxer.read().map_err(video_error)?,
-                    };
-                    match packet {
+                    match self.read_packet()? {
                         Some(p) if p.stream == self.video.index => {
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
@@ -353,13 +490,13 @@ impl VideoDecoderBackend for MediaVideoDecoder {
 
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         self.demuxer
-            .seek(position.saturating_add(self.stream_start))
+            .seek(position.saturating_add(self.origin))
             .map_err(video_error)?;
         self.decoder.flush();
-        self.pending.clear();
         self.eof = false;
         self.eof_sent = false;
         self.discard_until = Some(position);
+        self.last_pts = None;
         self.media.clear_cues();
         Ok(())
     }
@@ -389,16 +526,16 @@ impl VideoDecoderBackend for MediaVideoDecoder {
     }
 
     fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
-        if self
-            .info
-            .streams_of(StreamKind::Audio)
-            .nth(index as usize)
-            .is_none()
+        if !self
+            .media
+            .snapshot()
+            .audio_tracks
+            .iter()
+            .any(|t| t.index == index)
         {
             return Err(VideoError::Generic(format!("no audio track {index}")));
         }
         self.media.update(|m| m.selected_audio = Some(index));
-        let _ = self.selected_audio_stream();
         Ok(())
     }
 
@@ -424,13 +561,25 @@ impl VideoDecoderBackend for MediaVideoDecoder {
     }
 
     fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
-        let variants = self.media.snapshot().variants;
-        if let Some(i) = index {
-            if !variants.iter().any(|v| v.index == i) {
-                return Err(VideoError::Generic(format!("no variant {i}")));
+        let Some(adaptive) = self.adaptive.as_mut() else {
+            return Err(VideoError::UnsupportedFormat(
+                "stream is not adaptive".to_string(),
+            ));
+        };
+        match index {
+            None => adaptive.pinned = None,
+            Some(i) => {
+                if adaptive.map.variants.get(i as usize).is_none() {
+                    return Err(VideoError::Generic(format!("no variant {i}")));
+                }
+                adaptive.pinned = Some(i as usize);
+                adaptive.abr.pin(i as usize);
             }
         }
         self.media.update(|m| m.selected_variant = index);
+        if let Some(i) = index {
+            self.switch_variant(i as usize)?;
+        }
         Ok(())
     }
 
@@ -442,10 +591,14 @@ impl VideoDecoderBackend for MediaVideoDecoder {
 }
 
 pub struct MediaAudioDecoder {
+    providers: Arc<MediaProviders>,
     demuxer: Box<dyn Demuxer>,
     decoder: Box<dyn AudioDecode>,
     stream: StreamInfo,
+    audio_streams: Vec<usize>,
     output: AudioOutput,
+    origin: Duration,
+    relative: bool,
     eof_sent: bool,
     eof: bool,
     seeking: bool,
@@ -457,12 +610,25 @@ const MAX_EMPTY_AFTER_SEEK: u32 = 100;
 impl MediaAudioDecoder {
     pub fn open(
         url: &str,
-        providers: &MediaProviders,
+        providers: Arc<MediaProviders>,
         output: AudioOutput,
+        relative: bool,
     ) -> Result<Self, MediaError> {
         let mut demuxer = providers.demuxer.open(url)?;
-        let stream = demuxer
-            .info()
+        let info = demuxer.info().clone();
+        let tracks: Vec<usize> = {
+            let extra: Vec<usize> = info
+                .programs
+                .iter()
+                .skip(1)
+                .flat_map(|p| p.streams.iter().copied())
+                .collect();
+            info.streams_of(StreamKind::Audio)
+                .map(|s| s.index)
+                .filter(|i| !extra.contains(i))
+                .collect()
+        };
+        let stream = info
             .best(StreamKind::Audio)
             .cloned()
             .ok_or_else(|| MediaError::Open("No audio stream found".into()))?;
@@ -473,10 +639,14 @@ impl MediaAudioDecoder {
         let decoder = providers.audio.open(&stream, output)?;
         demuxer.set_active_streams(&[stream.index])?;
         Ok(Self {
+            providers,
             demuxer,
             decoder,
             stream,
+            audio_streams: tracks,
             output,
+            origin: info.origin(),
+            relative,
             eof_sent: false,
             eof: false,
             seeking: false,
@@ -496,15 +666,48 @@ impl MediaAudioDecoder {
         self.demuxer.info().duration
     }
 
+    pub fn set_output_rate(&mut self, sample_rate: u32) {
+        self.output.sample_rate = sample_rate.max(1);
+        self.decoder.set_output_rate(sample_rate);
+    }
+
+    pub fn select_track(&mut self, track: u32) -> Result<(), MediaError> {
+        let index = *self
+            .audio_streams
+            .get(track as usize)
+            .ok_or_else(|| MediaError::Unsupported(format!("no audio track {track}")))?;
+        let stream = self
+            .demuxer
+            .info()
+            .streams
+            .get(index)
+            .cloned()
+            .ok_or_else(|| MediaError::Unsupported(format!("no stream {index}")))?;
+        self.providers
+            .audio
+            .supports(&stream)
+            .map_err(MediaError::Unsupported)?;
+        let decoder = self.providers.audio.open(&stream, self.output)?;
+        self.demuxer.set_active_streams(&[index])?;
+        self.decoder = decoder;
+        self.stream = stream;
+        self.eof = false;
+        self.eof_sent = false;
+        Ok(())
+    }
+
     pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, MediaError> {
         if self.eof {
             return Ok(None);
         }
         loop {
             match self.decoder.receive()? {
-                Receive::Item(samples) => {
+                Receive::Item(mut samples) => {
                     self.seeking = false;
                     self.empty_after_seek = 0;
+                    if self.relative {
+                        samples.pts = samples.pts.saturating_sub(self.origin);
+                    }
                     return Ok(Some(samples));
                 }
                 Receive::Finished => {
@@ -542,12 +745,106 @@ impl MediaAudioDecoder {
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
-        self.demuxer.seek(position)?;
+        let target = if self.relative {
+            position.saturating_add(self.origin)
+        } else {
+            position
+        };
+        self.demuxer.seek(target)?;
         self.decoder.flush();
         self.eof = false;
         self.eof_sent = false;
         self.seeking = true;
         self.empty_after_seek = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_backend::ProgramInfo;
+
+    fn video(index: usize, h: u32) -> StreamInfo {
+        StreamInfo {
+            index,
+            kind: StreamKind::Video,
+            codec: "h264".into(),
+            extradata: Vec::new(),
+            native: Default::default(),
+            profile: None,
+            bit_depth: Some(8),
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            hearing_impaired: false,
+            bitmap_subtitle: false,
+            width: h * 16 / 9,
+            height: h,
+            frame_rate: None,
+            pixel_aspect_ratio: None,
+            channels: 0,
+            sample_rate: 0,
+            bit_rate: 0,
+            time_base: (1, 90_000),
+            start_time: None,
+        }
+    }
+
+    fn hls_info() -> ContainerInfo {
+        ContainerInfo {
+            streams: vec![video(0, 360), video(1, 180), video(2, 270)],
+            programs: vec![
+                ProgramInfo {
+                    index: 0,
+                    bit_rate: 1_500_000,
+                    width: Some(640),
+                    height: Some(360),
+                    streams: vec![0],
+                },
+                ProgramInfo {
+                    index: 1,
+                    bit_rate: 400_000,
+                    width: Some(320),
+                    height: Some(180),
+                    streams: vec![1],
+                },
+                ProgramInfo {
+                    index: 2,
+                    bit_rate: 800_000,
+                    width: Some(480),
+                    height: Some(270),
+                    streams: vec![2],
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn variants_are_ordered_by_height_and_map_back_to_programs() {
+        let map = variant_map(&hls_info());
+        let heights: Vec<_> = map.variants.iter().map(|v| v.height).collect();
+        assert_eq!(heights, vec![Some(360), Some(270), Some(180)]);
+        assert_eq!(map.program_of, vec![0, 2, 1]);
+        assert!(map.variants.iter().all(|v| v.uri.is_none()));
+        assert_eq!(map.variants[1].index, 1);
+    }
+
+    #[test]
+    fn program_video_stream_finds_the_video_of_a_program() {
+        let info = hls_info();
+        assert_eq!(program_video_stream(&info, 2), Some(2));
+        assert_eq!(program_video_stream(&info, 9), None);
+    }
+
+    #[test]
+    fn programs_without_a_bitrate_are_not_variants() {
+        let mut info = hls_info();
+        for p in &mut info.programs {
+            p.bit_rate = 0;
+        }
+        assert!(variant_map(&info).variants.is_empty());
     }
 }

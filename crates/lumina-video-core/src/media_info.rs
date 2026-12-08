@@ -61,6 +61,7 @@ pub struct MediaInfo {
     pub selected_audio: Option<u32>,
     pub selected_subtitle: Option<u32>,
     pub selected_variant: Option<u32>,
+    pub active_variant: Option<u32>,
     pub speed: f32,
 }
 

@@ -93,6 +93,7 @@ struct AudioHandleInner {
     /// True when cpal callback detects sustained ring buffer underrun.
     /// Set by cpal callback (audio thread), read by FrameScheduler (UI thread).
     audio_stalled: AtomicBool,
+    speed_bits: AtomicU32,
 }
 
 impl AudioHandle {
@@ -112,6 +113,7 @@ impl AudioHandle {
                 video_start_time_us_plus1: AtomicU64::new(0),
                 native_position_us: AtomicU64::new(0),
                 audio_stalled: AtomicBool::new(false),
+                speed_bits: AtomicU32::new(1.0f32.to_bits()),
             }),
         }
     }
@@ -176,7 +178,19 @@ impl AudioHandle {
         }
 
         let base = Duration::from_micros(base_plus1 - 1);
-        base + self.samples_played_duration()
+        base + self.samples_played_duration().mul_f32(self.speed())
+    }
+
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.inner.speed_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        if speed.is_finite() && speed > 0.0 {
+            self.inner
+                .speed_bits
+                .store(speed.to_bits(), Ordering::Relaxed);
+        }
     }
 
     /// Returns true if position is coming from native player (AVPlayer, GStreamer).
@@ -964,6 +978,23 @@ pub use placeholder_impl::AudioPlayer;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_scales_the_audio_clock() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(11));
+        h.set_speed(2.0);
+        assert_eq!(h.speed(), 2.0);
+        assert_eq!(h.position(), Duration::from_secs(12));
+        h.set_speed(f32::NAN);
+        h.set_speed(0.0);
+        h.set_speed(-1.0);
+        assert_eq!(h.speed(), 2.0);
+    }
 
     #[test]
     fn test_audio_handle_volume() {

@@ -1210,6 +1210,10 @@ pub trait VideoDecoderBackend: Send {
         }
     }
 
+    fn take_audio_feed(&mut self) -> Option<crate::media_backend::AudioFeed> {
+        None
+    }
+
     fn select_audio_track(&mut self, _index: u32) -> Result<(), VideoError> {
         Err(VideoError::UnsupportedFormat(
             "audio track selection".to_string(),
@@ -1319,6 +1323,10 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         (**self).decode_path()
+    }
+
+    fn take_audio_feed(&mut self) -> Option<crate::media_backend::AudioFeed> {
+        (**self).take_audio_feed()
     }
 
     fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {

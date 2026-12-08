@@ -266,24 +266,32 @@ impl CorePlayer {
 
             #[cfg(target_os = "linux")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                match ZeroCopyGStreamerDecoder::new(&url) {
-                    Ok(decoder) => {
+                let force_gstreamer = std::env::var("LUMINA_VIDEO_BACKEND")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("gstreamer"));
+                let ffmpeg_first = crate::media_backend::default_providers()
+                    .filter(|_| !force_gstreamer && cfg!(feature = "ffmpeg"));
+                let open_gstreamer = || {
+                    ZeroCopyGStreamerDecoder::new(&url).map(|decoder| {
                         *linux_metrics_holder.lock() = Some(Arc::clone(decoder.metrics()));
-                        Ok(Box::new(decoder) as Box<dyn VideoDecoderBackend + Send>)
-                    }
-                    #[cfg(feature = "ffmpeg")]
-                    Err(e) => {
-                        tracing::warn!("GStreamer could not open {url}, using FFmpeg: {e}");
-                        match crate::media_backend::default_providers() {
-                            Some(p) => {
-                                crate::media_decoder::MediaVideoDecoder::open(&url, Arc::new(p))
-                                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                        Box::new(decoder) as Box<dyn VideoDecoderBackend + Send>
+                    })
+                };
+                match ffmpeg_first {
+                    Some(providers) => {
+                        match crate::media_decoder::MediaVideoDecoder::open(
+                            &url,
+                            Arc::new(providers),
+                        ) {
+                            Ok(d) => Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "FFmpeg could not open {url}, trying GStreamer: {e}"
+                                );
+                                open_gstreamer()
                             }
-                            None => Err(e),
                         }
                     }
-                    #[cfg(not(feature = "ffmpeg"))]
-                    Err(e) => Err(e),
+                    None => open_gstreamer(),
                 }
             };
 
@@ -781,6 +789,10 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.select_audio(index);
         }
+        #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+        if let Some(ref audio_thread) = self.audio_thread {
+            audio_thread.select_audio(index);
+        }
     }
 
     pub fn select_subtitle_track(&mut self, index: Option<u32>) {
@@ -801,6 +813,10 @@ impl CorePlayer {
         }
         if let Some(ref thread) = self.decode_thread {
             thread.set_speed(speed);
+        }
+        #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+        if let Some(ref audio_thread) = self.audio_thread {
+            audio_thread.set_speed(speed);
         }
     }
 

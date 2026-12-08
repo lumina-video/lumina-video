@@ -838,6 +838,14 @@ impl AudioThread {
         let _ = self.command_tx.send(DecodeCommand::Seek(position));
     }
 
+    pub fn select_audio(&self, index: u32) {
+        let _ = self.command_tx.send(DecodeCommand::SelectAudio(index));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
+    }
+
     /// Stops the audio thread.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -863,6 +871,8 @@ fn process_audio_command(
     decoder: &mut AudioDecoder,
     producer: &crate::audio_ring_buffer::RingBufferProducer,
     first_samples: &mut bool,
+    handle: &crate::audio::AudioHandle,
+    base_rate: &u32,
 ) -> CommandResult {
     match cmd {
         DecodeCommand::Stop => CommandResult::Stop,
@@ -885,10 +895,24 @@ fn process_audio_command(
         // SetMuted and SetVolume are handled by the video decoder thread
         DecodeCommand::SetMuted(_)
         | DecodeCommand::SetVolume(_)
-        | DecodeCommand::SelectAudio(_)
         | DecodeCommand::SelectSubtitle(_)
-        | DecodeCommand::SelectVariant(_)
-        | DecodeCommand::SetSpeed(_) => CommandResult::Continue(None),
+        | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
+        DecodeCommand::SelectAudio(track) => {
+            *first_samples = true;
+            producer.request_flush();
+            if let Err(e) = decoder.select_track(track) {
+                tracing::warn!("Audio track selection failed: {e}");
+            } else if let Err(e) = decoder.seek(handle.position_for_sync()) {
+                tracing::debug!("Audio reseek after track change: {e}");
+            }
+            CommandResult::Seeking
+        }
+        DecodeCommand::SetSpeed(speed) => {
+            let rate = (*base_rate as f32 / speed).round().max(1.0) as u32;
+            decoder.set_output_rate(rate);
+            handle.set_speed(speed);
+            CommandResult::Continue(None)
+        }
     }
 }
 
@@ -924,7 +948,7 @@ fn audio_thread_main(
                 return;
             }
         };
-    let mut decoder = match AudioDecoder::new(&url, device_sample_rate) {
+    let mut decoder = match AudioDecoder::new_on_video_timeline(&url, device_sample_rate) {
         Ok(d) => d,
         Err(e) => {
             tracing::error!("Failed to create audio decoder: {}", e);
@@ -957,6 +981,8 @@ fn audio_thread_main(
                 &mut decoder,
                 &producer,
                 &mut first_samples,
+                &handle,
+                &device_sample_rate,
             ) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
@@ -982,6 +1008,8 @@ fn audio_thread_main(
                 &mut decoder,
                 &producer,
                 &mut first_samples,
+                &handle,
+                &device_sample_rate,
             ) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,

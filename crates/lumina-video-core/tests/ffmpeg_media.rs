@@ -154,6 +154,34 @@ fn the_decoder_only_sees_the_provider_traits() {
     assert_eq!(video.codec, "h264");
 }
 
+#[test]
+fn audio_resampling_follows_the_requested_rate_for_speed() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-speed");
+    let mkv = common::rich_mkv(&dir);
+    let count = |rate: u32| -> usize {
+        let mut a = AudioDecoder::new(mkv.to_str().unwrap(), 48_000).expect("audio open");
+        a.set_output_rate(rate);
+        let mut total = 0usize;
+        while let Some(s) = a.decode_next().unwrap() {
+            assert_eq!(s.sample_rate, rate);
+            total += s.data.len() / 2;
+        }
+        total
+    };
+    let normal = count(48_000);
+    let double = count(24_000);
+    let half = count(96_000);
+    let ratio = |a: usize, b: usize| a as f64 / b as f64;
+    assert!(
+        (ratio(double, normal) - 0.5).abs() < 0.03,
+        "{double} {normal}"
+    );
+    assert!((ratio(half, normal) - 2.0).abs() < 0.06, "{half} {normal}");
+}
+
 struct Never;
 
 impl HardwareProbe for Never {
