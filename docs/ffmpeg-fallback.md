@@ -327,6 +327,49 @@ Reading the numbers:
 
 Not measured on either box, so unverified: audio output through a real device (the fake sink variable `EGUI_VID_FAKE_AUDIO` is only read by the Linux GStreamer path, so on the Mac and Windows boxes the cpal output was opened for real, but whether sound came out was not checked), seek latency, a forced fallback (Media Foundation or AVFoundation failing mid stream), the FFmpeg path inside the egui demo, and a build of FFmpeg that is LGPL only on macOS (the Mac used the Homebrew build; slice 2166 builds the pinned LGPL one).
 
+## 14. Slice 5 results (issue 2165): MoQ video decode off GStreamer
+
+Bases: the slice is ac4a412 against 330d2be (the slice 4 head).
+
+What was there. `MoqGStreamerDecoder` (about 800 lines in `moq_decoder.rs`, GStreamer `appsrc`, `h264parse`, VA-API or `avdec_h264`, `appsink`) had no caller anywhere in the workspace: `VideoPlayer` builds `MoqDecoder`, and on Linux `MoqDecoder::decode_frame` returned a gray YUV frame with a TODO for FFmpeg. So live MoQ video on Linux and Windows showed gray frames. The GStreamer decoder is deleted and the gray placeholder is replaced by a real decoder.
+
+What changed:
+
+1. `media_backend.rs`: `RawCodec`, `RawVideoSpec`, `PacketFactory`, `RawVideoDecoder`, and `supports_raw` and `open_raw` on `VideoDecoderProvider`, so a decoder can be opened from a codec, its extradata and a size, with no container. The FFmpeg provider implements it with `AV_CODEC_FLAG_LOW_DELAY` and no frame threading.
+2. `media_decoder::open_raw_decoder` asks hardware providers first through `supports_raw` and falls back to software with the reason, the same rule as files.
+3. `moq_live_decode.rs` (new, `lumina-video`): `LiveVideoDecoder` waits for a keyframe, refuses H.264 without parameter sets (no catalog extradata and no Annex B start code), resyncs on a decode error, and returns frames with the packet's microsecond timestamp. `MoqDecoder` uses it on every platform except macOS (VideoToolbox stays) and Android (MediaCodec stays), and reports `hw_accel_type` from the decode path.
+4. The catalog codec name is mapped to `RawCodec` for H.264, H.265, AV1 and VP9.
+
+Tests: 3 live decoder tests against real H.264 access units (leading delta frames refused, every access unit then returns one frame with increasing timestamps, resync waits for the next keyframe, no parameter sets refused), 2 mapping tests, and `raw_access_units_decode_with_catalog_extradata_and_no_reorder_delay` in `ffmpeg_media` (50 access units in, 50 frames out with no reorder delay, first pts 0 and last 1960 ms).
+
+Gates: Linux fmt clean, clippy `-D warnings` clean for core, lumina-video and the demo with `moq` on, core suite 122 unit, 11 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 4 gpu_video, 1 split_av_hls, 0 failed; `lumina-video` with `moq`: 61 unit tests, 0 failed. macOS (copy of ac4a412, load 5.9 to 7.7): core 121 unit and 11 ffmpeg_media plus the rest, 0 failed; `lumina-video` with `moq` 56 unit, 0 failed. Windows (ac4a412, CPU load 17 to 32 percent): `ffmpeg_media` 11 passed.
+
+Not verified:
+
+1. MoQ video on Windows: `moq::worker` is compiled only on macOS, Linux and Android, so `lumina-video` with `moq` does not build on Windows. That is the same on origin/main (the call at `moq_decoder.rs` line 742 already fails there), and was not changed here. The Windows run of the `lumina-video` moq tests failed to compile for that reason and is not a pass.
+2. A real MoQ relay and publisher end to end. The tests feed real H.264 access units straight to the decoder; no network stream was played, and live latency and dropped frames were not measured.
+3. Linux hardware decode for MoQ: there is no hardware provider yet, so the decode path is software with the reason `no hardware decoder on this platform`. The old GStreamer path never ran either.
+4. Audio on MoQ is unchanged (`moq_audio.rs` already used its own Opus and AAC decoders).
+
+Filed while working: issue 2220, the core test `linux_media::tests::variant_fetch_gives_up_on_silent_server` fails with a rustls provider panic when the `moq` feature is on (also on 330d2be, so not caused by this slice; it passes without `moq`).
+
+## 14. Slice 5 results (issue 2165): the MoQ decoder off GStreamer
+
+Bases: against 330d2be (the slice 4 head), commit ac4a412 on this branch.
+
+What changed:
+
+1. `MoqGStreamerDecoder` (an appsrc, h264parse, VA-API or avdec pipeline, about 800 lines in `moq_decoder.rs`) is deleted. Nothing outside the file used it. `moq_decoder.rs` no longer mentions GStreamer.
+2. The decoder that Linux and Windows actually construct for a `moq://` URL, `MoqDecoder`, returned gray placeholder frames on every platform except macOS (a TODO in the code said FFmpeg was missing). It now decodes the real stream: `moq_live_decode.rs` opens a raw decoder through the new provider methods `supports_raw` and `open_raw` (`RawCodec`, `RawVideoSpec`, `RawVideoDecoder`, `PacketFactory` in `media_backend.rs`) with the catalog codec description as extradata, low delay flags and no frame threading, so each access unit returns its frame at once. `open_raw_decoder` in `media_decoder.rs` runs the same capability query as files: a hardware provider first, FFmpeg software otherwise, and the chosen path is logged.
+3. Frames before the first keyframe are refused, and an error resyncs on the next keyframe. H.264 data with no catalog description and no Annex B start code is refused instead of being fed to the decoder.
+4. macOS keeps VideoToolbox for MoQ, Android keeps MediaCodec.
+
+Tests: `raw_access_units_decode_with_catalog_extradata_and_no_reorder_delay` (core, 50 access units from a real MP4, every unit returns a frame, timestamps 0 to 1960 ms increasing); in `lumina-video` the codec name mapping, the Annex B check, `live_decoder_drops_leading_delta_frames_then_decodes_every_access_unit`, `a_resync_waits_for_the_next_keyframe` and `avc_data_without_parameter_sets_is_not_fed_to_the_decoder`.
+
+Gates: Linux `cargo fmt --all -- --check` clean, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean, `lumina-video-core` suite single threaded 122 unit, 11 ffmpeg_media, 4 hls_adaptive and the rest, 0 failed; `lumina-video` with `--features moq` 61 unit tests passed in the lib (load average 20 on 48 threads). macOS on the committed head: core suite 121 unit, 11 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 0 failed, and `lumina-video --features moq --lib` 56 passed (the live decoder module is not compiled on macOS), load 5.9 to 8.0 on 10 cores. Windows: `ffmpeg_media` 11 passed. The `moq` feature does not compile on Windows at all, before or after this change (the worker module is gated to macOS, Linux and Android), filed as issue 2224, so the live decoder is untested there.
+
+Not measured, so unverified: a run against a live MoQ relay (no relay or publisher was available here, so the full path from the network to the screen was not exercised, only the decoder fed real access units), decode latency per frame, CPU use against the GStreamer pipeline, H.265, VP9 and AV1 streams, and hardware decode (no hardware provider exists until the hwmedia work lands). Also found and filed as 2220: a core network test fails when the `moq` feature is on because rustls has two providers; it fails the same way before this change.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
