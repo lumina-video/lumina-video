@@ -185,6 +185,76 @@ fn audio_resampling_follows_the_requested_rate_for_speed() {
     assert!((ratio(half, normal) - 2.0).abs() < 0.06, "{half} {normal}");
 }
 
+fn avcc_stream_fixture() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if !common::ffmpeg_available() {
+        return None;
+    }
+    let dir = common::scratch_dir("raw-h264");
+    let mp4 = dir.join("raw.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .args(["-g", "25", "-bf", "0"])
+        .arg(&mp4)
+        .status()
+        .ok()?;
+    status.success().then_some((dir, mp4))
+}
+
+#[test]
+fn raw_access_units_decode_with_catalog_extradata_and_no_reorder_delay() {
+    use lumina_video_core::media_backend::{RawCodec, RawVideoSpec, Receive, StreamKind};
+    let Some((_dir, mp4)) = avcc_stream_fixture() else {
+        return;
+    };
+    let p = providers();
+    assert!(p.software_video.supports_raw(RawCodec::H264).is_ok());
+    let mut demux = p.demuxer.open(mp4.to_str().unwrap()).unwrap();
+    let video = demux.info().best(StreamKind::Video).unwrap().clone();
+    assert!(!video.extradata.is_empty());
+    let mut raw = p
+        .software_video
+        .open_raw(&RawVideoSpec {
+            codec: RawCodec::H264,
+            extradata: video.extradata.clone(),
+            width: video.width,
+            height: video.height,
+            low_latency: true,
+        })
+        .unwrap();
+    let mut frames = Vec::new();
+    let mut sent = 0u64;
+    while let Some(packet) = demux.read().unwrap() {
+        if packet.stream != video.index {
+            continue;
+        }
+        let pts_us = sent * 40_000;
+        let au = raw.packets.packet(packet.bytes(), pts_us, packet.keyframe);
+        raw.decoder.send(&au).unwrap();
+        sent += 1;
+        while let Receive::Item(f) = raw.decoder.receive().unwrap() {
+            frames.push(f.pts);
+        }
+        assert_eq!(
+            frames.len() as u64,
+            sent,
+            "low latency decode must return a frame for every access unit"
+        );
+    }
+    assert_eq!(sent, 50);
+    assert_eq!(frames[0], Duration::ZERO);
+    assert_eq!(frames[49], Duration::from_millis(1960));
+    assert!(frames.windows(2).all(|w| w[1] > w[0]));
+}
+
 struct Never;
 
 impl HardwareProbe for Never {

@@ -6,7 +6,8 @@ use crate::audio::AudioSamples;
 use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
     AudioDecode, AudioOutput, ContainerInfo, DecoderOptions, Demuxer, MediaError, MediaProviders,
-    Packet, Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode,
+    Packet, RawVideoDecoder, RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleDecode,
+    VideoDecode,
 };
 use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
@@ -15,6 +16,40 @@ use crate::media_info::{
 use crate::video::{
     DecodedFrame, HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata,
 };
+
+pub fn open_raw_decoder(
+    providers: &MediaProviders,
+    spec: &RawVideoSpec,
+    hardware_disabled: bool,
+) -> Result<(RawVideoDecoder, DecodePathInfo), MediaError> {
+    let mut reason = if hardware_disabled {
+        DecodePathReason::HardwareDisabledByHost
+    } else if providers.hardware_video.is_empty() {
+        DecodePathReason::CapabilityQuery("no hardware decoder on this platform".into())
+    } else {
+        DecodePathReason::CapabilityQuery("no hardware decoder supports this stream".into())
+    };
+    if !hardware_disabled {
+        for hw in &providers.hardware_video {
+            match hw.supports_raw(spec.codec) {
+                Ok(()) => match hw.open_raw(spec) {
+                    Ok(raw) => return Ok((raw, DecodePathInfo::hardware(hw.name()))),
+                    Err(e) => {
+                        tracing::warn!("{} failed to open: {e}", hw.name());
+                        reason = DecodePathReason::HardwareOpenFailed(e.to_string());
+                    }
+                },
+                Err(why) => reason = DecodePathReason::CapabilityQuery(why),
+            }
+        }
+    }
+    providers
+        .software_video
+        .supports_raw(spec.codec)
+        .map_err(MediaError::Unsupported)?;
+    let raw = providers.software_video.open_raw(spec)?;
+    Ok((raw, DecodePathInfo::software(reason)))
+}
 
 fn video_error(e: MediaError) -> VideoError {
     match e {

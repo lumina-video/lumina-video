@@ -270,6 +270,32 @@ pub trait SubtitleDecode: Send {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<SubtitleCue>, MediaError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawCodec {
+    H264,
+    H265,
+    Av1,
+    Vp9,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawVideoSpec {
+    pub codec: RawCodec,
+    pub extradata: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub low_latency: bool,
+}
+
+pub trait PacketFactory: Send {
+    fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet;
+}
+
+pub struct RawVideoDecoder {
+    pub decoder: Box<dyn VideoDecode>,
+    pub packets: Box<dyn PacketFactory>,
+}
+
 pub trait DemuxerProvider: Send + Sync {
     fn name(&self) -> &str;
     fn open(&self, url: &str) -> Result<Box<dyn Demuxer>, MediaError>;
@@ -278,6 +304,8 @@ pub trait DemuxerProvider: Send + Sync {
 pub trait VideoDecoderProvider: Send + Sync {
     fn name(&self) -> &str;
     fn supports(&self, stream: &StreamInfo) -> Result<(), String>;
+    fn supports_raw(&self, codec: RawCodec) -> Result<(), String>;
+    fn open_raw(&self, spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError>;
     fn open(
         &self,
         stream: &StreamInfo,

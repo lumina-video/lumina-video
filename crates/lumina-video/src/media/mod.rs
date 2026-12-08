@@ -111,6 +111,14 @@ pub mod moq;
 pub(crate) mod moq_audio;
 #[cfg(all(not(target_arch = "wasm32"), feature = "moq"))]
 pub mod moq_decoder;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    not(target_os = "android"),
+    not(target_os = "ios"),
+    feature = "moq"
+))]
+pub(crate) mod moq_live_decode;
 #[cfg(all(not(target_arch = "wasm32"), feature = "moq"))]
 pub mod nostr_discovery;
 

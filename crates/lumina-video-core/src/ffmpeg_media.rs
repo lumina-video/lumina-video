@@ -9,8 +9,9 @@ use crate::audio::AudioSamples;
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ChapterInfo, ContainerInfo,
     DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
-    NativeHandle, Packet, PacketPayload, ProgramInfo, Receive, StreamInfo, StreamKind, SubtitleCue,
-    SubtitleDecode, SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider,
+    NativeHandle, Packet, PacketFactory, PacketPayload, ProgramInfo, RawCodec, RawVideoDecoder,
+    RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleCue, SubtitleDecode,
+    SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider,
 };
 use crate::video::{CpuFrame, PixelFormat, Plane};
 
@@ -299,6 +300,40 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
             .ok_or_else(|| format!("no software decoder built for {}", stream.codec))
     }
 
+    fn supports_raw(&self, codec: RawCodec) -> Result<(), String> {
+        ffmpeg::decoder::find(raw_codec_id(codec))
+            .map(|_| ())
+            .ok_or_else(|| format!("no software decoder built for {codec:?}"))
+    }
+
+    fn open_raw(&self, spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError> {
+        init()?;
+        let codec = ffmpeg::decoder::find(raw_codec_id(spec.codec))
+            .ok_or_else(|| MediaError::Unsupported(format!("no decoder for {:?}", spec.codec)))?;
+        let mut context = ffmpeg::codec::context::Context::new_with_codec(codec);
+        if !spec.extradata.is_empty() {
+            context.set_extradata(Some(&spec.extradata));
+        }
+        if spec.low_latency {
+            context.set_flags(ffmpeg::codec::Flags::LOW_DELAY);
+            context.set_threading(ffmpeg::threading::Config::kind(
+                ffmpeg::threading::Type::None,
+            ));
+        }
+        let decoder = context
+            .decoder()
+            .video()
+            .map_err(|e| MediaError::Open(format!("open decoder: {e}")))?;
+        Ok(RawVideoDecoder {
+            decoder: Box::new(FfmpegVideoDecode {
+                decoder,
+                scaler: None,
+                time_base: (1, 1_000_000),
+            }),
+            packets: Box::new(FfPacketFactory),
+        })
+    }
+
     fn open(
         &self,
         stream: &StreamInfo,
@@ -319,6 +354,37 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
             scaler: None,
             time_base: stream.time_base,
         }))
+    }
+}
+
+fn raw_codec_id(codec: RawCodec) -> ffmpeg::codec::Id {
+    match codec {
+        RawCodec::H264 => ffmpeg::codec::Id::H264,
+        RawCodec::H265 => ffmpeg::codec::Id::HEVC,
+        RawCodec::Av1 => ffmpeg::codec::Id::AV1,
+        RawCodec::Vp9 => ffmpeg::codec::Id::VP9,
+    }
+}
+
+struct FfPacketFactory;
+
+impl PacketFactory for FfPacketFactory {
+    fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet {
+        let mut packet = ffmpeg::Packet::copy(data);
+        let ts = i64::try_from(pts_us).ok();
+        packet.set_pts(ts);
+        packet.set_dts(ts);
+        if keyframe {
+            packet.set_flags(ffmpeg::codec::packet::Flags::KEY);
+        }
+        Packet {
+            stream: 0,
+            pts: ts,
+            dts: ts,
+            duration: 0,
+            keyframe,
+            payload: Box::new(FfPacket(packet)),
+        }
     }
 }
 
