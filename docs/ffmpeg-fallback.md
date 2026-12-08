@@ -370,6 +370,39 @@ Gates: Linux `cargo fmt --all -- --check` clean, clippy `-D warnings` for core, 
 
 Not measured, so unverified: a run against a live MoQ relay (no relay or publisher was available here, so the full path from the network to the screen was not exercised, only the decoder fed real access units), decode latency per frame, CPU use against the GStreamer pipeline, H.265, VP9 and AV1 streams, and hardware decode (no hardware provider exists until the hwmedia work lands). Also found and filed as 2220: a core network test fails when the `moq` feature is on because rustls has two providers; it fails the same way before this change.
 
+## 15. Slice 6 results (issue 2166): CI and release with the LGPL FFmpeg
+
+Bases: dabfff3 against 0f6510e (the slice 5 head): 15 files, +771/-322.
+
+What was added or changed:
+
+1. `scripts/build-ffmpeg.sh` builds FFmpeg from the release tarball with a fixed configure line (`--disable-gpl --disable-nonfree --disable-version3`, shared, only the demuxers, decoders, parsers, protocols and bitstream filters the player uses). It refuses `FFMPEG_EXTRA_ARGS`, writes `CONFIGURE_LINE.txt`, `SOURCE_URL.txt` and `FFMPEG_VERSION.txt`, and runs the licence check on its own output.
+2. `scripts/check-ffmpeg-license.sh` fails on a GPL, version3 or nonfree option in the configure line and also reads the licence string compiled into `libavcodec` and `libavformat` (`libavcodec license: LGPL version 2.1 or later`), and fails when it finds fewer than two libraries.
+3. `scripts/check-no-gpl-ffmpeg.sh` fails when a workflow, script, flake, flatpak or packaging file enables a GPL option or installs x264 or x265.
+4. `scripts/write-third-party-licenses.sh` writes `THIRD_PARTY_LICENSES` (version, source URL, configure line, no patches, how to replace the libraries, the patent note).
+5. Workflows: `ci.yml` now builds and tests with the LGPL FFmpeg (Linux builds it from source and caches it, macOS builds it, Windows downloads the BtbN LGPL shared build) and the Windows job runs the same suites I ran by hand (core lib tests, `ffmpeg_media`, `hls_adaptive`); `package-ffmpeg.yml` builds the libraries on the three platforms and attaches them to a release; `release-linux.yml` ships a tarball, a .deb and an .rpm that carry the libraries in `/opt/lumina-video-demo/lib` plus the licence files, and no GStreamer dependency; `release-macos.yml` builds the LGPL FFmpeg and bundles it; new `release-windows.yml` makes a zip with the DLLs next to the exe.
+6. `crates/lumina-video-demo/build.rs` sets the runpath (`$ORIGIN/lib`, `$ORIGIN/../lib` on Linux, `@executable_path/../Frameworks` and `lib` on macOS) so the shipped libraries are replaceable.
+7. `vendor/README.md` is rewritten for FFmpeg (what is shipped, what we publish, replacing the libraries, patents); the README has a licensing section; the flatpak manifest builds a pinned LGPL FFmpeg 7.1.1 (sha256 checked against the tarball on this machine) instead of the GStreamer plugins; the AUR file and the flake no longer name GStreamer.
+
+What was run for real:
+
+| Check | Result |
+|---|---|
+| `scripts/build-ffmpeg.sh` on this machine (FFmpeg 7.1.1, 3 jobs) | built, licence check passed, libraries total 8,357,760 bytes |
+| `check-ffmpeg-license.sh` on that build | passes; on a configure line with `--enable-gpl` and `--enable-libx264` it fails; on the Debian 7.1.5 libraries (GPL) with a clean configure line it fails; on a directory with no libraries it fails |
+| `check-no-gpl-ffmpeg.sh` on the repository | passes |
+| release build of `lumina-video-demo` against that LGPL build, then `ldd` with `LD_LIBRARY_PATH` unset in a directory that holds the binary and `lib/` | all five FFmpeg libraries resolve to `lib/` next to the binary; the binary has `RUNPATH $ORIGIN/lib:$ORIGIN/../lib` |
+| `actionlint` on all workflows | no errors (only existing shellcheck notes on lines I did not change) |
+| `bash -n` on every script, `cargo fmt --all -- --check`, clippy `-D warnings` for core, lumina-video and the demo | clean |
+
+Not run, so unverified:
+
+1. Every GitHub Actions workflow. Nothing here can run Actions; they are linted only. The Windows and macOS jobs mirror the commands I ran by hand on the two boxes (Windows against the same BtbN LGPL FFmpeg 9.1 build, macOS only against Homebrew FFmpeg 9.1) but the macOS job builds FFmpeg 7.1.1 from source with `--enable-securetransport` and the Windows release job has never run.
+2. `build-ffmpeg.sh` on macOS and on Windows (`--toolchain=msvc` inside MSYS2). Only the Linux build was done.
+3. The `.deb`, `.rpm` and flatpak builds, and the macOS bundle step with the new library paths. The `install_name_tool` loop in `release-macos.yml` still rewrites Homebrew paths only; with the source build in `/usr/local/lumina-ffmpeg` it rewrites those paths too (they match `/usr/local`), which was not tested.
+4. The flake: `nix` is not installed here, so `flake.nix` was not evaluated.
+5. A real LGPL only FFmpeg on macOS: the Mac test run in slice 4 used Homebrew FFmpeg.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
