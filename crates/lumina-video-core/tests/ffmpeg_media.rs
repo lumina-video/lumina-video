@@ -142,6 +142,21 @@ fn audio_decoder_resamples_to_stereo_f32_on_mkv_and_mp4() {
 }
 
 #[test]
+fn the_ffmpeg_build_has_the_https_protocol_compiled_in() {
+    let p = providers();
+    let err = p
+        .demuxer
+        .open("https://127.0.0.1:9/never.m3u8")
+        .err()
+        .expect("nothing listens on port 9");
+    let text = err.to_string().to_ascii_lowercase();
+    assert!(
+        !text.contains("protocol not found"),
+        "this FFmpeg build cannot open https urls: {text}"
+    );
+}
+
+#[test]
 fn the_decoder_only_sees_the_provider_traits() {
     let Some((_dir, mkv)) = fixture() else { return };
     let p = providers();

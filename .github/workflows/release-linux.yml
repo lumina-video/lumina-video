@@ -53,7 +53,7 @@ jobs:
           sudo apt-get install -y \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
-            libasound2-dev libclang-dev nasm pkg-config
+            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev
 
       - name: Build LGPL FFmpeg
         run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-prefix"
@@ -123,7 +123,7 @@ jobs:
             "Section: video" \
             "Priority: optional" \
             "Architecture: amd64" \
-            "Depends: libvulkan1, libasound2t64 | libasound2" \
+            "Depends: libvulkan1, libasound2t64 | libasound2, libgnutls30t64 | libgnutls30" \
             "Maintainer: alltheseas <alltheseas@users.noreply.github.com>" \
             "Description: Hardware-accelerated video player demo for egui" \
             " lumina-video-demo demonstrates the lumina-video video player library." \
@@ -187,6 +187,7 @@ jobs:
             "AutoReqProv:    no" \
             "Requires:       vulkan-loader" \
             "Requires:       alsa-lib" \
+            "Requires:       gnutls" \
             "" \
             "%description" \
             "lumina-video-demo demonstrates the lumina-video video player library." \

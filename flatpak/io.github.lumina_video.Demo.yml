@@ -28,7 +28,7 @@ modules:
         --enable-decoder=h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,aac,aac_latm,mp3,mp3float,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le,ac3,eac3,mov_text,subrip,webvtt,ass,ssa,srt,dvdsub,pgssub
         --enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,mpeg4video
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata
-        --enable-swresample --enable-swscale --enable-pic
+        --enable-swresample --enable-swscale --enable-pic --disable-autodetect --enable-gnutls
       - make -j$FLATPAK_BUILDER_N_JOBS
       - make install
       - install -Dm644 COPYING.LGPLv2.1 /app/share/licenses/ffmpeg/COPYING.LGPLv2.1

@@ -399,6 +399,8 @@ What was run for real:
 | `actionlint` on all workflows | no errors (only existing shellcheck notes on lines I did not change) |
 | `bash -n` on every script, `cargo fmt --all -- --check`, clippy `-D warnings` for core, lumina-video and the demo | clean |
 
+A second finding, made by a parallel writer in this tree and then checked by me: the first LGPL build had HTTPS compiled out (`--disable-everything` removes TLS), so HLS and DASH over https would have failed with `protocol not found`. `build-ffmpeg.sh` now enables GnuTLS on Linux (LGPL, a runtime dependency of the libraries, listed in the deb and rpm dependencies), SecureTransport on macOS and Schannel on Windows, and refuses to continue when `CONFIG_HTTPS_PROTOCOL` is off. The Linux build with GnuTLS passes the licence check, and the new test `the_ffmpeg_build_has_the_https_protocol_compiled_in` passes against it (12 `ffmpeg_media` tests). The flatpak manifest uses the same flags and `libgnutls28-dev` is installed in the Linux jobs. I did not run a TLS handshake against a real https server; the test only shows that the protocol is built in. The macOS and Windows builds were not repeated with the TLS option.
+
 Not run, so unverified:
 
 1. Every GitHub Actions workflow. Nothing here can run Actions; they are linted only. The Windows and macOS jobs mirror the commands I ran by hand on the two boxes (Windows against the same BtbN LGPL FFmpeg 9.1 build, macOS only against Homebrew FFmpeg 9.1) but the macOS job builds FFmpeg 7.1.1 from source with `--enable-securetransport` (which I built by hand on the Mac) and the Windows release job has never run.
