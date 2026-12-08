@@ -267,6 +267,66 @@ One failure mode found while measuring: before frames were paced, FFmpeg ran far
 
 Open after this slice: hardware decode first on Linux (hwmedia provider, issue 2017 after the user's rebase), the DMABuf path for FFmpeg frames, a real audio device run, the HLS tests were only run against the system FFmpeg 7.1.5 (the 6.1 and 7.1 minimal builds were only run against the `ffmpeg_media` tests), and the removal of the GStreamer path in slice 2168.
 
+## 13. Slice 4 results (issue 2164): macOS and Windows wiring
+
+Bases: the code and docs of this slice are 5ac4327 against d89bc4d (the slice 3 head). Everything runs on one tree; the Mac and the Windows box each got a copy of the final or the previous commit, as stated per run below.
+
+What changed:
+
+1. `video_decoder.rs` is now a thin front door over `MediaVideoDecoder`: `FfmpegDecoder`, `FfmpegDecoderBuilder` and `HwAccelConfig` keep their API but the old macOS only FFmpeg code is gone. The FFmpeg audio thread, the ring buffer and `cpal` output are now built on Linux, macOS and Windows.
+2. macOS: AVFoundation with VideoToolbox stays first. A file AVFoundation refuses, or fails on, plays through FFmpeg (software, paced). `LUMINA_VIDEO_BACKEND=ffmpeg` forces FFmpeg for a paired run.
+3. Windows: Media Foundation stays first (feature `windows-native-video`). When it fails to open, or the feature is off, FFmpeg plays the file. `LUMINA_VIDEO_BACKEND=ffmpeg` forces FFmpeg.
+4. The demuxer turns `file://` URLs into plain paths, including `file://C:\dir\a.mp4` and `file:///C:/dir/a.mp4` on Windows (found when the Windows box refused to open a `file://` path).
+5. `CorePlayer::decode_path()` exposes the `DecodePathInfo` of the chosen decoder, and the bench prints it.
+6. The integration tests `ffmpeg_media` and `hls_adaptive` now run on all three platforms.
+
+Boxes: both were reachable. Mac: M1 Pro, macOS 26, Homebrew FFmpeg 9.1, 10 cores, built with `CARGO_BUILD_JOBS=3`, headless, the build directory is deleted afterwards. Windows: Ryzen 5 3600 with 32 GB, Windows 11 24H2, MSVC, the `rdpuser` account over ssh (its RDP session was left disconnected and untouched), built against the BtbN LGPL shared FFmpeg 9.1 (no GPL, no nonfree; DLLs next to the exe) and LLVM 20.1.8 for bindgen, both installed under `C:\Users\rdpuser\lumina-2159`.
+
+Gates, with the host load beside each:
+
+| Where | Run | Result | Load |
+|---|---|---|---|
+| Linux | `cargo fmt --all -- --check`, clippy `-D warnings` for core, lumina-video and the demo, whole core suite single threaded | clean, 122 unit, 10 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 4 gpu_video, 1 split_av_hls, 0 failed | 10.4 on 48 threads |
+| macOS (on 5ac4327) | whole core suite single threaded | 121 unit, 10 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, the 8 `macos_media_info` cases, 0 failed | 3.9 to 8.5 on 10 cores |
+| Windows (on ef0f069, the commit before the docs only commit) | `ffmpeg_media` 10 passed, `hls_adaptive` 4 passed, lib 130 passed | 0 failed | 18 to 32 percent CPU |
+
+Only the integration test files `ffmpeg_media` and `hls_adaptive` were run on Windows (plus the unit tests); the Linux only suites (`media_info`, `hls_variants`, `split_av_hls`) are not built there. The Windows test fixtures needed the full Gyan ffmpeg build (libx264, aac) on PATH because the LGPL build has no encoders; the player itself only uses the decoders.
+
+### Paired measurements: the platform's own decoder against FFmpeg software
+
+Same two 1080p30 H.264 files as slice 3 (`f1080.mp4`, `f1080.mkv`), 12 s runs, `playback_bench` release build, alternating order with an A/A pair per round. Raw runs with the load beside each are in `docs/bench/macos-native-vs-ffmpeg-mp4.txt`, `windows-native-vs-ffmpeg-mp4.txt` and `windows-native-vs-ffmpeg-mkv.txt`. Medians with the min to max range.
+
+macOS, MP4, AVFoundation with VideoToolbox against FFmpeg software (8 and 7 runs, load 2 to 4 on 10 cores). AVFoundation cannot open the MKV, so there is no native number for it; FFmpeg plays the MKV at 0.43 CPU seconds per second, 140 MB, first frame 25 ms.
+
+| Metric | AVFoundation (VideoToolbox) | FFmpeg software |
+|---|---|---|
+| Time to first frame, ms | 261 (246 to 264) | 20.8 (19.5 to 36.0) |
+| CPU, seconds per second | 0.998 (0.995 to 0.998) | 0.428 (0.421 to 0.429) |
+| Peak RSS, MB | 1380 (1155 to 1385) | 140 (138 to 147) |
+| Frames dropped in 12 s | 0 | 0 |
+| Largest gap between frames, ms | 33.3 | 33.3 |
+
+Windows, MP4, Media Foundation (D3D11VA) against FFmpeg software (8 and 7 runs, CPU load 13 to 76 percent):
+
+| Metric | Media Foundation | FFmpeg software |
+|---|---|---|
+| Time to first frame, ms | 346 (343 to 362) | 39.8 (28.6 to 54.8) |
+| CPU, seconds per second | 0.296 (0.242 to 0.305) | 0.279 (0.245 to 0.290) |
+| Peak RSS, MB | 146 (143 to 147) | 114 (113 to 114) |
+| Frames dropped | 2 per run | 0 |
+| Largest gap between frames, ms | 100 | 33.3 |
+
+Windows, MKV, 5 native and 4 FFmpeg runs (CPU load 14 to 51 percent): Media Foundation reports 15 frames per second for the MKV (`fps=15.00`, a 100 ms frame gap), 0.207 (0.188 to 0.221) CPU seconds per second, 136 MB, 357 ms to the first frame; FFmpeg reports 30 fps, 0.281 (0.258 to 0.322) CPU, 113 MB, 40 ms (28 to 45).
+
+Reading the numbers:
+
+1. Where FFmpeg is worse. On Windows with the MKV file FFmpeg uses more CPU than the Media Foundation path: 0.281 (0.258 to 0.322) against 0.207 (0.188 to 0.221) CPU seconds per second, ranges that do not overlap. That is software decode against D3D11VA, as designed. On Windows MP4 the two overlap (0.279 against 0.296), so no difference can be claimed. On macOS FFmpeg uses less CPU than the native path (0.43 against 1.00); that native number covers the whole AVPlayer pipeline and the 1.1 to 1.4 GB it holds, so it is not a decode cost alone. No difference was judged against an invented threshold; the A/A spreads above are the reference.
+2. Time to first frame is 8 to 13 times shorter with FFmpeg on both boxes (21 against 261 ms, 40 against 346 ms). I did not find out why the native paths take longer to start; an AVPlayer or Media Foundation pipeline setup is the likely cause and is unverified.
+3. Dropped frames: the Media Foundation run drops 2 (MP4) or 1 (MKV) frames and has a 100 ms largest gap; its output also reports a media span of 24.6 s in 12 s of wall time and 15 fps for the MKV, so that decoder's timestamps do not advance at wall speed in this bench. I did not investigate why; treat the Windows native frame counts, rates and gaps as unverified, and do not read them as a defect or a win for either side.
+4. FFmpeg never ran a hardware decode on either box (the `decode_path` line says `Software` with the reason `no hardware decoder on this platform`), which is correct for this slice: the native decoders are the hardware paths there, and FFmpeg is only the fallback.
+
+Not measured on either box, so unverified: audio output through a real device (the fake sink variable `EGUI_VID_FAKE_AUDIO` is only read by the Linux GStreamer path, so on the Mac and Windows boxes the cpal output was opened for real, but whether sound came out was not checked), seek latency, a forced fallback (Media Foundation or AVFoundation failing mid stream), the FFmpeg path inside the egui demo, and a build of FFmpeg that is LGPL only on macOS (the Mac used the Homebrew build; slice 2166 builds the pinned LGPL one).
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
