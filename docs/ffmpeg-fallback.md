@@ -199,6 +199,74 @@ Decisions that changed while writing the module:
 
 Not yet measured: the performance gate of section 8. Slice 2 adds no path that replaces an existing one by default (GStreamer on Linux uses FFmpeg only when it cannot open a file), so there is nothing to compare yet. The first paired numbers are taken in slice 2163, where the default changes.
 
+## 12. Slice 3 results (issue 2163): the Linux switch
+
+Bases: the diff stat of this slice is 16 files, +1435/-109, against 23c4097 (the trait refactor head). Against 4fd917d (slice 2 head) it is 16 files, +2839/-1049. Against origin/main (34ce31c) the whole branch so far is 20 files, +3996/-491.
+
+What changed:
+
+1. On Linux `CorePlayer` opens `MediaVideoDecoder` (FFmpeg through the provider traits) first and falls back to GStreamer only when FFmpeg cannot open the file. `LUMINA_VIDEO_BACKEND=gstreamer` forces the old path. FFmpeg runs its own audio thread and clock, the same one macOS used.
+2. Frames are paced against the clock in the decoder (`paced()`), so the queue holds about 300 ms instead of racing ahead of audio.
+3. Speed reaches the audio resampler (output rate is the device rate divided by the speed), the audio handle (`AudioHandle::speed` scales the audio position) and the scheduler rate. Tests: `speed_scales_the_audio_clock`, `audio_resampling_follows_the_requested_rate_for_speed`, `seek_keeps_playback_rate`, `speed_change_is_reported_and_scales_clock`.
+4. Audio track selection reseeks the audio thread to the current position.
+5. HLS variants come from libavformat programs. An `AbrController` (`abr.rs`) measures throughput from blocking reads (cached reads are ignored), picks the highest variant that fits with a 15 percent margin when stepping down and 50 percent when stepping up, needs three samples above the line before stepping up, and is overridden by `select_variant(Some(i))`; `None` returns to automatic. A switch reopens the video decoder on the new program's stream, discards frames up to the last shown timestamp and continues. Audio is not interrupted by a switch because it does not depend on the video program.
+6. The proof is `tests/hls_adaptive.rs` against the fake server in `tests/common` (`serve_with_rate`, a byte rate that the test changes while it plays). The test starts on the lowest variant, climbs on a fast link, steps down when the link is throttled to 60 kB/s, climbs again when it recovers, and asserts that timestamps never go backwards and that the largest gap between frames stays under 1.5 s. Three more tests cover a manual switch (no repeated frames), pinning and unpinning, and a non adaptive file refusing selection. Three consecutive runs of the HLS tests were green.
+
+Gates on this head: `cargo fmt --all -- --check` clean, `clippy -D warnings` clean for core, lumina-video and the demo, the whole `lumina-video-core` suite single threaded with lavapipe: 118 unit tests, 11 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 4 gpu_video, 1 split_av_hls (self skips: no `vapostproc` here), 0 failed.
+
+### Paired measurements
+
+Machine: AMD Ryzen Threadripper 9960X, 48 threads, kernel 6.12, release build of `examples/playback_bench`, two 30 s 1080p30 H.264 files with AAC audio (`testsrc2`, 6 Mb/s, one in MP4 and one in MKV, made with ffmpeg), 12 s per run, muted fake audio sink, no display. `scripts/bench-playback.sh` alternates the backends in the orders GStreamer, FFmpeg, GStreamer and FFmpeg, GStreamer, FFmpeg, so every round holds an A/A pair (the two runs of the same backend) as the spread. The load average (1 minute) is printed beside every run in the raw files; it was 5 to 15 on 48 threads during these runs (the machine was shared; the first single run at load 42 is not used). Rows are medians with the min to max range.
+
+GStreamer here picks the NVIDIA NVDEC decoder by default, the files decode on the GPU and the frames come back to the CPU. To compare software with software the second table sets `GST_PLUGIN_FEATURE_RANK` to zero for the NVIDIA and VA decoders, so GStreamer uses libav software decode. FFmpeg has no hardware path in this slice, so it is software in both tables.
+
+Table A, GStreamer with NVDEC against FFmpeg software, MP4, 9 runs each (load 5 to 15):
+
+| Metric | GStreamer (NVDEC) | FFmpeg software |
+|---|---|---|
+| Time to first frame, ms | 1164 (1059 to 1502) | 23.3 (23.1 to 29.8) |
+| CPU, seconds per second | 0.061 (0.054 to 0.067) | 0.137 (0.129 to 0.161) |
+| Peak RSS, MB | 585 (583 to 591) | 137 (136 to 139) |
+| Frames dropped in 12 s | 63 (54 to 72) | 0 |
+| Largest gap between frames, ms | 333 | 33 |
+
+Table B, both software, 5 rounds (7 to 8 FFmpeg runs and 8 GStreamer runs per file, load 7 to 15):
+
+| Metric | File | GStreamer software | FFmpeg software |
+|---|---|---|---|
+| Time to first frame, ms | MP4 | 52.4 (50.3 to 54.8) | 23.3 (21.4 to 25.9) |
+| | MKV | 52.4 (48.5 to 54.9) | 23.4 (21.1 to 27.4) |
+| CPU, seconds per second | MP4 | 0.192 (0.187 to 0.197) | 0.139 (0.128 to 0.146) |
+| | MKV | 0.190 (0.188 to 0.199) | 0.136 (0.134 to 0.143) |
+| Peak RSS, MB | MP4 | 536 (535 to 538) | 137 (136 to 138) |
+| | MKV | 536 (535 to 539) | 138 (137 to 141) |
+| Frames dropped in 12 s | MP4 | 67.5 (54 to 72) | 0 |
+| | MKV | 63 (54 to 81) | 0 |
+| Largest gap between frames, ms | MP4, MKV | 333 to 334 | 33 to 34 |
+
+Reading the numbers:
+
+1. Where FFmpeg is worse: CPU in Table A. FFmpeg decodes on the CPU (0.137 CPU seconds per second) while GStreamer used the GPU decoder (0.061). That is the cost of having no hardware path yet in this slice, and it is why hardware decode stays first in the design. The spread of the A/A pairs is under 0.01 for both, so the gap of 0.076 is real. Against GStreamer software (Table B) FFmpeg uses 0.05 less CPU per second, a gap far outside the A/A spread of about 0.01.
+2. Time to first frame: 23 ms against 1.1 s with NVDEC (the GPU decoder and its CUDA setup dominate) and 52 ms against 23 ms in software. The A/A spread is under 8 ms in software and 450 ms with NVDEC.
+3. Dropped frames: GStreamer drops 54 to 81 of about 360 frames in every run, in a bursty pattern (largest gap 333 ms) that does not change with the decoder. This is the `appsink` with `max_buffers(2)` and `drop(true)` in `linux_video.rs` combined with this bench's 4 ms poll, so part of it belongs to the bench driving a queue designed for a render loop; the same bench shows 0 drops for FFmpeg, whose frames are paced into the shared frame queue. Whether GStreamer drops in the real app render loop was not measured here, so this row is a bench result, not a claim about the app.
+4. Memory: 137 MB against 536 to 585 MB.
+5. Not measured: audio decode CPU in isolation, seek latency, and audio output through a real device (the bench uses a muted fake sink, and this host has no GPU surface test for the DMABuf path). Those stay open for the next measurement pass.
+
+Binary and library size (this machine, `du` of the files, no stripping):
+
+| Set | Bytes |
+|---|---|
+| GStreamer and glib libraries the bench links (10 files from `ldd`), plugins excluded | 7.7 MB |
+| Distro FFmpeg 7.1.5 (avcodec, avformat, avutil, swscale, swresample) | 21.9 MB |
+| Minimal LGPL FFmpeg 7.1.1 built for slice 2 | 8.4 MB |
+| `playback_bench` release binary | 7.1 MB |
+
+The GStreamer figure leaves out its plugin directory and the avcodec copy inside the libav plugin, so it understates what GStreamer needs; the minimal FFmpeg libraries are 8.4 MB in total.
+
+One failure mode found while measuring: before frames were paced, FFmpeg ran far ahead of the audio clock and the scheduler held frames back, which showed as media time running at about 2.2 times wall time. The pacing in `MediaVideoDecoder` fixed that. The A/V gap after the fix was not measured with a real audio device.
+
+Open after this slice: hardware decode first on Linux (hwmedia provider, issue 2017 after the user's rebase), the DMABuf path for FFmpeg frames, a real audio device run, the HLS tests were only run against the system FFmpeg 7.1.5 (the 6.1 and 7.1 minimal builds were only run against the `ffmpeg_media` tests), and the removal of the GStreamer path in slice 2168.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.

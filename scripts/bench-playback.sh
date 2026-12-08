@@ -11,10 +11,11 @@ run() {
     LUMINA_VIDEO_BACKEND=$backend env -u WAYLAND_DISPLAY -u DISPLAY "$bin" "$file" "$seconds" 2>/dev/null | tail -1
 }
 
-echo "backend round $(printf '%s' 'metrics')"
+echo "backend round load1 metrics"
 for i in $(seq 1 "$rounds"); do
     if (( i % 2 )); then order="gstreamer ffmpeg gstreamer"; else order="ffmpeg gstreamer ffmpeg"; fi
     for b in $order; do
-        echo "$b $i $(run "$b")"
+        load=$(cut -d' ' -f1 /proc/loadavg)
+        echo "$b $i $load $(run "$b")"
     done
 done
