@@ -53,6 +53,7 @@ impl Kind {
 struct Headers {
     sets: Vec<Vec<u8>>,
     nal_length: usize,
+    bit_depth: u8,
 }
 fn be16(data: &[u8], pos: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize)
@@ -74,7 +75,16 @@ fn avcc_headers(private: &[u8]) -> Option<Headers> {
         sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
         pos += 2 + len;
     }
-    Some(Headers { sets, nal_length })
+    let high_profile = matches!(private.get(1)?, 100 | 110 | 122 | 144);
+    let bit_depth = match private.get(pos + 1) {
+        Some(b) if high_profile => (b & 7) + 8,
+        _ => 8,
+    };
+    Some(Headers {
+        sets,
+        nal_length,
+        bit_depth,
+    })
 }
 
 fn hvcc_headers(private: &[u8]) -> Option<Headers> {
@@ -91,7 +101,12 @@ fn hvcc_headers(private: &[u8]) -> Option<Headers> {
             pos += 2 + len;
         }
     }
-    Some(Headers { sets, nal_length })
+    let bit_depth = (private.get(17)? & 7) + 8;
+    Some(Headers {
+        sets,
+        nal_length,
+        bit_depth,
+    })
 }
 
 fn to_annex_b(data: &[u8], nal_length: usize, kind: Kind) -> Option<(Vec<u8>, bool)> {
@@ -157,28 +172,38 @@ fn map_frame(frame: HwFrame) -> Result<VideoFrame, VideoError> {
             "hwmedia frame format {format:?}"
         )));
     }
-    let mut first = planes
-        .drain(..)
+    let mut planes = planes.into_iter();
+    let first = planes
         .next()
         .ok_or_else(|| VideoError::DecodeFailed("hwmedia frame has no plane".into()))?;
-    let stride = first.stride;
-    let luma_len = stride * frame.height as usize;
-    if first.data.len() < luma_len {
-        return Err(VideoError::DecodeFailed("short NV12 frame".into()));
-    }
-    let chroma = first.data.split_off(luma_len);
+    let (luma, chroma) = match planes.next() {
+        Some(chroma) => (first, chroma),
+        None => {
+            let mut first = first;
+            let luma_len = first.stride * frame.height as usize;
+            if first.data.len() < luma_len {
+                return Err(VideoError::DecodeFailed("short NV12 frame".into()));
+            }
+            let chroma_data = first.data.split_off(luma_len);
+            let chroma = hwmedia::Plane {
+                data: chroma_data,
+                stride: first.stride,
+            };
+            (first, chroma)
+        }
+    };
     let cpu = CpuFrame::new(
         PixelFormat::Nv12,
         frame.width,
         frame.height,
         vec![
             Plane {
-                data: first.data,
-                stride,
+                data: luma.data,
+                stride: luma.stride,
             },
             Plane {
-                data: chroma,
-                stride,
+                data: chroma.data,
+                stride: chroma.stride,
             },
         ],
     );
@@ -254,6 +279,17 @@ impl HwmediaDecoder {
             .iter()
             .flat_map(|set| [&[0u8, 0, 0, 1][..], set.as_slice()].concat())
             .collect();
+        let coded_depth = headers.bit_depth.max(
+            video
+                .colour()
+                .and_then(|c| c.bits_per_channel())
+                .unwrap_or(8) as u8,
+        );
+        if coded_depth > 8 {
+            return Err(VideoError::UnsupportedFormat(format!(
+                "hwmedia route plays 8 bit video, this track is {coded_depth} bit"
+            )));
+        }
         let config = VideoDecoderConfig {
             codec: kind.codec(),
             width,
@@ -434,9 +470,10 @@ impl VideoDecoderBackend for HwmediaDecoder {
         self.flush = None;
         self.eof = false;
         let ticks = mkv::duration_to_ticks(position, self.scale_ns);
-        self.file
-            .seek_keyframe(ticks)
-            .map_err(|e| VideoError::SeekFailed(e.0))?;
+        if let Err(e) = self.file.seek_keyframe(ticks) {
+            self.eof = true;
+            return Err(VideoError::SeekFailed(e.0));
+        }
         self.skip_before = Some(position);
         Ok(())
     }

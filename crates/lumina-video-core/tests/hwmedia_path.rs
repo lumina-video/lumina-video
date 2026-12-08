@@ -241,6 +241,18 @@ fn open_without_a_capability_names_hwmedia() {
 }
 
 #[test]
+fn ten_bit_track_is_refused_at_open_so_the_player_can_fall_back() {
+    let backend = hwmedia::default_backend();
+    let err = HwmediaDecoder::open_with(&fixture("counter_hevc_10bit.mkv"), backend.as_ref())
+        .err()
+        .expect("a 10 bit track must be refused");
+    match err {
+        VideoError::UnsupportedFormat(m) => assert!(m.contains("10 bit"), "{m}"),
+        other => panic!("wrong error {other:?}"),
+    }
+}
+
+#[test]
 fn missing_file_is_an_open_error() {
     let err = HwmediaDecoder::open("/nonexistent/none.mkv")
         .err()
