@@ -12,7 +12,7 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use crate::audio::AudioHandle;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 use crate::audio_decoder::AudioDecoder;
 use crate::sync_metrics::{StallType, SyncMetrics};
 use crate::video::{VideoDecoderBackend, VideoFrame};
@@ -774,7 +774,7 @@ fn decode_loop<D: VideoDecoderBackend>(
 
 /// An audio decode thread that decodes audio and sends samples to a channel.
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 pub struct AudioThread {
     /// Handle to the audio thread
     handle: Option<JoinHandle<()>>,
@@ -786,7 +786,7 @@ pub struct AudioThread {
     audio_handle: crate::audio::AudioHandle,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 impl AudioThread {
     /// Creates and starts a new audio decode thread.
     ///
@@ -845,7 +845,7 @@ impl AudioThread {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 impl Drop for AudioThread {
     fn drop(&mut self) {
         self.stop();
@@ -856,7 +856,7 @@ impl Drop for AudioThread {
 }
 
 /// Processes a single audio command. Returns the result to apply.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 fn process_audio_command(
     cmd: DecodeCommand,
     player: &mut crate::audio::AudioPlayer,
@@ -893,7 +893,7 @@ fn process_audio_command(
 }
 
 /// The main audio thread function - creates player and runs decode loop.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,

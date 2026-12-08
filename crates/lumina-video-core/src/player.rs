@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use poll_promise::Promise;
 
 use crate::audio::AudioHandle;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
 #[cfg(target_os = "linux")]
@@ -79,7 +79,7 @@ pub struct CorePlayer {
     /// Audio handle for volume/mute control
     audio_handle: AudioHandle,
     /// Audio decode/playback thread (macOS FFmpeg audio)
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
     audio_thread: Option<AudioThread>,
     /// Whether the player has completed initialization
     initialized: bool,
@@ -114,7 +114,7 @@ impl CorePlayer {
             decode_thread: None,
             scheduler,
             audio_handle,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
             audio_thread: None,
             initialized: false,
             url: url.into(),
@@ -152,7 +152,7 @@ impl CorePlayer {
             decode_thread: Some(decode_thread),
             scheduler,
             audio_handle,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
             audio_thread: None,
             initialized: true,
             url: url.into(),
@@ -271,6 +271,13 @@ impl CorePlayer {
                         *linux_metrics_holder.lock() = Some(Arc::clone(decoder.metrics()));
                         Ok(Box::new(decoder) as Box<dyn VideoDecoderBackend + Send>)
                     }
+                    #[cfg(feature = "ffmpeg")]
+                    Err(e) => {
+                        tracing::warn!("GStreamer could not open {url}, using FFmpeg: {e}");
+                        crate::ffmpeg_media::FfmpegVideoDecoder::open(&url)
+                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                    }
+                    #[cfg(not(feature = "ffmpeg"))]
                     Err(e) => Err(e),
                 }
             };
@@ -372,7 +379,7 @@ impl CorePlayer {
                 self.decode_thread = Some(decode_thread);
 
                 // Start FFmpeg audio thread on macOS if decoder doesn't handle audio
-                #[cfg(target_os = "macos")]
+                #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
                 if !uses_native_audio {
                     if let Some(audio_thread) = AudioThread::new(&self.url, metadata.start_time) {
                         self.audio_handle = audio_thread.handle();
@@ -429,7 +436,7 @@ impl CorePlayer {
             self.state = VideoState::Playing {
                 position: self.scheduler.position(),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
             }
@@ -452,7 +459,7 @@ impl CorePlayer {
             self.state = VideoState::Playing {
                 position: self.scheduler.position(),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
             }
@@ -467,7 +474,7 @@ impl CorePlayer {
             self.state = VideoState::Paused {
                 position: self.scheduler.position(),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.pause();
             }
@@ -484,7 +491,7 @@ impl CorePlayer {
             thread.seek(position);
             self.scheduler.seek(position);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.seek(position);
             }
@@ -826,7 +833,7 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.stop();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.stop();
         }

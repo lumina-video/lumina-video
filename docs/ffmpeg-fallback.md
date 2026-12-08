@@ -168,6 +168,37 @@ Each is filed as an issue in this repo, goal g1, backlog, in this order.
 
 PR 76 (drop FFmpeg on macOS) and PR 77 (hwmedia) are not touched by this plan. Slice 2 reads PR 77 but does not merge it. The decision about PR 76 belongs to the owner.
 
+## 9a. Decision change: constrained Linux targets
+
+Some Linux hosts of this library are appliance systems with no browser, no shell for users, no system package manager and no ALSA. For them:
+
+1. Audio output on Linux goes through PipeWire only. FFmpeg decodes and resamples to the PipeWire graph rate, and no ALSA device is opened by our code. Today `cpal` is the output on Linux and its backend is ALSA (reached through the PipeWire ALSA plugin on desktops). Replacing that with a native PipeWire stream is a separate slice, filed as its own issue, and it is not part of the FFmpeg slices.
+2. Distribution cannot depend on distro packages. The FFmpeg shared libraries we build (section 4) ship beside the binary, and the `.deb` and `.rpm` dependency lists are only one of the supported routes.
+3. Our FFmpeg build enables no ALSA, no device input and no external tools (`--disable-programs`, `--disable-avdevice`), so it adds no audio backend of its own.
+4. Nothing in the player may shell out. Test scripts that call the `ffmpeg` program stay in the test tree only.
+
+## 11. Slice 2 results (issue 2162)
+
+Built from the FFmpeg release tarballs with `--disable-gpl --disable-nonfree --disable-version3 --enable-shared --disable-programs --disable-avdevice --disable-avfilter --disable-postproc --disable-everything` plus the demuxer, decoder, parser and protocol lists of section 4, on this machine (3 jobs).
+
+| FFmpeg | libavcodec | libavformat | libavutil | libswscale | libswresample | total | build time |
+|---|---|---|---|---|---|---|---|
+| 6.1.2 | 6.4 MB | 684 KB | 1000 KB | 584 KB | 128 KB | about 8.8 MB | 46 s |
+| 7.1.1 | 5.5 MB | 736 KB | 1.1 MB | 624 KB | 124 KB | 8.0 MB total | 56 s |
+
+The distro build on this machine is about 22 MB for the same libraries (section 5), so the minimal LGPL build is about 8 MB, a third of it. These are `du` sizes of the unstripped shared objects.
+
+The `ffmpeg_media` integration tests (8 tests: software decode, tracks, chapters, subtitle cues, accurate seek, speed, audio on MKV and MP4, fallback with no hardware, handover mid stream) pass against both the 6.1.2 and the 7.1.1 minimal builds and against the Debian 7.1.5 system libraries. ffmpeg-next 9.1 builds against all three. The workspace dependency now disables the `device` and `filter` features, because the minimal build has no libavdevice or libavfilter and the player does not use them.
+
+Decisions that changed while writing the module:
+
+1. Software frames leave the decoder as planar YUV 4:2:0 or NV12 when FFmpeg produces them, and only other pixel formats go through swscale to RGBA. This avoids a CPU colour conversion in the common case.
+2. HLS variants are read from the libavformat programs (`variant_bitrate` metadata). Selecting a variant only records the choice for now. The bandwidth switcher is slice 2163.
+3. Speed is recorded and validated in the decoder. Applying it to audio (resampling) and the clock is done where the audio thread lives, in slice 2163.
+4. `FallbackDecoder` takes the hardware factory and the capability query as inputs, so the hardware backend (hwmedia or a platform decoder) is plugged in by the platform wiring and is not linked by this slice.
+
+Not yet measured: the performance gate of section 8. Slice 2 adds no path that replaces an existing one by default (GStreamer on Linux uses FFmpeg only when it cannot open a file), so there is nothing to compare yet. The first paired numbers are taken in slice 2163, where the default changes.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
@@ -179,3 +210,4 @@ PR 76 (drop FFmpeg on macOS) and PR 77 (hwmedia) are not touched by this plan. S
 7. Whether the flatpak runtime can carry our FFmpeg libraries or needs the runtime codec extension.
 8. Whether iOS should ever carry FFmpeg.
 9. Legal review of the patent paragraph for the project's distribution.
+10. Whether `cpal` offers a PipeWire backend at the version we pin, or a direct PipeWire client is needed.

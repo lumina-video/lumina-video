@@ -18,6 +18,12 @@
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod audio;
+pub mod decode_path;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod ffmpeg_media;
 pub mod media_info;
 pub mod subtitles;
 pub mod video;
@@ -47,7 +53,12 @@ pub mod triple_buffer;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod apple_media;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "windows"
+))]
 pub mod audio_decoder;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos_video;

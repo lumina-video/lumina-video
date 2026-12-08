@@ -1,0 +1,234 @@
+#![cfg(all(feature = "ffmpeg", target_os = "linux"))]
+
+mod common;
+
+use std::time::Duration;
+
+use lumina_video_core::audio_decoder::AudioDecoder;
+use lumina_video_core::decode_path::{
+    DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
+};
+use lumina_video_core::ffmpeg_media::FfmpegVideoDecoder;
+use lumina_video_core::media_info::SubtitleKind;
+use lumina_video_core::video::{PixelFormat, VideoDecoderBackend, VideoError};
+
+fn fixture() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return None;
+    }
+    let dir = common::scratch_dir("ffmpeg-media");
+    let mkv = common::rich_mkv(&dir);
+    Some((dir, mkv))
+}
+
+fn open(path: &std::path::Path) -> FfmpegVideoDecoder {
+    FfmpegVideoDecoder::open(path.to_str().unwrap()).expect("open")
+}
+
+#[test]
+fn software_decode_yields_planar_frames_from_zero() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let mut d = open(&mkv);
+    assert_eq!(d.metadata().width, 320);
+    assert_eq!(d.metadata().height, 240);
+    let first = d.decode_next().unwrap().unwrap();
+    assert_eq!(first.pts, Duration::ZERO);
+    let cpu = first.frame.as_cpu().unwrap();
+    assert_eq!(cpu.format, PixelFormat::Yuv420p);
+    assert_eq!(cpu.planes.len(), 3);
+    assert_eq!(cpu.planes[0].data.len(), 320 * 240);
+    let mut count = 1;
+    let mut last = first.pts;
+    while let Some(f) = d.decode_next().unwrap() {
+        assert!(f.pts >= last);
+        last = f.pts;
+        count += 1;
+    }
+    assert_eq!(count, 200);
+    assert!(d.is_eof());
+}
+
+#[test]
+fn tracks_chapters_and_subtitles_come_from_the_container() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let d = open(&mkv);
+    let info = d.media_info().unwrap().snapshot();
+    assert_eq!(info.audio_tracks.len(), 2);
+    assert_eq!(info.audio_tracks[0].language.as_deref(), Some("en"));
+    assert_eq!(info.audio_tracks[1].language.as_deref(), Some("fr"));
+    assert_eq!(
+        info.audio_tracks[0].title.as_deref(),
+        Some("English Stereo")
+    );
+    assert_eq!(info.subtitle_tracks.len(), 2);
+    assert!(info.subtitle_tracks[1].forced);
+    assert_eq!(info.subtitle_tracks[0].kind, SubtitleKind::Text);
+    assert_eq!(info.chapters.len(), 2);
+    assert_eq!(info.chapters[0].title.as_deref(), Some("Opening"));
+    assert_eq!(info.chapters[1].start, Duration::from_secs(4));
+    assert_eq!(info.speed, 1.0);
+}
+
+#[test]
+fn selecting_a_subtitle_track_produces_cues() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let mut d = open(&mkv);
+    d.select_subtitle_track(Some(1)).unwrap();
+    while d.decode_next().unwrap().is_some() {}
+    let media = d.media_info().unwrap();
+    assert_eq!(
+        media.cue_at(Duration::from_secs(1)).as_deref(),
+        Some("Bonjour")
+    );
+    assert_eq!(media.snapshot().selected_subtitle, Some(1));
+}
+
+#[test]
+fn seek_lands_on_the_requested_frame_not_the_keyframe() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let mut d = open(&mkv);
+    d.seek(Duration::from_millis(5_000)).unwrap();
+    let f = d.decode_next().unwrap().unwrap();
+    assert!(f.pts >= Duration::from_millis(5_000));
+    assert!(f.pts < Duration::from_millis(5_080));
+    d.seek(Duration::ZERO).unwrap();
+    assert_eq!(d.decode_next().unwrap().unwrap().pts, Duration::ZERO);
+}
+
+#[test]
+fn speed_is_validated_and_recorded() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let mut d = open(&mkv);
+    assert!(d.set_speed(0.1).is_err());
+    assert!(d.set_speed(f32::NAN).is_err());
+    d.set_speed(2.0).unwrap();
+    assert_eq!(d.media_info().unwrap().snapshot().speed, 2.0);
+}
+
+#[test]
+fn audio_decoder_resamples_to_stereo_f32_on_mkv_mp4_and_webm() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-audio");
+    let mkv = common::rich_mkv(&dir);
+    let mp4 = common::rich_mp4(&dir);
+    for path in [&mkv, &mp4] {
+        let mut a = AudioDecoder::new(path.to_str().unwrap(), 44_100).expect("audio open");
+        assert_eq!(a.metadata().sample_rate, 48_000);
+        let mut frames = 0usize;
+        let mut total = 0usize;
+        while let Some(s) = a.decode_next().unwrap() {
+            assert_eq!(s.channels, 2);
+            assert_eq!(s.sample_rate, 44_100);
+            assert_eq!(s.data.len() % 2, 0);
+            total += s.data.len() / 2;
+            frames += 1;
+        }
+        assert!(frames > 10);
+        let seconds = total as f64 / 44_100.0;
+        assert!((seconds - 8.0).abs() < 0.3, "{path:?}: {seconds}");
+    }
+}
+
+struct Never;
+
+impl HardwareProbe for Never {
+    fn probe(&self, _p: &StreamParams) -> Result<String, String> {
+        Err("capability query says no hardware for this stream".to_string())
+    }
+}
+
+#[test]
+fn no_hardware_plays_the_real_file_through_ffmpeg() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let url = mkv.to_str().unwrap().to_string();
+    let params = open(&mkv).stream_params();
+    assert_eq!(params.codec, "h264");
+    assert_eq!(params.bit_depth, 8);
+    let software: DecoderFactory = Box::new(move |_| {
+        FfmpegVideoDecoder::open(&url).map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+    });
+    let mut d = FallbackDecoder::open(&params, &Never, false, None, software).unwrap();
+    let info = d.decode_path();
+    assert_eq!(info.path, DecodePath::Software);
+    assert!(matches!(info.reason, DecodePathReason::CapabilityQuery(_)));
+    let mut n = 0;
+    while d.decode_next().unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 200);
+}
+
+struct FailsAfter {
+    inner: FfmpegVideoDecoder,
+    left: u32,
+}
+
+impl VideoDecoderBackend for FailsAfter {
+    fn open(_url: &str) -> Result<Self, VideoError> {
+        Err(VideoError::Generic("unused".into()))
+    }
+
+    fn decode_next(&mut self) -> Result<Option<lumina_video_core::video::VideoFrame>, VideoError> {
+        if self.left == 0 {
+            return Err(VideoError::DecodeFailed("device removed".into()));
+        }
+        self.left -= 1;
+        self.inner.decode_next()
+    }
+
+    fn seek(&mut self, p: Duration) -> Result<(), VideoError> {
+        self.inner.seek(p)
+    }
+
+    fn metadata(&self) -> &lumina_video_core::video::VideoMetadata {
+        self.inner.metadata()
+    }
+}
+
+struct Yes;
+
+impl HardwareProbe for Yes {
+    fn probe(&self, _p: &StreamParams) -> Result<String, String> {
+        Ok("fake-hw".to_string())
+    }
+}
+
+#[test]
+fn hardware_failing_mid_stream_hands_over_to_ffmpeg_with_continuous_pts() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let url = mkv.to_str().unwrap().to_string();
+    let params = open(&mkv).stream_params();
+    let hw_url = url.clone();
+    let hardware: DecoderFactory = Box::new(move |_| {
+        Ok(Box::new(FailsAfter {
+            inner: FfmpegVideoDecoder::open(&hw_url)?,
+            left: 50,
+        }))
+    });
+    let software: DecoderFactory = Box::new(move |_| {
+        FfmpegVideoDecoder::open(&url).map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+    });
+    let mut d = FallbackDecoder::open(&params, &Yes, false, Some(hardware), software).unwrap();
+    assert_eq!(
+        d.decode_path().path,
+        DecodePath::Hardware {
+            backend: "fake-hw".into()
+        }
+    );
+    let mut pts = Vec::new();
+    while let Some(f) = d.decode_next().unwrap() {
+        pts.push(f.pts);
+    }
+    assert_eq!(pts.len(), 200);
+    assert!(pts.windows(2).all(|w| w[1] > w[0]));
+    let info = d.decode_path();
+    assert_eq!(info.path, DecodePath::Software);
+    assert_eq!(info.switched_at, Some(Duration::from_millis(1_960)));
+    assert!(matches!(
+        info.reason,
+        DecodePathReason::HardwareFailedDuringPlayback(ref s) if s.contains("device removed")
+    ));
+}

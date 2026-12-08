@@ -55,7 +55,10 @@ pub struct AudioMetadata {
 // Real FFmpeg implementation (when feature is enabled)
 // ============================================================================
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 mod real_impl {
     use super::*;
     use ffmpeg_next as ffmpeg;
@@ -486,7 +489,10 @@ mod real_impl {
 // Placeholder implementation (when feature is disabled)
 // ============================================================================
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
 mod placeholder_impl {
     use super::*;
 
@@ -519,8 +525,14 @@ mod placeholder_impl {
 }
 
 // Re-export the appropriate implementation
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub use real_impl::AudioDecoder;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
 pub use placeholder_impl::AudioDecoder;

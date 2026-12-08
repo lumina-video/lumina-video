@@ -1201,6 +1201,15 @@ pub trait VideoDecoderBackend: Send {
         None
     }
 
+    fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
+        match self.hw_accel_type() {
+            HwAccelType::None => crate::decode_path::DecodePathInfo::software(
+                crate::decode_path::DecodePathReason::Requested,
+            ),
+            other => crate::decode_path::DecodePathInfo::hardware(format!("{other:?}")),
+        }
+    }
+
     fn select_audio_track(&mut self, _index: u32) -> Result<(), VideoError> {
         Err(VideoError::UnsupportedFormat(
             "audio track selection".to_string(),
@@ -1306,6 +1315,10 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
         (**self).media_info()
+    }
+
+    fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
+        (**self).decode_path()
     }
 
     fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
