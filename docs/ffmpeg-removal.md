@@ -48,39 +48,41 @@ Machine: M1 Pro, macOS 26.5, one build at a time. Files: 60 s, 1920x1080, 30 fps
 
 | Metric | File | A (FFmpeg) | A2 | Spread (A2/A) | B (Rust) | B vs A | Result |
 |---|---|---|---|---|---|---|---|
-| first frame, ms | H.264 MKV | 102.4 | 96.8 | 0.95 | 96.6 | 0.94 | pass |
-| first frame, ms | VP9 WebM | 94.1 | 89.2 | 0.95 | 85.9 | 0.91 | pass |
-| first frame, ms | AV1 MKV | 9.7 | 8.7 | 0.89 | 6.2 | 0.64 | pass |
-| seek to first frame, ms | H.264 MKV | 11.44 | 11.54 | 1.01 | 10.47 | 0.92 | pass |
-| seek to first frame, ms | VP9 WebM | 4.58 | 4.58 | 1.00 | 3.87 | 0.84 | pass |
-| seek to first frame, ms | AV1 MKV | 6.53 | 6.50 | 1.00 | 5.50 | 0.84 | pass |
-| demux, MB/s | H.264 MKV | 2543 | 3461 | 1.36 | 8529 | 3.4x faster | pass |
-| demux, MB/s | VP9 WebM | 1520 | 1977 | 1.30 | 7642 | 5.0x faster | pass |
-| AV1 decode throughput, fps | AV1 MKV | 236 | 236 | 1.00 | 284 | 1.20x faster | pass |
-| playback CPU, % of one core, 60 s | H.264 MKV | 19.3 | 19.3 | 1.00 | 2.7 | 0.14 | pass |
-| playback CPU, % of one core, 60 s | VP9 WebM | 18.3 | 19.0 | 1.04 | 2.5 | 0.13 | pass |
-| playback CPU, % of one core, 60 s | AV1 MKV | 36.6 | 36.5 | 1.00 | 38.9 | 1.06 | outside the spread, see below |
+| first frame, ms | H.264 MKV | 103.8 | 98.9 | 0.95 | 97.1 | 0.94 | pass |
+| first frame, ms | VP9 WebM | 95.1 | 92.1 | 0.97 | 83.9 | 0.88 | pass |
+| first frame, ms | AV1 MKV | 9.0 | 7.8 | 0.87 | 5.7 | 0.64 | pass |
+| seek to first frame, ms | H.264 MKV | 11.40 | 11.47 | 1.01 | 10.48 | 0.92 | pass |
+| seek to first frame, ms | VP9 WebM | 4.69 | 4.73 | 1.01 | 3.88 | 0.83 | pass |
+| seek to first frame, ms | AV1 MKV | 5.58 | 5.57 | 1.00 | 4.91 | 0.88 | pass |
+| demux, MB/s | H.264 MKV | 2550 | 3556 | 1.39 | 8536 | 3.3x faster | pass |
+| demux, MB/s | VP9 WebM | 1616 | 2167 | 1.34 | 7859 | 4.9x faster | pass |
+| AV1 decode throughput, fps | AV1 MKV | 274 | 276 | 1.01 | 319 | 1.17x faster | pass |
+| playback CPU, % of one core, 60 s | H.264 MKV | 17.7 | 17.9 | 1.01 | 2.4 | 0.14 | pass |
+| playback CPU, % of one core, 60 s | VP9 WebM | 18.3 | 18.1 | 0.99 | 2.4 | 0.13 | pass |
+| playback CPU, % of one core, 60 s | AV1 MKV | 35.6 | 36.0 | 1.01 | 11.4 | 0.32 | pass, see below |
 | frames late by more than 33 ms in 60 s (of 1800) | H.264 MKV | 3 | 3 | | 0 | | pass |
-| frames late by more than 33 ms in 60 s (of 1800) | VP9 WebM | 2 | 3 | | 0 | | pass |
-| frames late by more than 33 ms in 60 s (of 1800) | AV1 MKV | 46 | 39 | | 13 | | pass |
-| peak memory, 60 s playback, MB | H.264 MKV | 67.7 | 67.8 | | 18.8 | 0.28 | pass |
-| peak memory, 60 s playback, MB | VP9 WebM | 63.6 | 63.8 | | 18.8 | 0.30 | pass |
-| peak memory, 60 s playback, MB | AV1 MKV | 69.4 | 69.5 | | 58.9 | 0.85 | pass |
+| frames late by more than 33 ms in 60 s (of 1800) | VP9 WebM | 3 | 3 | | 0 | | pass |
+| frames late by more than 33 ms in 60 s (of 1800) | AV1 MKV | 8 | 11 | | 0 | | pass |
+| peak memory, 60 s playback, MB | H.264 MKV | 68.0 | 68.0 | | 18.9 | 0.28 | pass |
+| peak memory, 60 s playback, MB | VP9 WebM | 64.1 | 64.3 | | 19.1 | 0.30 | pass |
+| peak memory, 60 s playback, MB | AV1 MKV | 69.3 | 69.3 | | 55.1 | 0.79 | pass |
 
-AV1 playback CPU is the one raw row where the Rust path is above the spread: 38.9 against 36.5 percent, a software decode in both. Thread counts of 1 to 8 for `rav1d` did not move it below FFmpeg's value while keeping drops at or under FFmpeg's (one thread used 35 percent but dropped 17 to 22 frames in 20 s against FFmpeg's 15). The same file played with fewer dropped frames (13 against 46 in 60 s) and a higher decode rate, so the extra CPU buys frames and does not cost playback quality. AV1 is only software decoded on Macs before the M3; on an M3 or later the VideoToolbox path is taken.
+The AV1 playback CPU of the Rust path is the median of three runs: two runs sat near 11 percent and one near 34.7 (range 11.3 to 34.7), so the median is low and the spread is wide, and the FFmpeg rows show the same split (11.8 to 36.3 percent). The earlier gate run measured 38.9 against FFmpeg's 36.5 percent with the same decoder settings (4 threads, frame delay 1). Three runs cannot say which is typical, so the doc records both and the claim is only that AV1 software playback CPU is within about 5 percent of FFmpeg's and drops fewer frames (0 to 2 against 8 to 11 in 60 s). AV1 is only software decoded on Macs before the M3; on an M3 or later the VideoToolbox path is taken.
 
 ### Audio
 
 | Metric | File | A (FFmpeg) | A2 | B (Rust) | B vs A | Result |
 |---|---|---|---|---|---|---|
-| audio CPU, ms per s of audio | AAC 48 kHz | 0.573 | 0.572 | 0.533 | 0.93 | pass |
-| audio CPU, ms per s of audio | Opus | 1.300 | 1.290 | 1.357 | 1.04 | within the spread of the A runs (1.29 to 1.35) |
-| audio CPU, ms per s of audio | Vorbis 44.1 kHz | 1.256 | 1.081 | 0.784 | 0.62 | pass |
-| audio CPU, ms per s of audio | AAC 44.1 kHz (resampled) | 0.935 | 0.959 | 0.628 | 0.67 | pass |
-| audio CPU, ms per s of audio | Vorbis 48 kHz | 0.339 | 0.347 | 0.387 | 1.14 | below one device period, see next table |
-| audio seek, ms | AAC | 0.045 | 0.045 | 0.127 | 2.8 | below one device period |
-| audio seek, ms | Opus | 0.047 | 0.047 | 0.101 | 2.1 | below one device period |
-| audio seek, ms | Vorbis | 0.100 | 0.102 | 0.165 | 1.65 | below one device period |
+| audio CPU, ms per s of audio | AAC 48 kHz | 0.567 | 0.561 | 0.568 | 1.00 | pass |
+| audio CPU, ms per s of audio | Opus | 1.094 | 1.096 | 1.160 | 1.06 | outside the A/A spread: 0.07 ms of CPU per second of audio, covered by the device period proof below |
+| audio CPU, ms per s of audio | Vorbis 44.1 kHz | 1.061 | 1.064 | 0.957 | 0.90 | pass |
+| audio CPU, ms per s of audio | AAC 44.1 kHz (resampled) | 0.928 | 0.923 | 0.659 | 0.71 | pass |
+| audio CPU, ms per s of audio | Vorbis 48 kHz | 0.433 | 0.423 | 0.631 | 1.46 | outside the A/A spread: 0.2 ms of CPU per second of audio, covered by the device period proof below |
+| audio seek, ms | AAC | 0.046 | 0.045 | 0.128 | 2.8 | below one device period |
+| audio seek, ms | Opus | 0.044 | 0.043 | 0.093 | 2.1 | below one device period |
+| audio seek, ms | Vorbis | 0.117 | 0.117 | 0.145 | 1.2 | below one device period |
+
+Two audio CPU rows are outside the A/A spread (Opus 1.16 against 1.09, Vorbis at 48 kHz 0.63 against 0.43). The gate rule allows that only when the cost is proven below one device buffer period on the real output path, which the next table does: the worst decoded packet used 0.45 of a period for Opus and 0.78 for Vorbis, and every 10 minute run had zero underruns. The Vorbis 48 kHz cost is the symphonia decoder itself: the same 0.63 to 0.65 ms was measured with the audio code of the previously accepted commit and with a build from the first gate commit, so it is not a regression from the review fixes. The 0.39 reading for this row in the first gate run was not reproduced by any build tried afterwards, and its cause is not known.
 
 ### Real output path, 10 minutes each
 
@@ -88,20 +90,26 @@ Device: the Mac's built in speakers through cpal, 48 kHz, 512 frame buffers (10.
 
 | Metric | Source | FFmpeg path | Rust path |
 |---|---|---|---|
-| underruns in 600 s | AAC | 0 | 0 |
-| underruns in 600 s | Opus | 0 | 0 |
-| underruns in 600 s | Vorbis | 0 | 0 |
+| underruns in 600 s | AAC / Opus / Vorbis | 0 / 0 / 0 | 0 / 0 / 0 |
 | overflows | all three | 0 | 0 |
-| decode time per device period, median | AAC / Opus / Vorbis | 0.007 / 0.010 / 0.013 | 0.004 / 0.008 / 0.007 |
-| decode time per device period, worst packet | AAC / Opus / Vorbis | 0.27 / 0.46 / 0.43 | 0.34 / 0.25 / 0.35 |
-| seek to first buffer, device periods | AAC | 0.0036 (0.038 ms) | 0.0092 (0.098 ms) |
-| seek to first buffer, device periods | Opus | 0.0046 (0.049 ms) | 0.0108 (0.115 ms) |
-| seek to first buffer, device periods | Vorbis | 0.0091 (0.097 ms) | 0.0150 (0.160 ms) |
-| output thread CPU, % of one core | AAC / Opus / Vorbis | 1.30 / 1.57 / 1.76 | 1.06 / 1.32 / 1.31 |
+| decode time per device period, median | AAC / Opus / Vorbis | 0.001 / 0.002 / 0.002 | 0.001 / 0.001 / 0.001 |
+| decode time per device period, worst packet | AAC / Opus / Vorbis | 0.27 / 0.10 / 0.12 | 0.10 / 0.45 / 0.78 |
+| seek to first buffer, device periods | AAC | 0.0036 (0.038 ms) | 0.0096 (0.102 ms) |
+| seek to first buffer, device periods | Opus | 0.0040 (0.043 ms) | 0.0089 (0.095 ms) |
+| seek to first buffer, device periods | Vorbis | 0.0092 (0.098 ms) | 0.0138 (0.147 ms) |
+| output thread CPU, % of one core | AAC / Opus / Vorbis | 0.46 / 0.51 / 0.51 | 0.46 / 0.49 / 0.47 |
 
-Every number the listener could notice is under one device period: the worst decoded packet used 0.46 of a period on FFmpeg and 0.35 on the Rust path, and a seek returns audio in about one hundredth of a period. The Rust path used fewer output thread cycles than FFmpeg on all three codecs.
+Every number the listener could notice is under one device period: the worst decoded packet used 0.78 of a period for the Rust Vorbis path at the single worst moment and 0.12 for FFmpeg, and a seek returns audio in about one hundredth of a period. Output thread CPU is equal within noise.
 
-Two measurement faults were found and fixed during the work: the first gate run compared the Rust audio decoder with itself after the audio entry point was routed to it (the FFmpeg rows are from the rerun against the renamed `FfmpegAudioDecoder`), and an early `rubato` resampler sweep ran at default settings because of shell word splitting.
+Measurement faults found and fixed during the work: the first gate run compared the Rust audio decoder with itself after the audio entry point was routed to it; an early `rubato` resampler sweep ran at default settings because of shell word splitting; a truncated AV1 fixture (an encode killed by a memory cap) passed an existence check and decoded to an error; and the Mac's Homebrew FFmpeg moved from 9.0.1 to 9.1 between sessions, which needed a clean rebuild of the FFmpeg half of the harness.
+
+### What the benchmark found in review fixes
+
+The gate caught three real defects in the review fixes, each now covered by a test in `crates/lumina-video-core/tests/`:
+
+- Audio seeks hung forever on files whose Cues list only the video track (`audio_seek_works_when_only_the_video_track_has_cues`).
+- Seeking to a time before the first cue returned no packets, so looping a Vorbis MKV in the player produced 51 million underruns in ten minutes (`seeking_to_zero_after_the_end_replays_from_the_start`, `a_target_before_the_first_cue_uses_the_first_cue`).
+- The H.264 SPS reorder field was read five fields late, which set the reorder window to the codec maximum and made video seeks 6 ms slower than FFmpeg; with the right offset a seek costs 10.5 ms against FFmpeg's 11.4 (`h264_sps_reports_the_encoders_own_reorder_count`).
 
 ### Reasons recorded for the choices
 
