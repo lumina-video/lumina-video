@@ -429,6 +429,38 @@ Gates, with the load beside each: Linux (load 19 to 34 on 48 threads) fmt clean,
 
 Not verified: the 130 unit tests on Windows were run on the earlier and the final tree of this slice but the full Windows suite (hls_download, hls_offset) is not built there; the Linux only suites `hls_variants` and `media_info` do not run on macOS or Windows.
 
+## 17. Slice 8 results (issue 2168): GStreamer removed
+
+Bases: db5e200 against 41a238f (the slice 7 head). The code half of this slice was committed as 377f1e9 (17 files, +149/-5997 against 41a238f) and the docs and packaging half as db5e200.
+
+Every user of GStreamer before the removal (searched in `crates`, `scripts`, `.github`, `packaging`, `flatpak`, `flake.nix`, docs):
+
+1. `linux_video.rs` (2672 lines, the zero-copy decoder), `linux_video_gst.rs` (1500), `linux_media.rs` (444, track and chapter probing), `vendored_runtime.rs` (228): deleted.
+2. `crates/lumina-video/build.rs` (bundle download for `vendored-runtime`): reduced to the macOS SDKROOT warning.
+3. Cargo: `gstreamer`, `gstreamer-app`, `gstreamer-video`, `gstreamer-allocators` in both crates, `drm-fourcc` (used only by them), the `vendored-runtime` feature in both crates: removed. `Cargo.lock` has no `gstreamer` or `glib` entry any more.
+4. `player.rs`: the Linux open path is FFmpeg only; the `LUMINA_VIDEO_BACKEND=gstreamer` switch and the GStreamer fallback after an FFmpeg open failure are gone (an open failure is now an error).
+5. Public items removed: `ZeroCopyGStreamerDecoder`, `GStreamerDecoder`, `vendored_runtime`. Kept on purpose: `lumina_video::linux_video::{LinuxZeroCopyMetricsSnapshot, ZeroCopyMetrics}` and `VideoPlayer::linux_zero_copy_metrics()`, moved into a GStreamer free `linux_video.rs` with a unit test, because the demo, `play_url` and the hwmedia branch call them. They report no frames until a decoder feeds them. New: `VideoPlayer::decode_path()` and `lumina_video::media::decode_path`.
+6. Demo: the Linux panel no longer shows the GStreamer audio sink choices (the `EGUI_VID_*_AUDIO` variables were read only by the deleted code); it shows the decoder (hardware or FFmpeg software, and why).
+7. Files and workflows removed: `package-gstreamer.yml`, `scripts/fetch-vendor-libs.sh`, `vendor/linux-x86_64/.gitkeep`. Rewritten: README (Linux install, feature table, tree), `crates/lumina-video/README.md`, AGENTS.md (the table named a `linux-gstreamer-video` feature that never existed in Cargo.toml), CONTRIBUTING.md, docs/PLATFORMS.md, `packaging/debian` and `packaging/rpm` (FFmpeg dependencies instead of GStreamer plugins), the links workflow exclude, the bench script default baseline.
+8. Left alone: comments in `video.rs`, `audio.rs`, `frame_queue.rs`, `zero_copy.rs`, `moq/worker.rs` that mention GStreamer as an example, and the older design documents (`docs/AV-SYNC.md`, `docs/ios-foundation-plan.md`, `NATIVE_AV_SYNC.md`, `duf-moq-video-debug-history.md`), which describe history. `docs/ffmpeg-fallback.md` keeps its comparison sections.
+
+Proof the Linux player does not need GStreamer:
+
+| Check | Before (41a238f) | After (db5e200) |
+|---|---|---|
+| release `lumina-video-demo` size | 66,214,528 bytes | 64,580,576 bytes |
+| `NEEDED` libraries in the binary | 19, including libgstreamer, libgstbase, libgstvideo, libgstapp, libgstallocators, glib, gobject, gio | 11, none of those |
+| `ldd` of the binary built against the LGPL FFmpeg and placed in a directory with only `lib/` next to it, `LD_LIBRARY_PATH` unset | not run | resolves with no gst, glib, gobject, gio or cairo-gobject; FFmpeg from `lib/` |
+| running player (`play_url`, 9 s, headless sway, 1920x1080 H.264 file) | not run | decodes and shows the picture with the controls; `/proc/<pid>/maps` has no `libgst*`, `glib`, `gobject` or `gio`, and has `libavcodec`, `libavformat`, `libavutil`; log says `software decode path` |
+
+The screenshot showed the colour bars at 0:02 of 0:30 with the seek bar. The log also had `Failed to query audio device` (the sandbox has no sound card) and buffer underrun warnings in the first second; I did not check whether the underruns also happen on the previous commit, so I make no claim about them.
+
+Gates, with the load beside each: Linux (load 40 to 70 on 48 threads, so the timings are not comparable with earlier slices) fmt clean, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo; core suite single threaded 118 unit, 12 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 2 split_av_hls, 0 failed (the 4 unit tests that went were the GStreamer probe tests); `lumina-video` with `moq` 61 unit, 0 failed. macOS (copy of db5e200, load 4 to 8): core suite 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 2 split_av_hls, the 8 `macos_media_info` cases, and `lumina-video` with `moq` 56 unit, 0 failed. The GStreamer removal touches only Linux gated code, `Cargo.toml` and docs, so the Windows suite was not rerun for this slice; the last Windows run is slice 7.
+
+The hwmedia branch (issue 2017). Read only: `git merge-tree` of this branch against `issue-2017-shortest-path-hardware-decode-in-lumina` (merge base 34ce31c) reports conflicts in `Cargo.lock`, both `Cargo.toml`, `lumina-video-core/src/lib.rs`, `player.rs`, `linux_video.rs`, `linux_media.rs` (deleted here, modified there), `split_av_hls.rs`, `media/mod.rs`, `moq_decoder.rs` and `video_player.rs`. They are the files both sides changed; none of them was resolved or tried. What that branch needs from the GStreamer files and what I kept: it gates the GStreamer modules behind a `gstreamer` feature (now removed, so its `cfg(feature = "gstreamer")` lines and the `[features] gstreamer` entry in both manifests become dead and should be deleted when it rebases); it adds `audio_policy` hooks inside `linux_media.rs` (`decoder_present` asks GStreamer element names), which will need an FFmpeg decoder query instead; its `hwmedia_video::HwmediaDecoder` entry and the `hwmedia` feature do not touch the files I deleted, and `CorePlayer::open` there tries hwmedia first, which is compatible with the FFmpeg path here as the fallback. Its tests `frame_pacing`, `hls_offset`, `hls_variants`, `media_info`, `split_av_hls` are gated on `feature = "gstreamer"` and will need the same port as slices 3 and 7. The entry points it exposes (`HwmediaDecoder`, `poll_new_frame`, `Arc<VideoFrame>`) are untouched.
+
+Not verified: the Windows suite after this slice; the flatpak, deb and rpm builds with the new dependency lists; `nix` evaluation of the flake; the buffer underruns noted above.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
