@@ -1,0 +1,111 @@
+name: Release Windows
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build (e.g., 0.2.1)'
+        required: true
+        default: '0.2.1'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x86_64 zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get version
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION="$INPUT_VERSION"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM
+        run: choco install llvm -y
+
+      - name: Download the LGPL shared FFmpeg
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip' -OutFile ffmpeg-lgpl.zip
+          Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-x
+          $inner = Get-ChildItem ffmpeg-x -Directory | Select-Object -First 1
+          Move-Item $inner.FullName ffmpeg-lgpl
+
+      - name: Check the FFmpeg licence
+        shell: bash
+        run: |
+          for dll in ffmpeg-lgpl/bin/avcodec-*.dll ffmpeg-lgpl/bin/avformat-*.dll; do
+            found=$(strings -n 6 "$dll" | grep -E '^lib(avcodec|avformat) license: ' | head -n 1 || true)
+            echo "$dll: $found"
+            case "$found" in
+              *"license: LGPL version 2.1 or later") ;;
+              *) echo "not LGPL 2.1 or later" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Build release binary
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}\ffmpeg-lgpl
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: cargo build --release --locked --package lumina-video-demo
+
+      - name: Assemble the zip
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\lumina-video-demo.exe dist\
+          Copy-Item ffmpeg-lgpl\bin\*.dll dist\ -Exclude 'avdevice-*.dll','avfilter-*.dll'
+          Copy-Item LICENSE-MIT, LICENSE-APACHE dist\
+          Copy-Item ffmpeg-lgpl\LICENSE.txt dist\FFMPEG_LICENSE.txt -ErrorAction SilentlyContinue
+          @"
+          FFmpeg (LGPL shared build, BtbN FFmpeg-Builds, release n9.1)
+          The DLLs next to the executable are FFmpeg libraries under the GNU
+          Lesser General Public License 2.1 or later. Build scripts and source:
+          https://github.com/FFmpeg-Builds/FFmpeg-Builds and https://ffmpeg.org/releases/
+          Replace them with your own build of the same major versions
+          (avcodec-63, avformat-63, avutil-61, swscale-10, swresample-7); no
+          rebuild of the application is needed.
+          "@ | Out-File -Encoding utf8 dist\THIRD_PARTY_LICENSES
+          Compress-Archive -Path dist\* -DestinationPath "lumina-video-demo-$env:VERSION-windows-x86_64.zip"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: lumina-video-demo-*-windows-x86_64.zip
+
+  upload-release:
+    name: Upload to Release
+    needs: build-windows
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-zip
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip

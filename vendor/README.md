@@ -1,105 +1,64 @@
-# Vendored Runtime Libraries
+# Third party libraries shipped with release binaries
 
-This directory contains vendored runtime libraries for Linux.
+lumina-video release archives carry FFmpeg shared libraries. They are built from the
+FFmpeg release sources with this repository's `scripts/build-ffmpeg.sh`, as **LGPL 2.1 or
+later only**: no `--enable-gpl`, no `--enable-nonfree`, no `--enable-version3`, no x264,
+x265 or fdk-aac. `scripts/check-ffmpeg-license.sh` fails the build if any library reports
+another licence, and `scripts/check-no-gpl-ffmpeg.sh` fails CI if a GPL option appears in
+the repository.
 
-## Structure
+## What is shipped
 
-```text
-vendor/
-├── linux-x86_64/           # GStreamer for Linux
-│   ├── lib/                # Core libraries
-│   └── lib/gstreamer-1.0/  # Plugins
-└── README.md
-```
+| Platform | Libraries | How they are linked |
+|----------|-----------|---------------------|
+| Linux x86_64 (tarball, .deb, .rpm, Flatpak) | `libavcodec`, `libavformat`, `libavutil`, `libswresample`, `libswscale` (shared) | dynamic, found through `$ORIGIN/lib` |
+| macOS (app bundle) | the same libraries as `.dylib` in `Contents/Frameworks` | dynamic, `@executable_path/../Frameworks` |
+| Windows (zip) | `avcodec`, `avformat`, `avutil`, `swresample`, `swscale` DLLs next to the executable | dynamic |
 
-## What Gets Vendored
+Android and iOS builds do not contain FFmpeg.
 
-| Platform | Library | Feature | Purpose |
-|----------|---------|---------|---------|
-| Linux | GStreamer 1.24 | `vendored-runtime` | Video playback, zero-copy |
+## What we publish for the LGPL
 
-**macOS note**: macOS uses native AVFoundation for video. For MKV/WebM support via FFmpeg,
-run `./scripts/setup-macos-ffmpeg.sh` (one-time setup).
+Every release archive contains, next to the libraries:
 
-## LGPL Compliance
+- `THIRD_PARTY_LICENSES`: the licence summary and the replacement instructions
+- `CONFIGURE_LINE.txt`: the exact `./configure` line
+- `SOURCE_URL.txt` and `FFMPEG_VERSION.txt`: the upstream tarball the libraries came from
+- `LICENSE-MIT` and `LICENSE-APACHE` for lumina-video itself
 
-GStreamer is licensed under LGPL-2.1+.
+We apply no patches to FFmpeg. The sources are the unmodified tarball at
+https://ffmpeg.org/releases/. The GitHub Actions workflow `package-ffmpeg.yml` builds and
+uploads the same libraries for Linux, macOS and Windows as release assets.
 
-### Source Availability
-- GStreamer: https://gstreamer.freedesktop.org/src/
+## Replacing the libraries
 
-### Relinking Instructions
+The libraries are loaded dynamically, so you can use your own FFmpeg build instead:
 
-Users can replace vendored libraries with system versions:
+1. Build FFmpeg with `scripts/build-ffmpeg.sh <prefix>` (or your own configuration) at the
+   same major library versions (the file names under `lib/` show them).
+2. Copy the `.so`, `.dylib` or `.dll` files over the ones in the archive. No rebuild of
+   lumina-video is needed.
 
-**Linux (GStreamer):**
+If you link statically, you take on the LGPL duties for the combined work, including offering
+the object files needed to relink.
+
+## Building from source
+
 ```bash
-# Install system GStreamer
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-
-# Build without vendored-runtime
-cargo build  # (omit vendored-runtime feature)
+bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-lgpl"
+export PKG_CONFIG_PATH="$PWD/ffmpeg-lgpl/lib/pkgconfig"
+cargo build --release --package lumina-video-demo
 ```
 
-## Downloading Vendored Libraries
+A distro FFmpeg also works for development (it needs the libavformat, libavcodec,
+libswresample, libswscale and libavutil development packages). Distro builds are often
+GPL builds. Binaries you distribute that link such a build are your own licensing
+decision; the release archives from this repository never do.
 
-Libraries are downloaded automatically during build. For manual download:
+## Codec patents
 
-```bash
-# Linux
-./scripts/fetch-vendor-libs.sh linux-x86_64
-```
-
-## Runtime Deployment Layout
-
-When using the `vendored-runtime` feature, the binary expects libraries in specific
-locations relative to the executable. The build sets rpath to search these locations:
-
-```text
-your-app/                      # Executable directory
-├── your-binary                # Main executable
-├── vendor/
-│   └── linux-x86_64/
-│       └── lib/               # $ORIGIN/vendor/linux-x86_64/lib
-│           ├── libgstreamer-1.0.so.0
-│           ├── libgstapp-1.0.so.0
-│           └── gstreamer-1.0/  # Plugins
-└── lib/                       # Alternative: $ORIGIN/../lib
-    └── (libraries)            # For installations like /usr/bin + /usr/lib
-```
-
-### Deployment Options
-
-1. **Standalone bundle** (recommended for distribution):
-   ```text
-   my-app/
-   ├── my-app                    # Binary
-   └── vendor/linux-x86_64/lib/  # Copy from build's vendor/
-   ```
-
-2. **System-style installation** (e.g., deb/rpm packages):
-   ```text
-   /usr/
-   ├── bin/my-app               # Binary
-   └── lib/                     # Libraries ($ORIGIN/../lib)
-   ```
-
-3. **AppImage/Flatpak**: The runtime typically provides GStreamer 1.24+,
-   so vendored libraries are usually not needed.
-
-## Supported Platforms
-
-| Platform | Status | Size | Notes |
-|----------|--------|------|-------|
-| Linux x86_64 (Ubuntu 24.04+) | Supported | ~150MB | glibc 2.39+ required |
-| Linux x86_64 (Ubuntu 22.04) | Not supported | - | Use Nix, Flatpak, or PPA |
-| Linux aarch64 | Planned | - | |
-
-### Ubuntu 22.04 Compatibility
-
-The GStreamer bundle requires glibc 2.39+ (Ubuntu 24.04).
-For Ubuntu 22.04, use one of these alternatives:
-
-- **PPA**: `sudo add-apt-repository ppa:savoury1/multimedia` (GStreamer 1.24)
-- **Nix**: `nix develop github:lumina-video/lumina-video`
-- **Flatpak**: Bundle your app as Flatpak (runtime includes GStreamer 1.24+)
+H.264, HEVC and AAC may be covered by patent pools in some countries. The FFmpeg licence
+does not grant patent rights. A distributor who wants to avoid software HEVC or AAC decode
+can build FFmpeg without those decoders by removing them from the `--enable-decoder` list
+in `scripts/build-ffmpeg.sh`; the player then reports that no software path exists for
+that codec. This is not legal advice.

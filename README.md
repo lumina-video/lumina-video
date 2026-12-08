@@ -408,6 +408,10 @@ cargo run --package lumina-video-demo --features windows-native-video
 | `windows-native-video` | Enable Windows native video (opt-in until validated) |
 | `vendored-runtime` | Bundle GStreamer libraries with binary (Linux only, no system deps) |
 
+## FFmpeg and licensing
+
+FFmpeg is the demuxer, the audio decoder and the software video fallback on Linux, macOS and Windows. Release archives ship FFmpeg as shared libraries built from the unmodified FFmpeg sources as **LGPL 2.1 or later only** (`--disable-gpl --disable-nonfree --disable-version3`, no x264, x265 or fdk-aac). The libraries are loaded dynamically, so you can replace them with your own build of the same major versions without rebuilding the application. Each archive carries `THIRD_PARTY_LICENSES`, the exact configure line and the source URL. See `vendor/README.md` for the full plan, how to build the libraries with `scripts/build-ffmpeg.sh`, and the note on codec patents for software H.264, HEVC and AAC decode. If you link FFmpeg statically into your own binary, the LGPL duties for that combined work are yours.
+
 <details>
 <summary><b>Vendored Runtime (Linux)</b></summary>
 
