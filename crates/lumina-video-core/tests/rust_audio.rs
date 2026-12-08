@@ -213,6 +213,77 @@ fn legacy_aac_lc_without_codec_private_decodes() {
 }
 
 #[test]
+fn seeking_to_zero_after_the_end_replays_from_the_start() {
+    let dir = common::scratch_dir("rust-audio-rewind");
+    let Some(path) = common::ffmpeg_fixture(
+        &dir,
+        "rewind.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=160x120:r=25:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "25",
+            "-c:a",
+            common::vorbis_encoder(),
+            "-strict",
+            "-2",
+            "-ac",
+            "2",
+        ],
+    ) else {
+        return;
+    };
+    let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
+    let (first_pass, _, _) = drain(&mut decoder, usize::MAX);
+    assert!(first_pass > 0);
+    for round in 0..3 {
+        decoder.seek(Duration::ZERO).unwrap();
+        let (again, _, first_pts) = drain(&mut decoder, usize::MAX);
+        assert!(
+            again * 10 > first_pass * 9,
+            "round {round}: first pass {first_pass} frames, after rewind {again}"
+        );
+        assert!(first_pts < Duration::from_millis(100));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn decoding_to_the_end_then_seeking_to_zero_plays_again() {
+    for (codec, rate, name) in [
+        (common::vorbis_encoder(), 44_100, "loop-vorbis.mka"),
+        ("libopus", 48_000, "loop-opus.mka"),
+        ("aac", 44_100, "loop-aac.mka"),
+    ] {
+        let dir = common::scratch_dir("rust-audio-loop");
+        let Some(path) = make(&dir, name, codec, rate) else {
+            continue;
+        };
+        let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
+        let (first_pass, _, _) = drain(&mut decoder, usize::MAX);
+        assert!(first_pass > 0);
+        assert!(decoder.decode_next().unwrap().is_none());
+        decoder.seek(Duration::ZERO).unwrap();
+        let (second_pass, _, _) = drain(&mut decoder, usize::MAX);
+        assert!(
+            second_pass * 10 > first_pass * 9,
+            "{codec}: first pass {first_pass} frames, after seek to zero {second_pass}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn audio_seek_works_when_only_the_video_track_has_cues() {
     let dir = common::scratch_dir("rust-audio-videocues");
     let Some(path) = common::ffmpeg_fixture(

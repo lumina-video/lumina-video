@@ -311,13 +311,24 @@ fn parse_cue_points<R: Read + Seek>(
 }
 
 fn cue_at_or_before(cues: &[CuePoint], track: u64, ticks: u64) -> Option<CuePoint> {
-    cues.iter()
-        .rfind(|c| c.track == track && c.time <= ticks)
-        .copied()
+    let mut earliest = None;
+    let mut best = None;
+    for cue in cues.iter().filter(|c| c.track == track) {
+        if earliest.is_none() {
+            earliest = Some(*cue);
+        }
+        if cue.time <= ticks {
+            best = Some(*cue);
+        }
+    }
+    best.or(earliest)
 }
 
 fn cluster_cue_at_or_before(cues: &[CuePoint], ticks: u64) -> Option<CuePoint> {
-    cues.iter().rfind(|c| c.time <= ticks).copied()
+    cues.iter()
+        .rfind(|c| c.time <= ticks)
+        .copied()
+        .or_else(|| cues.first().copied())
 }
 
 impl MkvFile {
@@ -375,7 +386,11 @@ impl MkvFile {
             .redirect_to
             .store(cue.position, Ordering::Relaxed);
         self.state.armed.store(1, Ordering::Relaxed);
-        let target = if keyframe { cue.time } else { ticks };
+        let target = if keyframe {
+            cue.time
+        } else {
+            ticks.max(cue.time)
+        };
         self.demuxer_seek(target).map(|_| target)
     }
 
@@ -466,6 +481,14 @@ mod tests {
             time,
             position: time * 10,
         }
+    }
+
+    #[test]
+    fn a_target_before_the_first_cue_uses_the_first_cue() {
+        let cues = [cue(1, 3), cue(1, 2000)];
+        assert_eq!(cue_at_or_before(&cues, 1, 0).unwrap().time, 3);
+        assert_eq!(cluster_cue_at_or_before(&cues, 1).unwrap().time, 3);
+        assert!(cue_at_or_before(&cues, 2, 0).is_none());
     }
 
     #[test]
