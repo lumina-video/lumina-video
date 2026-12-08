@@ -209,6 +209,17 @@ fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
 
 pub struct FfmpegDemuxerProvider;
 
+pub fn input_location(url: &str) -> &str {
+    match url.strip_prefix("file://") {
+        Some(path) if cfg!(windows) => path
+            .strip_prefix('/')
+            .filter(|p| p.get(1..2) == Some(":"))
+            .unwrap_or(path),
+        Some(path) => path,
+        None => url,
+    }
+}
+
 impl DemuxerProvider for FfmpegDemuxerProvider {
     fn name(&self) -> &str {
         "ffmpeg"
@@ -216,7 +227,8 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
 
     fn open(&self, url: &str) -> Result<Box<dyn Demuxer>, MediaError> {
         init()?;
-        let input = ffmpeg::format::input(&url)
+        let location = input_location(url);
+        let input = ffmpeg::format::input(&location)
             .map_err(|e| MediaError::Open(format!("Failed to open {url}: {e}")))?;
         let info = container_info(&input);
         Ok(Box::new(FfmpegDemuxer { input, info }))
@@ -680,6 +692,18 @@ fn ass_text(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_urls_become_plain_paths() {
+        assert_eq!(input_location("http://h/x.m3u8"), "http://h/x.m3u8");
+        assert_eq!(input_location("/tmp/a.mp4"), "/tmp/a.mp4");
+        if cfg!(windows) {
+            assert_eq!(input_location("file://C:\\v\\a.mp4"), "C:\\v\\a.mp4");
+            assert_eq!(input_location("file:///C:/v/a.mp4"), "C:/v/a.mp4");
+        } else {
+            assert_eq!(input_location("file:///tmp/a.mp4"), "/tmp/a.mp4");
+        }
+    }
 
     #[test]
     fn ass_dialogue_text_is_extracted() {
