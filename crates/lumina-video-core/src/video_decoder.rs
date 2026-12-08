@@ -1,8 +1,3 @@
-//! Software video decoder front door kept for API compatibility.
-//!
-//! `FfmpegDecoder` is a thin wrapper over the provider traits in
-//! [`crate::media_backend`]. The backend (FFmpeg today) is chosen there.
-
 use std::time::Duration;
 
 use crate::video::{

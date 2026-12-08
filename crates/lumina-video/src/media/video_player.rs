@@ -514,7 +514,6 @@ impl VideoPlayer {
         self.core.linux_zero_copy_metrics()
     }
 
-    /// Returns which decoder is playing and why, once the decoder is open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn decode_path(&self) -> Option<super::decode_path::DecodePathInfo> {
         self.core.decode_path()
