@@ -17,7 +17,10 @@ use parking_lot::Mutex;
 use poll_promise::Promise;
 
 use crate::audio::AudioHandle;
-#[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
 #[cfg(target_os = "linux")]
@@ -79,7 +82,10 @@ pub struct CorePlayer {
     /// Audio handle for volume/mute control
     audio_handle: AudioHandle,
     /// Audio decode/playback thread (macOS FFmpeg audio)
-    #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     audio_thread: Option<AudioThread>,
     /// Whether the player has completed initialization
     initialized: bool,
@@ -114,7 +120,10 @@ impl CorePlayer {
             decode_thread: None,
             scheduler,
             audio_handle,
-            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             audio_thread: None,
             initialized: false,
             url: url.into(),
@@ -152,7 +161,10 @@ impl CorePlayer {
             decode_thread: Some(decode_thread),
             scheduler,
             audio_handle,
-            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             audio_thread: None,
             initialized: true,
             url: url.into(),
@@ -183,7 +195,10 @@ impl CorePlayer {
 
         #[cfg(target_os = "macos")]
         let macos_decoder_result: Option<Result<MacOSVideoDecoder, VideoError>> = {
-            if is_avfoundation_supported_container(&url) {
+            if is_avfoundation_supported_container(&url)
+                && !std::env::var("LUMINA_VIDEO_BACKEND")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("ffmpeg"))
+            {
                 tracing::info!("Initializing macOS VideoToolbox decoder on main thread");
                 Some(MacOSVideoDecoder::new(&url))
             } else {
@@ -230,13 +245,15 @@ impl CorePlayer {
                             "macOS VideoToolbox decoder failed, falling back to FFmpeg: {:?}",
                             e
                         );
-                        FfmpegDecoder::new(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                        FfmpegDecoder::new(&url).map(|d| {
+                            Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
+                        })
                     }
                     None => {
                         tracing::info!("Using FFmpeg for unsupported container format");
-                        FfmpegDecoder::new(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                        FfmpegDecoder::new(&url).map(|d| {
+                            Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
+                        })
                     }
                 }
             };
@@ -295,11 +312,43 @@ impl CorePlayer {
                 }
             };
 
-            #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+            #[cfg(target_os = "windows")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                use crate::windows_video::WindowsVideoDecoder;
-                WindowsVideoDecoder::open(&url)
-                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                let force_ffmpeg = std::env::var("LUMINA_VIDEO_BACKEND")
+                    .is_ok_and(|v| v.eq_ignore_ascii_case("ffmpeg"));
+                let ffmpeg =
+                    |reason: &str| -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
+                        tracing::info!("Using FFmpeg on Windows: {reason}");
+                        #[cfg(feature = "ffmpeg")]
+                        {
+                            crate::video_decoder::FfmpegDecoder::new(&url).map(|d| {
+                                Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
+                            })
+                        }
+                        #[cfg(not(feature = "ffmpeg"))]
+                        {
+                            Err(VideoError::DecoderInit(format!(
+                                "no FFmpeg backend built: {reason}"
+                            )))
+                        }
+                    };
+                #[cfg(feature = "windows-native-video")]
+                {
+                    use crate::windows_video::WindowsVideoDecoder;
+                    if force_ffmpeg {
+                        ffmpeg("requested by LUMINA_VIDEO_BACKEND")
+                    } else {
+                        match WindowsVideoDecoder::open(&url) {
+                            Ok(d) => Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>),
+                            Err(e) => ffmpeg(&format!("Media Foundation failed: {e}")),
+                        }
+                    }
+                }
+                #[cfg(not(feature = "windows-native-video"))]
+                {
+                    let _ = force_ffmpeg;
+                    ffmpeg("windows-native-video is not enabled")
+                }
             };
 
             #[cfg(not(any(
@@ -307,7 +356,7 @@ impl CorePlayer {
                 target_os = "ios",
                 target_os = "linux",
                 target_os = "macos",
-                all(target_os = "windows", feature = "windows-native-video"),
+                target_os = "windows",
             )))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 let _ = &url;
@@ -392,7 +441,10 @@ impl CorePlayer {
                 self.decode_thread = Some(decode_thread);
 
                 // Start FFmpeg audio thread on macOS if decoder doesn't handle audio
-                #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+                #[cfg(all(
+                    feature = "ffmpeg",
+                    any(target_os = "linux", target_os = "macos", target_os = "windows")
+                ))]
                 if !uses_native_audio {
                     if let Some(audio_thread) = AudioThread::new(&self.url, metadata.start_time) {
                         self.audio_handle = audio_thread.handle();
@@ -449,7 +501,10 @@ impl CorePlayer {
             self.state = VideoState::Playing {
                 position: self.scheduler.position(),
             };
-            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
             }
@@ -472,7 +527,10 @@ impl CorePlayer {
             self.state = VideoState::Playing {
                 position: self.scheduler.position(),
             };
-            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
             }
@@ -487,7 +545,10 @@ impl CorePlayer {
             self.state = VideoState::Paused {
                 position: self.scheduler.position(),
             };
-            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.pause();
             }
@@ -504,7 +565,10 @@ impl CorePlayer {
             thread.seek(position);
             self.scheduler.seek(position);
 
-            #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.seek(position);
             }
@@ -789,7 +853,10 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.select_audio(index);
         }
-        #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.select_audio(index);
         }
@@ -814,7 +881,10 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.set_speed(speed);
         }
-        #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.set_speed(speed);
         }
@@ -854,7 +924,10 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.stop();
         }
-        #[cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.stop();
         }

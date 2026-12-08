@@ -36,7 +36,12 @@ pub mod video;
 /// NOT semver-stable. Do not depend on this module directly from external crates.
 /// May change or be removed in any minor version.
 #[doc(hidden)]
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod audio_ring_buffer;
 
 // === Native-only modules (not available on wasm32) ===
@@ -66,7 +71,12 @@ pub mod apple_media;
 pub mod audio_decoder;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos_video;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux"
+))]
 pub mod video_decoder;
 
 #[cfg(target_os = "linux")]

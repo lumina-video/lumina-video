@@ -535,7 +535,12 @@ impl std::fmt::Debug for AudioSamples {
 // cpal-based audio player (macOS, Linux, Android)
 // ============================================================================
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 mod cpal_impl {
     use super::*;
     use crate::audio_ring_buffer::{
@@ -933,7 +938,12 @@ mod cpal_impl {
 // Placeholder implementation (platforms without cpal support)
 // ============================================================================
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 mod placeholder_impl {
     use super::*;
 
@@ -969,10 +979,20 @@ mod placeholder_impl {
 }
 
 // Re-export the appropriate implementation
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub use cpal_impl::AudioPlayer;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 pub use placeholder_impl::AudioPlayer;
 
 #[cfg(test)]

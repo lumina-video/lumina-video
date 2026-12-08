@@ -84,6 +84,7 @@ wgpu = { version = "30" }
 
 # Windows native Media Foundation decoder
 [target.'cfg(target_os = "windows")'.dependencies]
+cpal = { workspace = true }
 windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
