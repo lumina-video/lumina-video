@@ -40,6 +40,22 @@ struct GuardState {
     first_cluster: AtomicU64,
     redirect_to: AtomicU64,
     armed: AtomicU64,
+    source_error: std::sync::Mutex<Option<String>>,
+}
+
+impl GuardState {
+    fn record(&self, error: &std::io::Error) {
+        if let Ok(mut slot) = self.source_error.lock() {
+            slot.get_or_insert_with(|| error.to_string());
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        self.source_error
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
 }
 
 pub enum Source {
@@ -49,8 +65,19 @@ pub enum Source {
 
 impl Source {
     fn open(url: &str) -> Result<(Self, u64), MkvError> {
+        Self::open_with_deadline(url, None)
+    }
+
+    fn open_with_deadline(
+        url: &str,
+        deadline: Option<std::time::Duration>,
+    ) -> Result<(Self, u64), MkvError> {
         if url.starts_with("http://") || url.starts_with("https://") {
-            let reader = HttpRangeReader::open(url).map_err(MkvError)?;
+            let reader = match deadline {
+                Some(deadline) => HttpRangeReader::open_with_deadline(url, deadline),
+                None => HttpRangeReader::open(url),
+            }
+            .map_err(MkvError)?;
             let len = reader.len();
             return Ok((Source::Http(Box::new(reader)), len));
         }
@@ -95,6 +122,16 @@ const WINDOW: usize = 128 * 1024;
 
 impl Read for SeekGuard {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let result = self.read_inner(buf);
+        if let Err(error) = &result {
+            self.state.record(error);
+        }
+        result
+    }
+}
+
+impl SeekGuard {
+    fn read_inner(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() || self.pos >= self.len {
             return Ok(0);
         }
@@ -149,14 +186,26 @@ pub struct MkvFile {
     state: Arc<GuardState>,
     url: String,
     cues: Option<Vec<CuePoint>>,
+    scanned_keyframes: Vec<u64>,
+    scan_complete: bool,
+    scan_budget: Duration,
 }
+
+const KEYFRAME_SCAN_BUDGET: Duration = Duration::from_secs(10);
 
 pub fn local_path(url: &str) -> Result<&str, MkvError> {
     Ok(url.strip_prefix("file://").unwrap_or(url))
 }
 
 pub fn open(url: &str) -> Result<MkvFile, MkvError> {
-    let (file, len) = Source::open(url)?;
+    open_with_deadline(url, None)
+}
+
+pub fn open_with_deadline(
+    url: &str,
+    deadline: Option<std::time::Duration>,
+) -> Result<MkvFile, MkvError> {
+    let (file, len) = Source::open_with_deadline(url, deadline)?;
     let state = Arc::new(GuardState::default());
     let guard = SeekGuard {
         file,
@@ -174,6 +223,9 @@ pub fn open(url: &str) -> Result<MkvFile, MkvError> {
         state,
         url: url.to_string(),
         cues: None,
+        scanned_keyframes: Vec::new(),
+        scan_complete: false,
+        scan_budget: KEYFRAME_SCAN_BUDGET,
     })
 }
 
@@ -332,6 +384,10 @@ fn cluster_cue_at_or_before(cues: &[CuePoint], ticks: u64) -> Option<CuePoint> {
 }
 
 impl MkvFile {
+    pub fn set_keyframe_scan_budget(&mut self, budget: Duration) {
+        self.scan_budget = budget;
+    }
+
     pub fn reopen(&self) -> Result<MkvFile, MkvError> {
         open(&self.url)
     }
@@ -349,9 +405,11 @@ impl MkvFile {
     }
 
     pub fn next_frame(&mut self, frame: &mut Frame) -> Result<bool, MkvError> {
-        self.file
-            .next_frame(frame)
-            .map_err(|e| MkvError(format!("matroska read: {e}")))
+        let result = self.file.next_frame(frame);
+        if let Some(error) = self.state.take() {
+            return Err(MkvError(format!("matroska source: {error}")));
+        }
+        result.map_err(|e| MkvError(format!("matroska read: {e}")))
     }
 
     pub fn seek(&mut self, track: u64, ticks: u64) -> Result<u64, MkvError> {
@@ -395,27 +453,56 @@ impl MkvFile {
     }
 
     fn demuxer_seek(&mut self, ticks: u64) -> Result<(), MkvError> {
-        let result = self
-            .file
-            .seek(ticks)
-            .map_err(|e| MkvError(format!("matroska seek: {e}")));
+        let result = self.file.seek(ticks);
         self.state.armed.store(0, Ordering::Relaxed);
-        result
+        if let Some(error) = self.state.take() {
+            return Err(MkvError(format!("matroska source: {error}")));
+        }
+        result.map_err(|e| MkvError(format!("matroska seek: {e}")))
     }
 
     fn keyframe_at_or_before(&mut self, track: u64, ticks: u64) -> Result<u64, MkvError> {
+        let known = self
+            .scanned_keyframes
+            .iter()
+            .rfind(|t| **t <= ticks)
+            .copied();
+        let covered =
+            self.scan_complete || self.scanned_keyframes.last().is_some_and(|t| *t > ticks);
+        if covered {
+            return Ok(known.unwrap_or(0));
+        }
+        let deadline = std::time::Instant::now() + self.scan_budget;
         self.demuxer_seek(0)?;
         let mut frame = Frame::default();
-        let mut last = 0;
+        let mut reached_end = true;
         while next_frame_of(self, track, &mut frame)? {
+            if frame.is_keyframe == Some(true)
+                && self
+                    .scanned_keyframes
+                    .last()
+                    .is_none_or(|t| *t < frame.timestamp)
+            {
+                self.scanned_keyframes.push(frame.timestamp);
+            }
             if frame.timestamp > ticks {
+                reached_end = false;
                 break;
             }
-            if frame.is_keyframe == Some(true) {
-                last = frame.timestamp;
+            if std::time::Instant::now() >= deadline {
+                return Err(MkvError(
+                    "keyframe scan exceeded its time budget on a file without Cues".into(),
+                ));
             }
         }
-        Ok(last)
+        self.scan_complete = reached_end;
+        let found = self
+            .scanned_keyframes
+            .iter()
+            .rfind(|t| **t <= ticks)
+            .copied()
+            .unwrap_or(0);
+        Ok(found)
     }
 }
 

@@ -18,6 +18,7 @@ enum Mode {
     NoRanges,
     DowngradeAfterFirst,
     Stall,
+    StallAfter(usize),
 }
 
 struct Server {
@@ -96,8 +97,14 @@ fn serve(mut conn: TcpStream, body: &[u8], mode: Mode, ranges: &AtomicUsize) {
             std::thread::sleep(Duration::from_secs(60));
             return;
         }
+        if let Mode::StallAfter(served) = mode {
+            if ranges.load(Ordering::Relaxed) >= served {
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
+        }
         let honour = match mode {
-            Mode::Ranges => true,
+            Mode::Ranges | Mode::StallAfter(_) => true,
             Mode::DowngradeAfterFirst => ranges.load(Ordering::Relaxed) == 0,
             _ => false,
         };
@@ -221,6 +228,61 @@ fn server_without_range_support_still_plays() {
     let (file_frames, _) = count_frames_after_seek(path.to_str().unwrap(), 7.2);
     assert_eq!(http_frames, file_frames);
     assert_eq!(server.ranges.load(Ordering::Relaxed), 0);
+}
+
+fn big_build() -> Option<PathBuf> {
+    let dir = common::scratch_dir("mkv-http-big");
+    common::ffmpeg_fixture(
+        &dir,
+        "big.webm",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=25:d=6",
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "3M",
+            "-g",
+            "25",
+        ],
+    )
+}
+
+#[test]
+fn a_stall_during_playback_is_an_error_not_a_clean_end() {
+    let Some(path) = big_build() else { return };
+    let body = std::fs::read(&path).unwrap();
+    let ranges_in_file = body.len().div_ceil(256 * 1024);
+    assert!(
+        ranges_in_file >= 2,
+        "fixture too small: {} bytes",
+        body.len()
+    );
+    let mut clean_ends = Vec::new();
+    for served in [2, 3, 5, 8].into_iter().filter(|s| *s < ranges_in_file) {
+        let server = Server::start_mode(body.clone(), Mode::StallAfter(served));
+        let Ok(mut file) =
+            mkv::open_with_deadline(&server.url("v.webm"), Some(Duration::from_millis(150)))
+        else {
+            continue;
+        };
+        let mut frame = Frame::default();
+        let outcome = loop {
+            match file.next_frame(&mut frame) {
+                Ok(true) => continue,
+                other => break other,
+            }
+        };
+        if outcome.is_ok() {
+            clean_ends.push((served, format!("{outcome:?}")));
+        }
+    }
+    assert!(
+        clean_ends.is_empty(),
+        "stalls reported as a clean end: {clean_ends:?}"
+    );
 }
 
 fn patterned_body(len: usize) -> Vec<u8> {
