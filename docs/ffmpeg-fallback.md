@@ -461,6 +461,41 @@ The hwmedia branch (issue 2017). Read only: `git merge-tree` of this branch agai
 
 Not verified: the Windows suite after this slice; the flatpak, deb and rpm builds with the new dependency lists; `nix` evaluation of the flake; the buffer underruns noted above.
 
+## 18. Final report of the series (issues 2159 to 2168, 2201, 2220, 2225, 2228)
+
+End state: local `main` equals the branch `issue-2159-ffmpeg-as-the-one-software-fallback-and`. Nothing was pushed, no PR was opened, origin and the hwmedia worktree (issue 2017) were not touched. The user opens the one PR and does the rebase of 2017.
+
+Bases of every diff stat. Each slice against the head of the previous one, and the whole series against origin/main 34ce31c:
+
+| Slice | Issue | Base | Head | Stat |
+|---|---|---|---|---|
+| 1 decision record | 2159 | 34ce31c | 8983d4c | docs only |
+| 2 `ffmpeg_media`, `DecodePath` | 2162 | 8983d4c | 4fd917d | in section 11 |
+| 3 Linux switch | 2163 | 4fd917d | d89bc4d | main at d89bc4d against 34ce31c: 23 files, +4115/-491 |
+| 4 macOS and Windows | 2164 | d89bc4d | 330d2be | 15 files, +490/-706 |
+| 5 MoQ decode | 2165 | 330d2be | 0f6510e | 8 files, +562/-849 |
+| 6 CI and release | 2166 | 0f6510e | 3d3d47b | 17 files, +849/-322 |
+| 7 tests | 2167 | 3d3d47b | 41a238f | 3 files, +117/-22 |
+| 8 remove GStreamer | 2168 | 41a238f | ef5cccc | 28 files, +235/-6196 |
+| final review fixes | 2159 | ef5cccc | the head of this branch | the files named in the next paragraph |
+| whole series | 2159 | 34ce31c | the head of this branch | see the number printed in the final reply |
+
+The final review fixes: the words GStreamer reworded in place in `audio.rs`, `frame_queue.rs`, `sync_metrics.rs`, `video.rs`, `zero_copy.rs`, `moq/worker.rs` and `NATIVE_AV_SYNC.md`; the new test `tests/no_gstreamer.rs` that scans every `crates/*/src` file for the word (it failed first on 28 lines, then passed); four `//` comments that existed on origin/main in the demo and that the formatter had moved were removed along with two doc comments I had added in `video_decoder.rs` and `video_player.rs`.
+
+Final gates on the head of this branch, with load: Linux fmt clean, guard script exit 0, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean. Core suite single threaded: 118 unit, 12 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 1 no_gstreamer, 2 split_av_hls, 0 failed. `lumina-video` with `moq`: 61 unit, 8 and 3 integration, 0 failed. macOS (copy of the head, load 3 to 5 on 10 cores): core suite 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 1 no_gstreamer, 2 split_av_hls and the 8 macos_media_info cases, 0 failed; `lumina-video` with `moq` 56 unit, 0 failed. Windows (BtbN LGPL FFmpeg 9.1, CPU load 11 to 48 percent, the RDP session stayed disconnected): `cargo test -p lumina-video-core --features windows-native-video` all test targets pass (130 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 no_gstreamer, 2 split_av_hls, 9 windows_media_info) and one doctest fails: `video::WindowsGpuSurface (line 171)` imports `lumina_video` from the core crate. That doc example is unchanged since origin/main and only compiles on Windows with the feature, so it was never run before; filed as 2228. All the Mac and Windows trees and installers were deleted afterwards.
+
+Open items, none of which I could do here:
+
+1. Run the GitHub Actions workflows of slice 6 (`ci.yml`, `package-ffmpeg.yml`, `release-linux.yml`, `release-macos.yml`, `release-windows.yml`). Only `actionlint` ran. They need a push.
+2. `scripts/build-ffmpeg.sh` has not run on Windows (MSYS2 with `--toolchain=msvc`, Schannel).
+3. The deb, rpm and flatpak builds, the macOS bundle step, and `nix` evaluation of `flake.nix`.
+4. Issue 2220: a core network test panics in rustls when `moq` is on and both crates are tested in one cargo command.
+5. Issue 2228: the Windows doctest above.
+6. Issue 2225: a second writer resumed after server restarts and committed my working tree several times.
+7. Issue 2201: Linux audio through PipeWire only (no ALSA) for the appliance target.
+8. The rebase of the hwmedia branch (issue 2017) onto this branch: 12 conflicting files listed in section 17, the `gstreamer` feature gates and the `audio_policy` hook to move to an FFmpeg query.
+9. Not measured at any point: audible audio on any platform, seek latency, a live MoQ relay end to end, hardware decode (there is no Linux hardware provider until hwmedia lands), H.265, VP9 and AV1 live streams, and Windows native Media Foundation timestamps in the bench.
+
 ## 10. Unknowns
 
 1. Whether `ffmpeg-next` 9.1 builds and runs against FFmpeg 6.1 (Ubuntu 24.04, the CI runner) and 7.1 (this machine). Not built in slice 1.
