@@ -24,6 +24,9 @@ pub mod decode_path;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
+pub mod media_backend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod media_decoder;
 pub mod media_info;
 pub mod subtitles;
 pub mod video;

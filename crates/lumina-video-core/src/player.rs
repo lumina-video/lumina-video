@@ -274,8 +274,13 @@ impl CorePlayer {
                     #[cfg(feature = "ffmpeg")]
                     Err(e) => {
                         tracing::warn!("GStreamer could not open {url}, using FFmpeg: {e}");
-                        crate::ffmpeg_media::FfmpegVideoDecoder::open(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                        match crate::media_backend::default_providers() {
+                            Some(p) => {
+                                crate::media_decoder::MediaVideoDecoder::open(&url, Arc::new(p))
+                                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                            }
+                            None => Err(e),
+                        }
                     }
                     #[cfg(not(feature = "ffmpeg"))]
                     Err(e) => Err(e),

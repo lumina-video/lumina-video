@@ -1,38 +1,41 @@
+use std::any::Any;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi;
 
-use crate::decode_path::{DecodePathInfo, DecodePathReason};
-use crate::media_info::{
-    normalize_language, subtitle_flags_from_title, validate_speed, AudioTrack, Chapter,
-    EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant,
+use crate::audio::AudioSamples;
+use crate::media_backend::{
+    ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ChapterInfo, ContainerInfo,
+    DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
+    NativeHandle, Packet, PacketPayload, ProgramInfo, Receive, StreamInfo, StreamKind, SubtitleCue,
+    SubtitleDecode, SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider,
 };
-use crate::video::{
-    CpuFrame, DecodedFrame, HwAccelType, PixelFormat, Plane, VideoDecoderBackend, VideoError,
-    VideoFrame, VideoMetadata,
-};
+use crate::video::{CpuFrame, PixelFormat, Plane};
 
-const MAX_SEEK_DISCARD: Duration = Duration::from_secs(30);
-
-pub fn init() -> Result<(), VideoError> {
-    ffmpeg::init().map_err(|e| VideoError::DecoderInit(format!("FFmpeg init failed: {e}")))
+pub fn providers() -> MediaProviders {
+    MediaProviders {
+        demuxer: Arc::new(FfmpegDemuxerProvider),
+        hardware_video: Vec::new(),
+        software_video: Arc::new(FfmpegVideoProvider),
+        audio: Arc::new(FfmpegAudioProvider),
+        subtitle: Arc::new(FfmpegSubtitleProvider),
+    }
 }
 
-fn ts_to_duration(ts: i64, base: ffmpeg::Rational) -> Option<Duration> {
-    if ts < 0 || base.denominator() <= 0 {
-        return None;
-    }
-    let us = ts as i128 * base.numerator() as i128 * 1_000_000 / base.denominator() as i128;
-    u64::try_from(us).ok().map(Duration::from_micros)
+fn init() -> Result<(), MediaError> {
+    ffmpeg::init().map_err(|e| MediaError::Open(format!("FFmpeg init failed: {e}")))
 }
 
-fn duration_to_ts(d: Duration, base: ffmpeg::Rational) -> i64 {
-    if base.numerator() <= 0 {
-        return 0;
-    }
-    (d.as_micros() as i128 * base.denominator() as i128 / (base.numerator() as i128 * 1_000_000))
-        as i64
+struct SharedParameters(Mutex<ffmpeg::codec::Parameters>);
+
+fn parameters_of(stream: &StreamInfo) -> Result<ffmpeg::codec::Parameters, MediaError> {
+    let shared = stream
+        .native
+        .get::<SharedParameters>()
+        .ok_or_else(|| MediaError::Unsupported("stream does not come from FFmpeg".into()))?;
+    Ok(shared.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 fn meta_get(meta: &ffmpeg::DictionaryRef<'_>, key: &str) -> Option<String> {
@@ -41,330 +44,301 @@ fn meta_get(meta: &ffmpeg::DictionaryRef<'_>, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn read_media_info(input: &ffmpeg::format::context::Input, media: &MediaInfoHandle) {
-    let mut audio = Vec::new();
-    let mut subs = Vec::new();
-    for stream in input.streams() {
-        let meta = stream.metadata();
-        let language = meta_get(&meta, "language").and_then(|l| normalize_language(&l));
-        let title = meta_get(&meta, "title");
-        let params = stream.parameters();
-        let codec = params.id().name().to_string();
-        let disposition = stream.disposition();
-        match params.medium() {
-            ffmpeg::media::Type::Audio => {
-                let (channels, rate) = unsafe {
-                    let p = params.as_ptr();
-                    ((*p).ch_layout.nb_channels as u32, (*p).sample_rate as u32)
-                };
-                let index = audio.len() as u32;
-                audio.push((
-                    stream.index(),
-                    AudioTrack {
-                        index,
-                        id: stream.index().to_string(),
-                        language,
-                        title,
-                        codec: Some(codec),
-                        channels: (channels > 0).then_some(channels),
-                        sample_rate: (rate > 0).then_some(rate),
-                        bitrate: (params.bit_rate() > 0).then_some(params.bit_rate() as u32),
-                        default: disposition.contains(ffmpeg::format::stream::Disposition::DEFAULT),
-                    },
-                ));
-            }
-            ffmpeg::media::Type::Subtitle => {
-                let bitmap = matches!(
-                    params.id(),
-                    ffmpeg::codec::Id::DVD_SUBTITLE
-                        | ffmpeg::codec::Id::HDMV_PGS_SUBTITLE
-                        | ffmpeg::codec::Id::DVB_SUBTITLE
-                        | ffmpeg::codec::Id::XSUB
-                );
-                let (title_forced, title_sdh) =
-                    subtitle_flags_from_title(title.as_deref().unwrap_or(""));
-                let index = subs.len() as u32;
-                subs.push((
-                    stream.index(),
-                    SubtitleTrackInfo {
-                        index,
-                        id: stream.index().to_string(),
-                        language,
-                        title,
-                        codec: Some(codec),
-                        kind: if bitmap {
-                            SubtitleKind::Bitmap
-                        } else {
-                            SubtitleKind::Text
-                        },
-                        forced: title_forced
-                            || disposition.contains(ffmpeg::format::stream::Disposition::FORCED),
-                        sdh: title_sdh
-                            || disposition
-                                .contains(ffmpeg::format::stream::Disposition::HEARING_IMPAIRED),
-                        default: disposition.contains(ffmpeg::format::stream::Disposition::DEFAULT),
-                    },
-                ));
-            }
-            _ => {}
-        }
+fn bit_depth_of(format: ffmpeg::format::Pixel) -> u8 {
+    let name = format.descriptor().map(|d| d.name()).unwrap_or("");
+    if name.contains("16") {
+        16
+    } else if name.contains("12") {
+        12
+    } else if name.contains("10") {
+        10
+    } else {
+        8
     }
-    let mut chapters = Vec::new();
-    for ch in input.chapters() {
-        let base = ch.time_base();
-        let Some(start) = ts_to_duration(ch.start(), base) else {
-            continue;
+}
+
+fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
+    let meta = stream.metadata();
+    let params = stream.parameters();
+    let disposition = stream.disposition();
+    let kind = match params.medium() {
+        ffmpeg::media::Type::Video => StreamKind::Video,
+        ffmpeg::media::Type::Audio => StreamKind::Audio,
+        ffmpeg::media::Type::Subtitle => StreamKind::Subtitle,
+        _ => StreamKind::Other,
+    };
+    let tb = stream.time_base();
+    let (width, height, channels, sample_rate, extradata, profile, depth, sar) = unsafe {
+        let p = params.as_ptr();
+        let extra = if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize).to_vec()
         };
-        chapters.push(Chapter {
-            start,
-            end: ts_to_duration(ch.end(), base),
-            title: meta_get(&ch.metadata(), "title"),
-        });
+        let pixel = ffmpeg::format::Pixel::from(std::mem::transmute::<i32, ffi::AVPixelFormat>(
+            (*p).format,
+        ));
+        (
+            (*p).width.max(0) as u32,
+            (*p).height.max(0) as u32,
+            (*p).ch_layout.nb_channels.max(0) as u32,
+            (*p).sample_rate.max(0) as u32,
+            extra,
+            format!(
+                "{:?}",
+                ffmpeg::codec::Profile::from((params.id(), (*p).profile))
+            ),
+            if kind == StreamKind::Video {
+                Some(bit_depth_of(pixel))
+            } else {
+                None
+            },
+            (*p).sample_aspect_ratio,
+        )
+    };
+    let rate = stream.avg_frame_rate();
+    let fps = rate.numerator() as f32 / rate.denominator().max(1) as f32;
+    StreamInfo {
+        index: stream.index(),
+        kind,
+        codec: params.id().name().to_string(),
+        extradata,
+        native: NativeHandle(Some(Arc::new(SharedParameters(Mutex::new(params.clone()))))),
+        profile: Some(profile),
+        bit_depth: depth,
+        language: meta_get(&meta, "language"),
+        title: meta_get(&meta, "title"),
+        default: disposition.contains(ffmpeg::format::stream::Disposition::DEFAULT),
+        forced: disposition.contains(ffmpeg::format::stream::Disposition::FORCED),
+        hearing_impaired: disposition
+            .contains(ffmpeg::format::stream::Disposition::HEARING_IMPAIRED),
+        bitmap_subtitle: matches!(
+            params.id(),
+            ffmpeg::codec::Id::DVD_SUBTITLE
+                | ffmpeg::codec::Id::HDMV_PGS_SUBTITLE
+                | ffmpeg::codec::Id::DVB_SUBTITLE
+                | ffmpeg::codec::Id::XSUB
+        ),
+        width,
+        height,
+        frame_rate: (fps.is_finite() && fps > 0.0).then_some(fps),
+        pixel_aspect_ratio: (sar.num > 0 && sar.den > 0).then(|| sar.num as f32 / sar.den as f32),
+        channels,
+        sample_rate,
+        bit_rate: params.bit_rate().max(0) as u64,
+        time_base: (tb.numerator(), tb.denominator()),
+        start_time: ticks_to_duration(stream.start_time(), (tb.numerator(), tb.denominator())),
     }
-    let default_audio = audio
-        .iter()
-        .find(|(_, t)| t.default)
-        .or_else(|| audio.first())
-        .map(|(_, t)| t.index);
-    media.update(|m| {
-        m.audio_tracks = audio.into_iter().map(|(_, t)| t).collect();
-        m.subtitle_tracks = subs.into_iter().map(|(_, t)| t).collect();
-        m.chapters = chapters;
-        m.selected_audio = default_audio;
-        m.selected_subtitle = None;
-    });
 }
 
-pub fn audio_stream_indices(input: &ffmpeg::format::context::Input) -> Vec<usize> {
-    input
-        .streams()
-        .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
-        .map(|s| s.index())
-        .collect()
-}
-
-pub fn subtitle_stream_indices(input: &ffmpeg::format::context::Input) -> Vec<usize> {
-    input
-        .streams()
-        .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Subtitle)
-        .map(|s| s.index())
-        .collect()
-}
-
-pub fn program_variants(input: &ffmpeg::format::context::Input) -> Vec<Variant> {
-    let mut found = Vec::new();
+fn container_info(input: &ffmpeg::format::context::Input) -> ContainerInfo {
+    let streams: Vec<StreamInfo> = input.streams().map(|s| stream_info(&s)).collect();
+    let chapters = input
+        .chapters()
+        .filter_map(|ch| {
+            let base = ch.time_base();
+            let tb = (base.numerator(), base.denominator());
+            Some(ChapterInfo {
+                start: ticks_to_duration(ch.start(), tb)?,
+                end: ticks_to_duration(ch.end(), tb),
+                title: meta_get(&ch.metadata(), "title"),
+            })
+        })
+        .collect();
+    let mut programs = Vec::new();
     unsafe {
         let ctx = input.as_ptr();
-        let n = (*ctx).nb_programs as usize;
-        for i in 0..n {
+        for i in 0..(*ctx).nb_programs as usize {
             let program = *(*ctx).programs.add(i);
             if program.is_null() {
                 continue;
             }
-            let mut bitrate = 0u64;
-            let mut width = None;
-            let mut height = None;
-            let mut uri = None;
             let dict = ffmpeg::DictionaryRef::wrap((*program).metadata);
-            if let Some(v) = dict.get("variant_bitrate") {
-                bitrate = v.parse().unwrap_or(0);
-            }
-            let ns = (*program).nb_stream_indexes as usize;
-            for j in 0..ns {
-                let idx = *(*program).stream_index.add(j) as usize;
-                if let Some(stream) = input.stream(idx) {
-                    let p = stream.parameters();
-                    if p.medium() == ffmpeg::media::Type::Video {
-                        let raw = p.as_ptr();
-                        width = Some((*raw).width as u32);
-                        height = Some((*raw).height as u32);
-                        if uri.is_none() {
-                            uri = Some(format!("stream:{idx}"));
-                        }
-                    }
-                }
-            }
-            found.push(Variant {
-                index: i as u32,
-                bitrate,
-                width,
-                height,
-                codecs: None,
-                uri,
+            let bit_rate = dict
+                .get("variant_bitrate")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let ids: Vec<usize> = (0..(*program).nb_stream_indexes as usize)
+                .map(|j| *(*program).stream_index.add(j) as usize)
+                .collect();
+            let video = ids
+                .iter()
+                .filter_map(|&idx| streams.get(idx))
+                .find(|s| s.kind == StreamKind::Video);
+            programs.push(ProgramInfo {
+                index: i,
+                bit_rate,
+                width: video.map(|v| v.width),
+                height: video.map(|v| v.height),
+                streams: ids,
             });
         }
     }
-    crate::media_info::finish_variants(found)
-}
-
-struct HwDevice(*mut ffi::AVBufferRef);
-
-impl Drop for HwDevice {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { ffi::av_buffer_unref(&mut self.0) };
-        }
+    ContainerInfo {
+        duration: (input.duration() > 0).then(|| {
+            Duration::from_micros(
+                (input.duration() as f64 * 1_000_000.0 / ffi::AV_TIME_BASE as f64) as u64,
+            )
+        }),
+        streams,
+        chapters,
+        programs,
     }
 }
 
-unsafe impl Send for HwDevice {}
+struct FfPacket(ffmpeg::Packet);
 
-pub struct FfmpegVideoDecoder {
-    input: ffmpeg::format::context::Input,
-    video_index: usize,
-    time_base: ffmpeg::Rational,
-    decoder: ffmpeg::decoder::Video,
-    scaler: Option<ffmpeg::software::scaling::Context>,
-    metadata: VideoMetadata,
-    media: MediaInfoHandle,
-    audio_streams: Vec<usize>,
-    subtitle_streams: Vec<usize>,
-    subtitle_decoder: Option<(usize, ffmpeg::decoder::Subtitle)>,
-    stream_start: Duration,
-    speed: f32,
-    eof_sent: bool,
-    eof: bool,
-    discard_until: Option<Duration>,
-    seek_target: Option<Duration>,
-    _hw: Option<HwDevice>,
+impl PacketPayload for FfPacket {
+    fn bytes(&self) -> &[u8] {
+        self.0.data().unwrap_or(&[])
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
-unsafe impl Send for FfmpegVideoDecoder {}
+fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
+    packet
+        .payload
+        .as_any()
+        .downcast_ref::<FfPacket>()
+        .map(|p| &p.0)
+        .ok_or_else(|| MediaError::Unsupported("packet does not come from FFmpeg".into()))
+}
 
-impl FfmpegVideoDecoder {
-    pub fn open_with(url: &str, threads: usize) -> Result<Self, VideoError> {
+pub struct FfmpegDemuxerProvider;
+
+impl DemuxerProvider for FfmpegDemuxerProvider {
+    fn name(&self) -> &str {
+        "ffmpeg"
+    }
+
+    fn open(&self, url: &str) -> Result<Box<dyn Demuxer>, MediaError> {
         init()?;
         let input = ffmpeg::format::input(&url)
-            .map_err(|e| VideoError::OpenFailed(format!("Failed to open {url}: {e}")))?;
-        let (video_index, time_base, params, stream_start, rate) = {
-            let stream = input
-                .streams()
-                .best(ffmpeg::media::Type::Video)
-                .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
-            (
-                stream.index(),
-                stream.time_base(),
-                stream.parameters(),
-                ts_to_duration(stream.start_time(), stream.time_base()).unwrap_or(Duration::ZERO),
-                stream.avg_frame_rate(),
-            )
-        };
-        let mut context = ffmpeg::codec::context::Context::from_parameters(params)
-            .map_err(|e| VideoError::DecoderInit(format!("codec context: {e}")))?;
+            .map_err(|e| MediaError::Open(format!("Failed to open {url}: {e}")))?;
+        let info = container_info(&input);
+        Ok(Box::new(FfmpegDemuxer { input, info }))
+    }
+}
+
+struct FfmpegDemuxer {
+    input: ffmpeg::format::context::Input,
+    info: ContainerInfo,
+}
+
+impl Demuxer for FfmpegDemuxer {
+    fn info(&self) -> &ContainerInfo {
+        &self.info
+    }
+
+    fn read(&mut self) -> Result<Option<Packet>, MediaError> {
+        let mut packet = ffmpeg::Packet::empty();
+        match packet.read(&mut self.input) {
+            Ok(()) => Ok(Some(Packet {
+                stream: packet.stream(),
+                pts: packet.pts(),
+                dts: packet.dts(),
+                duration: packet.duration(),
+                keyframe: packet.is_key(),
+                payload: Box::new(FfPacket(packet)),
+            })),
+            Err(ffmpeg::Error::Eof) => Ok(None),
+            Err(e) => Err(MediaError::Decode(format!("read: {e}"))),
+        }
+    }
+
+    fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+        let ts = position.as_micros() as i64;
+        self.input
+            .seek(ts, ..ts)
+            .or_else(|_| self.input.seek(ts, ..))
+            .map_err(|e| MediaError::Seek(format!("{e}")))
+    }
+
+    fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
+        unsafe {
+            let ctx = self.input.as_mut_ptr();
+            for i in 0..(*ctx).nb_streams as usize {
+                let stream = *(*ctx).streams.add(i);
+                (*stream).discard = if streams.contains(&i) {
+                    ffi::AVDiscard::AVDISCARD_DEFAULT
+                } else {
+                    ffi::AVDiscard::AVDISCARD_ALL
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct FfmpegVideoProvider;
+
+impl VideoDecoderProvider for FfmpegVideoProvider {
+    fn name(&self) -> &str {
+        "ffmpeg-software"
+    }
+
+    fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
+        let id = stream_codec_id(stream)?;
+        ffmpeg::decoder::find(id)
+            .map(|_| ())
+            .ok_or_else(|| format!("no software decoder built for {}", stream.codec))
+    }
+
+    fn open(
+        &self,
+        stream: &StreamInfo,
+        options: DecoderOptions,
+    ) -> Result<Box<dyn VideoDecode>, MediaError> {
+        init()?;
+        let mut context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
+            .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
         let mut threading = ffmpeg::threading::Config::kind(ffmpeg::threading::Type::Frame);
-        threading.count = threads;
+        threading.count = options.threads;
         context.set_threading(threading);
         let decoder = context
             .decoder()
             .video()
-            .map_err(|e| VideoError::DecoderInit(format!("open decoder: {e}")))?;
-        let duration = (input.duration() > 0).then(|| {
-            Duration::from_micros(
-                (input.duration() as f64 * 1_000_000.0 / ffi::AV_TIME_BASE as f64) as u64,
-            )
-        });
-        let fps = rate.numerator() as f32 / rate.denominator().max(1) as f32;
-        let metadata = VideoMetadata {
-            width: decoder.width(),
-            height: decoder.height(),
-            duration,
-            frame_rate: if fps.is_finite() && fps > 0.0 {
-                fps
-            } else {
-                30.0
-            },
-            codec: decoder
-                .codec()
-                .map(|c| c.name().to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
-            pixel_aspect_ratio: {
-                let a = decoder.aspect_ratio();
-                if a.numerator() > 0 && a.denominator() > 0 {
-                    a.numerator() as f32 / a.denominator() as f32
-                } else {
-                    1.0
-                }
-            },
-            start_time: None,
-        };
-        let media = MediaInfoHandle::new();
-        read_media_info(&input, &media);
-        let variants = program_variants(&input);
-        media.update(|m| m.variants = variants);
-        let audio_streams = audio_stream_indices(&input);
-        let subtitle_streams = subtitle_stream_indices(&input);
-        Ok(Self {
-            input,
-            video_index,
-            time_base,
+            .map_err(|e| MediaError::Open(format!("open decoder: {e}")))?;
+        Ok(Box::new(FfmpegVideoDecode {
             decoder,
             scaler: None,
-            metadata,
-            media,
-            audio_streams,
-            subtitle_streams,
-            subtitle_decoder: None,
-            stream_start,
-            speed: 1.0,
-            eof_sent: false,
-            eof: false,
-            discard_until: None,
-            seek_target: None,
-            _hw: None,
-        })
+            time_base: stream.time_base,
+        }))
     }
+}
 
-    pub fn stream_params(&self) -> crate::decode_path::StreamParams {
-        let profile = format!("{:?}", self.decoder.profile());
-        let bit_depth = self
-            .decoder
-            .format()
-            .descriptor()
-            .map(|d| {
-                let bits = d.bits_per_pixel();
-                let comps = d.nb_components().max(1) as i32;
-                let per = bits / comps;
-                if per > 10 {
-                    10
-                } else {
-                    8
-                }
-            })
-            .unwrap_or(8);
-        crate::decode_path::StreamParams {
-            codec: self.metadata.codec.clone(),
-            profile: Some(profile),
-            bit_depth,
-            width: self.metadata.width,
-            height: self.metadata.height,
-        }
-    }
+fn stream_codec_id(stream: &StreamInfo) -> Result<ffmpeg::codec::Id, String> {
+    let params = parameters_of(stream).map_err(|e| e.to_string())?;
+    Ok(params.id())
+}
 
-    fn pts_of(&self, frame: &ffmpeg::frame::Video) -> Duration {
-        let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
-        ts_to_duration(ts, self.time_base)
-            .unwrap_or(Duration::ZERO)
-            .saturating_sub(self.stream_start)
-    }
+struct FfmpegVideoDecode {
+    decoder: ffmpeg::decoder::Video,
+    scaler: Option<ffmpeg::software::scaling::Context>,
+    time_base: (i32, i32),
+}
 
-    fn convert(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, VideoError> {
-        let width = frame.width();
-        let height = frame.height();
+// SAFETY: the decoder and scaler are owned by this value alone and are only used
+// through &mut self, so moving it to another thread cannot alias them.
+unsafe impl Send for FfmpegVideoDecode {}
+
+impl FfmpegVideoDecode {
+    fn convert(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, MediaError> {
         match frame.format() {
-            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => Ok(copy_planes(
-                frame,
-                PixelFormat::Yuv420p,
-                &[(0, 1), (1, 2), (2, 2)],
-            )),
-            ffmpeg::format::Pixel::NV12 => {
-                Ok(copy_planes(frame, PixelFormat::Nv12, &[(0, 1), (1, 2)]))
+            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
+                Ok(copy_planes(frame, PixelFormat::Yuv420p, 3))
             }
+            ffmpeg::format::Pixel::NV12 => Ok(copy_planes(frame, PixelFormat::Nv12, 2)),
             src => {
-                let needs_new = self.scaler.as_ref().is_none_or(|s| {
+                let (width, height) = (frame.width(), frame.height());
+                let stale = self.scaler.as_ref().is_none_or(|s| {
                     let i = s.input();
                     i.format != src || i.width != width || i.height != height
                 });
-                if needs_new {
+                if stale {
                     self.scaler = Some(
                         ffmpeg::software::scaling::Context::get(
                             src,
@@ -375,72 +349,278 @@ impl FfmpegVideoDecoder {
                             height,
                             ffmpeg::software::scaling::Flags::BILINEAR,
                         )
-                        .map_err(|e| VideoError::DecodeFailed(format!("scaler: {e}")))?,
+                        .map_err(|e| MediaError::Decode(format!("scaler: {e}")))?,
                     );
                 }
                 let Some(scaler) = self.scaler.as_mut() else {
-                    return Err(VideoError::DecodeFailed("scaler missing".into()));
+                    return Err(MediaError::Decode("scaler missing".into()));
                 };
                 let mut out = ffmpeg::frame::Video::empty();
                 scaler
                     .run(frame, &mut out)
-                    .map_err(|e| VideoError::DecodeFailed(format!("scale: {e}")))?;
-                Ok(copy_planes(&out, PixelFormat::Rgba, &[(0, 1)]))
+                    .map_err(|e| MediaError::Decode(format!("scale: {e}")))?;
+                Ok(copy_planes(&out, PixelFormat::Rgba, 1))
             }
         }
     }
+}
 
-    fn handle_subtitle_packet(&mut self, stream: usize, packet: &ffmpeg::Packet) {
-        let selected = self.media.snapshot().selected_subtitle;
-        let Some(sel) = selected else { return };
-        let Some(&wanted) = self.subtitle_streams.get(sel as usize) else {
-            return;
-        };
-        if wanted != stream {
-            return;
+fn copy_planes(frame: &ffmpeg::frame::Video, format: PixelFormat, planes: usize) -> CpuFrame {
+    let planes = (0..planes)
+        .map(|i| {
+            let stride = frame.stride(i);
+            let rows = frame.plane_height(i) as usize;
+            let row_bytes = match format {
+                PixelFormat::Rgba | PixelFormat::Bgra => frame.width() as usize * 4,
+                PixelFormat::Rgb24 => frame.width() as usize * 3,
+                PixelFormat::Nv12 if i == 1 => frame.plane_width(i) as usize * 2,
+                _ => frame.plane_width(i) as usize,
+            };
+            let data = frame.data(i);
+            let mut out = Vec::with_capacity(row_bytes * rows);
+            for y in 0..rows {
+                let start = y * stride;
+                if let Some(row) = data.get(start..start + row_bytes) {
+                    out.extend_from_slice(row);
+                }
+            }
+            Plane {
+                data: out,
+                stride: row_bytes,
+            }
+        })
+        .collect();
+    CpuFrame::new(format, frame.width(), frame.height(), planes)
+}
+
+impl VideoDecode for FfmpegVideoDecode {
+    fn send(&mut self, packet: &Packet) -> Result<(), MediaError> {
+        self.decoder
+            .send_packet(ff_packet(packet)?)
+            .map_err(|e| MediaError::Decode(format!("send packet: {e}")))
+    }
+
+    fn drain(&mut self) {
+        self.decoder.send_eof().ok();
+    }
+
+    fn receive(&mut self) -> Result<Receive<DecodedVideo>, MediaError> {
+        let mut frame = ffmpeg::frame::Video::empty();
+        match self.decoder.receive_frame(&mut frame) {
+            Ok(()) => {
+                let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
+                let pts = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
+                Ok(Receive::Item(DecodedVideo {
+                    pts,
+                    frame: self.convert(&frame)?,
+                }))
+            }
+            Err(ffmpeg::Error::Eof) => Ok(Receive::Finished),
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                Ok(Receive::NeedInput)
+            }
+            Err(e) => Err(MediaError::Decode(format!("decode: {e}"))),
         }
-        if self
-            .subtitle_decoder
-            .as_ref()
-            .is_none_or(|(idx, _)| *idx != stream)
-        {
-            let Some(s) = self.input.stream(stream) else {
-                return;
+    }
+
+    fn flush(&mut self) {
+        self.decoder.flush();
+    }
+}
+
+pub struct FfmpegAudioProvider;
+
+impl AudioDecoderProvider for FfmpegAudioProvider {
+    fn name(&self) -> &str {
+        "ffmpeg"
+    }
+
+    fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
+        let id = stream_codec_id(stream)?;
+        ffmpeg::decoder::find(id)
+            .map(|_| ())
+            .ok_or_else(|| format!("no audio decoder built for {}", stream.codec))
+    }
+
+    fn open(
+        &self,
+        stream: &StreamInfo,
+        output: AudioOutput,
+    ) -> Result<Box<dyn AudioDecode>, MediaError> {
+        init()?;
+        let context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
+            .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
+        let decoder = context
+            .decoder()
+            .audio()
+            .map_err(|e| MediaError::Open(format!("open decoder: {e}")))?;
+        Ok(Box::new(FfmpegAudioDecode {
+            decoder,
+            resampler: None,
+            output,
+            time_base: stream.time_base,
+        }))
+    }
+}
+
+struct FfmpegAudioDecode {
+    decoder: ffmpeg::decoder::Audio,
+    resampler: Option<ffmpeg::software::resampling::Context>,
+    output: AudioOutput,
+    time_base: (i32, i32),
+}
+
+// SAFETY: the decoder and resampler are owned by this value alone and are only used
+// through &mut self, so moving it to another thread cannot alias them.
+unsafe impl Send for FfmpegAudioDecode {}
+
+impl FfmpegAudioDecode {
+    fn ensure_resampler(&mut self, frame: &ffmpeg::frame::Audio) -> Result<(), MediaError> {
+        let stale = self.resampler.as_ref().is_none_or(|r| {
+            let i = r.input();
+            i.format != frame.format()
+                || i.rate != frame.rate()
+                || i.channel_layout != frame.channel_layout()
+        });
+        if stale {
+            let layout = if self.output.channels == 1 {
+                ffmpeg::ChannelLayout::MONO
+            } else {
+                ffmpeg::ChannelLayout::STEREO
             };
-            let Ok(ctx) = ffmpeg::codec::context::Context::from_parameters(s.parameters()) else {
-                return;
-            };
-            let Ok(dec) = ctx.decoder().subtitle() else {
-                return;
-            };
-            self.subtitle_decoder = Some((stream, dec));
+            self.resampler = Some(
+                ffmpeg::software::resampling::Context::get(
+                    frame.format(),
+                    frame.channel_layout(),
+                    frame.rate(),
+                    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+                    layout,
+                    self.output.sample_rate,
+                )
+                .map_err(|e| MediaError::Decode(format!("resampler: {e}")))?,
+            );
         }
-        let Some((_, dec)) = self.subtitle_decoder.as_mut() else {
-            return;
-        };
+        Ok(())
+    }
+}
+
+impl AudioDecode for FfmpegAudioDecode {
+    fn send(&mut self, packet: &Packet) -> Result<(), MediaError> {
+        self.decoder
+            .send_packet(ff_packet(packet)?)
+            .map_err(|e| MediaError::Decode(format!("send packet: {e}")))
+    }
+
+    fn drain(&mut self) {
+        self.decoder.send_eof().ok();
+    }
+
+    fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+        let mut frame = ffmpeg::frame::Audio::empty();
+        match self.decoder.receive_frame(&mut frame) {
+            Ok(()) => {
+                self.ensure_resampler(&frame)?;
+                let Some(resampler) = self.resampler.as_mut() else {
+                    return Err(MediaError::Decode("resampler missing".into()));
+                };
+                let mut out = ffmpeg::frame::Audio::empty();
+                resampler
+                    .run(&frame, &mut out)
+                    .map_err(|e| MediaError::Decode(format!("resample: {e}")))?;
+                let channels = self.output.channels.max(1) as usize;
+                let wanted = out.samples() * channels;
+                let data: Vec<f32> = out
+                    .data(0)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(wanted)
+                    .map(|b| f32::from_ne_bytes(*b))
+                    .collect();
+                let ts = frame.pts().unwrap_or(0);
+                Ok(Receive::Item(AudioSamples {
+                    data,
+                    sample_rate: self.output.sample_rate,
+                    channels: self.output.channels,
+                    pts: ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO),
+                }))
+            }
+            Err(ffmpeg::Error::Eof) => Ok(Receive::Finished),
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                Ok(Receive::NeedInput)
+            }
+            Err(e) => Err(MediaError::Decode(format!("decode: {e}"))),
+        }
+    }
+
+    fn flush(&mut self) {
+        self.decoder.flush();
+        self.resampler = None;
+    }
+}
+
+pub struct FfmpegSubtitleProvider;
+
+impl SubtitleDecoderProvider for FfmpegSubtitleProvider {
+    fn name(&self) -> &str {
+        "ffmpeg"
+    }
+
+    fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
+        if stream.bitmap_subtitle {
+            return Err("bitmap subtitles cannot be drawn as text".into());
+        }
+        let id = stream_codec_id(stream)?;
+        ffmpeg::decoder::find(id)
+            .map(|_| ())
+            .ok_or_else(|| format!("no subtitle decoder built for {}", stream.codec))
+    }
+
+    fn open(&self, stream: &StreamInfo) -> Result<Box<dyn SubtitleDecode>, MediaError> {
+        init()?;
+        let context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
+            .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
+        let decoder = context
+            .decoder()
+            .subtitle()
+            .map_err(|e| MediaError::Open(format!("open decoder: {e}")))?;
+        Ok(Box::new(FfmpegSubtitleDecode {
+            decoder,
+            time_base: stream.time_base,
+        }))
+    }
+}
+
+struct FfmpegSubtitleDecode {
+    decoder: ffmpeg::decoder::Subtitle,
+    time_base: (i32, i32),
+}
+
+// SAFETY: the decoder is owned by this value alone and is only used through &mut self.
+unsafe impl Send for FfmpegSubtitleDecode {}
+
+impl SubtitleDecode for FfmpegSubtitleDecode {
+    fn decode(&mut self, packet: &Packet) -> Result<Vec<SubtitleCue>, MediaError> {
+        let ff = ff_packet(packet)?;
         let mut sub = ffmpeg::Subtitle::new();
-        if !dec.decode(packet, &mut sub).unwrap_or(false) {
-            return;
+        if !self.decoder.decode(ff, &mut sub).unwrap_or(false) {
+            return Ok(Vec::new());
         }
-        let base = self
-            .input
-            .stream(stream)
-            .map(|s| s.time_base())
-            .unwrap_or(ffmpeg::Rational(1, 1_000_000));
-        let pts = packet
-            .pts()
-            .and_then(|p| ts_to_duration(p, base))
-            .unwrap_or(Duration::ZERO)
-            .saturating_sub(self.stream_start);
-        let start = pts + Duration::from_millis(sub.start() as u64);
+        let base = packet
+            .pts
+            .and_then(|p| ticks_to_duration(p, self.time_base))
+            .unwrap_or(Duration::ZERO);
+        let start = base + Duration::from_millis(sub.start() as u64);
         let end = if sub.end() > sub.start() {
-            pts + Duration::from_millis(sub.end() as u64)
-        } else if packet.duration() > 0 {
-            start + ts_to_duration(packet.duration(), base).unwrap_or(Duration::from_secs(3))
+            base + Duration::from_millis(sub.end() as u64)
+        } else if packet.duration > 0 {
+            start
+                + ticks_to_duration(packet.duration, self.time_base)
+                    .unwrap_or(Duration::from_secs(3))
         } else {
             start + Duration::from_secs(3)
         };
-        let id = stream.to_string();
+        let mut cues = Vec::new();
         for rect in sub.rects() {
             let text = match rect {
                 ffmpeg::codec::subtitle::Rect::Text(t) => t.get().to_string(),
@@ -448,16 +628,11 @@ impl FfmpegVideoDecoder {
                 _ => continue,
             };
             let text = crate::media_info::strip_markup(&text);
-            if text.trim().is_empty() {
-                continue;
+            if !text.trim().is_empty() {
+                cues.push(SubtitleCue { start, end, text });
             }
-            self.media.push_cue(EmbeddedCue {
-                start,
-                end,
-                text,
-                stream: Some(id.clone()),
-            });
         }
+        Ok(cues)
     }
 }
 
@@ -484,214 +659,22 @@ fn ass_text(line: &str) -> String {
     out
 }
 
-fn copy_planes(
-    frame: &ffmpeg::frame::Video,
-    format: PixelFormat,
-    layout: &[(usize, usize)],
-) -> CpuFrame {
-    let planes = layout
-        .iter()
-        .map(|&(i, _)| {
-            let stride = frame.stride(i);
-            let rows = frame.plane_height(i) as usize;
-            let width_bytes = match format {
-                PixelFormat::Rgba | PixelFormat::Bgra => frame.width() as usize * 4,
-                PixelFormat::Rgb24 => frame.width() as usize * 3,
-                _ => {
-                    frame.plane_width(i) as usize
-                        * if i == 1 && format == PixelFormat::Nv12 {
-                            2
-                        } else {
-                            1
-                        }
-                }
-            };
-            let data = frame.data(i);
-            let mut out = Vec::with_capacity(width_bytes * rows);
-            for y in 0..rows {
-                let start = y * stride;
-                if let Some(row) = data.get(start..start + width_bytes) {
-                    out.extend_from_slice(row);
-                }
-            }
-            Plane {
-                data: out,
-                stride: width_bytes,
-            }
-        })
-        .collect();
-    CpuFrame::new(format, frame.width(), frame.height(), planes)
-}
-
-impl VideoDecoderBackend for FfmpegVideoDecoder {
-    fn open(url: &str) -> Result<Self, VideoError>
-    where
-        Self: Sized,
-    {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(2);
-        Self::open_with(url, threads)
-    }
-
-    fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
-        if self.eof {
-            return Ok(None);
-        }
-        let mut frame = ffmpeg::frame::Video::empty();
-        loop {
-            match self.decoder.receive_frame(&mut frame) {
-                Ok(()) => {
-                    let pts = self.pts_of(&frame);
-                    if let Some(target) = self.discard_until {
-                        if pts < target {
-                            continue;
-                        }
-                        self.discard_until = None;
-                        self.seek_target = None;
-                    }
-                    let cpu = self.convert(&frame)?;
-                    return Ok(Some(VideoFrame::new(pts, DecodedFrame::Cpu(cpu))));
-                }
-                Err(ffmpeg::Error::Eof) => {
-                    self.eof = true;
-                    return Ok(None);
-                }
-                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                    if self.eof_sent {
-                        self.eof = true;
-                        return Ok(None);
-                    }
-                    let mut packet = ffmpeg::Packet::empty();
-                    match packet.read(&mut self.input) {
-                        Ok(()) => {
-                            let stream = packet.stream();
-                            if stream == self.video_index {
-                                if let Err(e) = self.decoder.send_packet(&packet) {
-                                    tracing::debug!("video packet rejected: {e}");
-                                }
-                            } else if self.subtitle_streams.contains(&stream) {
-                                self.handle_subtitle_packet(stream, &packet);
-                            }
-                        }
-                        Err(ffmpeg::Error::Eof) => {
-                            self.decoder.send_eof().ok();
-                            self.eof_sent = true;
-                        }
-                        Err(e) => return Err(VideoError::DecodeFailed(format!("read: {e}"))),
-                    }
-                }
-                Err(e) => return Err(VideoError::DecodeFailed(format!("decode: {e}"))),
-            }
-        }
-    }
-
-    fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
-        let target = position.saturating_add(self.stream_start);
-        let ts = duration_to_ts(target, self.time_base);
-        self.input
-            .seek(ts, ..ts)
-            .or_else(|_| self.input.seek(ts, ..))
-            .map_err(|e| VideoError::SeekFailed(format!("seek: {e}")))?;
-        self.decoder.flush();
-        self.eof = false;
-        self.eof_sent = false;
-        self.discard_until = Some(position);
-        self.seek_target = Some(position);
-        self.media.clear_cues();
-        let _ = MAX_SEEK_DISCARD;
-        Ok(())
-    }
-
-    fn metadata(&self) -> &VideoMetadata {
-        &self.metadata
-    }
-
-    fn is_eof(&self) -> bool {
-        self.eof
-    }
-
-    fn hw_accel_type(&self) -> HwAccelType {
-        HwAccelType::None
-    }
-
-    fn media_info(&self) -> Option<MediaInfoHandle> {
-        Some(self.media.clone())
-    }
-
-    fn decode_path(&self) -> DecodePathInfo {
-        DecodePathInfo::software(DecodePathReason::Requested)
-    }
-
-    fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
-        if self.audio_streams.get(index as usize).is_none() {
-            return Err(VideoError::Generic(format!("no audio track {index}")));
-        }
-        self.media.update(|m| m.selected_audio = Some(index));
-        Ok(())
-    }
-
-    fn select_subtitle_track(&mut self, index: Option<u32>) -> Result<(), VideoError> {
-        if let Some(i) = index {
-            let info = self
-                .media
-                .snapshot()
-                .subtitle_tracks
-                .into_iter()
-                .find(|t| t.index == i)
-                .ok_or_else(|| VideoError::Generic(format!("no subtitle track {i}")))?;
-            if info.kind == SubtitleKind::Bitmap {
-                return Err(VideoError::UnsupportedFormat(
-                    "bitmap subtitles cannot be drawn as text".into(),
-                ));
-            }
-        }
-        self.subtitle_decoder = None;
-        self.media.clear_cues();
-        self.media.update(|m| m.selected_subtitle = index);
-        Ok(())
-    }
-
-    fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
-        let variants = self.media.snapshot().variants;
-        if let Some(i) = index {
-            if !variants.iter().any(|v| v.index == i) {
-                return Err(VideoError::Generic(format!("no variant {i}")));
-            }
-        }
-        self.media.update(|m| m.selected_variant = index);
-        Ok(())
-    }
-
-    fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
-        validate_speed(speed).map_err(VideoError::Generic)?;
-        self.speed = speed;
-        self.media.update(|m| m.speed = speed);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn timestamp_conversion_round_trips() {
-        let base = ffmpeg::Rational(1, 90_000);
-        let d = Duration::from_millis(1500);
-        let ts = duration_to_ts(d, base);
-        assert_eq!(ts, 135_000);
-        assert_eq!(ts_to_duration(ts, base), Some(d));
-    }
-
-    #[test]
-    fn negative_timestamps_have_no_duration() {
-        assert_eq!(ts_to_duration(-1, ffmpeg::Rational(1, 1000)), None);
-    }
-
-    #[test]
     fn ass_dialogue_text_is_extracted() {
         let line = "0,0,Default,,0,0,0,,{\\i1}Hello\\Nthere{\\i0}";
         assert_eq!(ass_text(line), "Hello\nthere");
+    }
+
+    #[test]
+    fn tick_helpers_agree_with_the_backend_trait() {
+        let tb = (1, 90_000);
+        assert_eq!(
+            crate::media_backend::duration_to_ticks(Duration::from_secs(1), tb),
+            90_000
+        );
     }
 }

@@ -2,15 +2,21 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use lumina_video_core::audio_decoder::AudioDecoder;
 use lumina_video_core::decode_path::{
     DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
 };
-use lumina_video_core::ffmpeg_media::FfmpegVideoDecoder;
+use lumina_video_core::media_backend::{default_providers, MediaProviders};
+use lumina_video_core::media_decoder::MediaVideoDecoder;
 use lumina_video_core::media_info::SubtitleKind;
 use lumina_video_core::video::{PixelFormat, VideoDecoderBackend, VideoError};
+
+fn providers() -> Arc<MediaProviders> {
+    Arc::new(default_providers().expect("ffmpeg backend"))
+}
 
 fn fixture() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     if !common::ffmpeg_available() {
@@ -22,8 +28,8 @@ fn fixture() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     Some((dir, mkv))
 }
 
-fn open(path: &std::path::Path) -> FfmpegVideoDecoder {
-    FfmpegVideoDecoder::open(path.to_str().unwrap()).expect("open")
+fn open(path: &std::path::Path) -> MediaVideoDecoder {
+    MediaVideoDecoder::open(path.to_str().unwrap(), providers()).expect("open")
 }
 
 #[test]
@@ -107,7 +113,7 @@ fn speed_is_validated_and_recorded() {
 }
 
 #[test]
-fn audio_decoder_resamples_to_stereo_f32_on_mkv_mp4_and_webm() {
+fn audio_decoder_resamples_to_stereo_f32_on_mkv_and_mp4() {
     if !common::ffmpeg_available() {
         return;
     }
@@ -132,6 +138,22 @@ fn audio_decoder_resamples_to_stereo_f32_on_mkv_mp4_and_webm() {
     }
 }
 
+#[test]
+fn the_decoder_only_sees_the_provider_traits() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let p = providers();
+    assert_eq!(p.demuxer.name(), "ffmpeg");
+    assert_eq!(p.software_video.name(), "ffmpeg-software");
+    let demux = p.demuxer.open(mkv.to_str().unwrap()).unwrap();
+    let video = demux
+        .info()
+        .best(lumina_video_core::media_backend::StreamKind::Video)
+        .unwrap()
+        .clone();
+    assert!(p.software_video.supports(&video).is_ok());
+    assert_eq!(video.codec, "h264");
+}
+
 struct Never;
 
 impl HardwareProbe for Never {
@@ -148,7 +170,8 @@ fn no_hardware_plays_the_real_file_through_ffmpeg() {
     assert_eq!(params.codec, "h264");
     assert_eq!(params.bit_depth, 8);
     let software: DecoderFactory = Box::new(move |_| {
-        FfmpegVideoDecoder::open(&url).map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+        MediaVideoDecoder::open(&url, providers())
+            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
     });
     let mut d = FallbackDecoder::open(&params, &Never, false, None, software).unwrap();
     let info = d.decode_path();
@@ -162,7 +185,7 @@ fn no_hardware_plays_the_real_file_through_ffmpeg() {
 }
 
 struct FailsAfter {
-    inner: FfmpegVideoDecoder,
+    inner: MediaVideoDecoder,
     left: u32,
 }
 
@@ -204,12 +227,13 @@ fn hardware_failing_mid_stream_hands_over_to_ffmpeg_with_continuous_pts() {
     let hw_url = url.clone();
     let hardware: DecoderFactory = Box::new(move |_| {
         Ok(Box::new(FailsAfter {
-            inner: FfmpegVideoDecoder::open(&hw_url)?,
+            inner: MediaVideoDecoder::open(&hw_url, providers())?,
             left: 50,
         }))
     });
     let software: DecoderFactory = Box::new(move |_| {
-        FfmpegVideoDecoder::open(&url).map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+        MediaVideoDecoder::open(&url, providers())
+            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
     });
     let mut d = FallbackDecoder::open(&params, &Yes, false, Some(hardware), software).unwrap();
     assert_eq!(
