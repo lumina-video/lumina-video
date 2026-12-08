@@ -388,20 +388,24 @@ What was run for real:
 
 | Check | Result |
 |---|---|
-| `scripts/build-ffmpeg.sh` on this machine (FFmpeg 7.1.1, 3 jobs) | built, licence check passed, libraries total 8,357,760 bytes |
-| `check-ffmpeg-license.sh` on that build | passes; on a configure line with `--enable-gpl` and `--enable-libx264` it fails; on the Debian 7.1.5 libraries (GPL) with a clean configure line it fails; on a directory with no libraries it fails |
+| `scripts/build-ffmpeg.sh` on this machine (FFmpeg 7.1.1, 3 jobs), first run | built, licence check passed, 8,357,760 bytes, but `ldd` showed the libraries had autodetected libX11, libdrm, Vulkan and ALSA support |
+| the same after adding `--disable-autodetect` | built, licence check passed, 8,214,096 bytes, `ldd` shows only libc and libm outside the prefix |
+| `scripts/build-ffmpeg.sh` with `FFMPEG_TARGET_OS=macos` on the Mac (M1 Pro, 3 jobs, 77 s), first run | built, licence check passed, but it linked Homebrew libX11 |
+| the same after `--disable-autodetect` | built, licence check passed, 6,524 KB of dylibs, `otool -L` shows only system frameworks (CoreFoundation, CoreMedia, CoreVideo, Security) and libSystem |
+| `check-ffmpeg-license.sh` | passes on both builds; on a configure line with `--enable-gpl` and `--enable-libx264` it fails; on the Debian 7.1.5 libraries (GPL) with a clean configure line it fails; on a directory with no libraries it fails |
 | `check-no-gpl-ffmpeg.sh` on the repository | passes |
+| the whole `lumina-video-core` suite, single threaded, with the test binaries linked to the LGPL build (`ldd` shows all five libraries from the LGPL prefix; the fixture encoder is the system `ffmpeg` with its own libraries) | 122 unit, 11 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 1 split_av_hls, 0 failed. The same decode, seek, HLS variant switching and raw access unit tests that passed on the Debian libraries pass on the minimal LGPL build |
 | release build of `lumina-video-demo` against that LGPL build, then `ldd` with `LD_LIBRARY_PATH` unset in a directory that holds the binary and `lib/` | all five FFmpeg libraries resolve to `lib/` next to the binary; the binary has `RUNPATH $ORIGIN/lib:$ORIGIN/../lib` |
 | `actionlint` on all workflows | no errors (only existing shellcheck notes on lines I did not change) |
 | `bash -n` on every script, `cargo fmt --all -- --check`, clippy `-D warnings` for core, lumina-video and the demo | clean |
 
 Not run, so unverified:
 
-1. Every GitHub Actions workflow. Nothing here can run Actions; they are linted only. The Windows and macOS jobs mirror the commands I ran by hand on the two boxes (Windows against the same BtbN LGPL FFmpeg 9.1 build, macOS only against Homebrew FFmpeg 9.1) but the macOS job builds FFmpeg 7.1.1 from source with `--enable-securetransport` and the Windows release job has never run.
-2. `build-ffmpeg.sh` on macOS and on Windows (`--toolchain=msvc` inside MSYS2). Only the Linux build was done.
+1. Every GitHub Actions workflow. Nothing here can run Actions; they are linted only. The Windows and macOS jobs mirror the commands I ran by hand on the two boxes (Windows against the same BtbN LGPL FFmpeg 9.1 build, macOS only against Homebrew FFmpeg 9.1) but the macOS job builds FFmpeg 7.1.1 from source with `--enable-securetransport` (which I built by hand on the Mac) and the Windows release job has never run.
+2. `build-ffmpeg.sh` on Windows (`--toolchain=msvc` inside MSYS2). It was run on Linux and on the Mac only.
 3. The `.deb`, `.rpm` and flatpak builds, and the macOS bundle step with the new library paths. The `install_name_tool` loop in `release-macos.yml` still rewrites Homebrew paths only; with the source build in `/usr/local/lumina-ffmpeg` it rewrites those paths too (they match `/usr/local`), which was not tested.
 4. The flake: `nix` is not installed here, so `flake.nix` was not evaluated.
-5. A real LGPL only FFmpeg on macOS: the Mac test run in slice 4 used Homebrew FFmpeg.
+5. macOS tests against the source-built LGPL FFmpeg: the Mac build of the libraries was done and checked, but the player was not rebuilt and tested against it (the slice 4 and 5 Mac runs used Homebrew FFmpeg).
 
 ## 10. Unknowns
 

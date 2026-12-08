@@ -42,6 +42,7 @@ configure_args=(
     --enable-swresample
     --enable-swscale
     --enable-pic
+    --disable-autodetect
 )
 
 case "$target_os" in
@@ -51,6 +52,9 @@ case "$target_os" in
     macos)
         configure_args+=(--enable-securetransport)
         ;;
+    *)
+        configure_args+=(--enable-gnutls)
+        ;;
 esac
 
 if [ -n "${FFMPEG_EXTRA_ARGS:-}" ]; then
@@ -59,6 +63,10 @@ if [ -n "${FFMPEG_EXTRA_ARGS:-}" ]; then
 fi
 
 ./configure "${configure_args[@]}"
+if ! grep -q '^#define CONFIG_HTTPS_PROTOCOL 1' config_components.h; then
+    echo "the https protocol is not enabled: HLS and DASH over https would fail" >&2
+    exit 1
+fi
 printf '%s\n' "./configure ${configure_args[*]}" > "$prefix/CONFIGURE_LINE.txt"
 make -j"${JOBS:-3}"
 make install
