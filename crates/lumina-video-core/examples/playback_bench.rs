@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::VideoState;
 
+#[cfg(unix)]
 fn cpu_and_peak_rss() -> (f64, u64) {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: usage is a valid, zeroed rusage and RUSAGE_SELF is a valid target.
@@ -11,7 +12,56 @@ fn cpu_and_peak_rss() -> (f64, u64) {
         + usage.ru_utime.tv_usec as f64 / 1e6
         + usage.ru_stime.tv_sec as f64
         + usage.ru_stime.tv_usec as f64 / 1e6;
-    (cpu, usage.ru_maxrss as u64)
+    let peak_kb = if cfg!(target_os = "macos") {
+        usage.ru_maxrss as u64 / 1024
+    } else {
+        usage.ru_maxrss as u64
+    };
+    (cpu, peak_kb)
+}
+
+#[cfg(windows)]
+fn cpu_and_peak_rss() -> (f64, u64) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let ticks =
+        |t: FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 1e7;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    // SAFETY: the pseudo handle from GetCurrentProcess is always valid and every out pointer is a live local.
+    unsafe {
+        let process = GetCurrentProcess();
+        let _ = GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user);
+        let _ = GetProcessMemoryInfo(
+            process,
+            &mut counters,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        );
+    }
+    (
+        ticks(kernel) + ticks(user),
+        counters.PeakWorkingSetSize as u64 / 1024,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn pump(d: Duration) {
+    // SAFETY: kCFRunLoopDefaultMode is a valid mode constant and the call is made on the main thread.
+    unsafe {
+        if let Some(mode) = objc2_core_foundation::kCFRunLoopDefaultMode {
+            objc2_core_foundation::CFRunLoop::run_in_mode(Some(mode), 0.0, false);
+        }
+    }
+    std::thread::sleep(d);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pump(d: Duration) {
+    std::thread::sleep(d);
 }
 
 fn main() {
@@ -33,7 +83,7 @@ fn main() {
             eprintln!("init timed out");
             std::process::exit(2);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        pump(Duration::from_millis(2));
     }
     if let VideoState::Error(e) = player.state() {
         eprintln!("open failed: {e:?}");
@@ -66,9 +116,10 @@ fn main() {
             }
             last_pts = f.pts;
         }
-        std::thread::sleep(Duration::from_millis(4));
+        pump(Duration::from_millis(4));
     }
     let wall = play_start.elapsed().as_secs_f64();
+    eprintln!("decode_path={:?}", player.decode_path());
     let (cpu_after, peak_kb) = cpu_and_peak_rss();
     let first = first_frame_ms.unwrap_or(f64::NAN);
     let span = last_pts

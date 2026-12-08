@@ -97,6 +97,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
     "Win32_Security",
     "Win32_UI_Shell_PropertiesSystem",
 ], optional = true }
@@ -136,3 +138,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-cl
 
 [dev-dependencies]
 pollster = "0.4"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

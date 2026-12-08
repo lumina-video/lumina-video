@@ -68,6 +68,7 @@ fn is_avfoundation_supported_container(url: &str) -> bool {
 /// ```
 pub struct CorePlayer {
     media_info: Option<crate::media_info::MediaInfoHandle>,
+    decode_path: Option<crate::decode_path::DecodePathInfo>,
     speed: f32,
     /// Current playback state
     state: VideoState,
@@ -114,6 +115,7 @@ impl CorePlayer {
         Self {
             state: VideoState::Loading,
             media_info: None,
+            decode_path: None,
             speed: 1.0,
             metadata: None,
             frame_queue: Arc::new(FrameQueue::with_default_capacity()),
@@ -148,6 +150,7 @@ impl CorePlayer {
         let scheduler = FrameScheduler::with_audio_handle(audio_handle.clone());
         let metadata = decoder.metadata().clone();
         let media_info = decoder.media_info();
+        let decode_path = Some(decoder.decode_path());
         let frame_queue = Arc::new(FrameQueue::with_default_capacity());
 
         let decode_thread = DecodeThread::new(decoder, Arc::clone(&frame_queue));
@@ -155,6 +158,7 @@ impl CorePlayer {
         Self {
             state: VideoState::Ready,
             media_info,
+            decode_path,
             speed: 1.0,
             metadata: Some(metadata),
             frame_queue,
@@ -402,6 +406,7 @@ impl CorePlayer {
             Ok(decoder) => {
                 let metadata = decoder.metadata().clone();
                 self.media_info = decoder.media_info();
+                self.decode_path = Some(decoder.decode_path());
                 self.metadata = Some(metadata.clone());
 
                 let uses_native_audio = decoder.handles_audio_internally();
@@ -836,6 +841,10 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.set_muted(muted);
         }
+    }
+
+    pub fn decode_path(&self) -> Option<crate::decode_path::DecodePathInfo> {
+        self.decode_path.clone()
     }
 
     pub fn media_info(&self) -> crate::media_info::MediaInfo {
