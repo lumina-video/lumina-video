@@ -120,13 +120,22 @@ pub fn downmix_to_stereo(interleaved: &[f32], channels: usize, out: &mut Vec<f32
                 frame[0] + CENTRE * frame[2] + CENTRE * frame[3],
                 frame[1] + CENTRE * frame[2] + CENTRE * frame[4],
             ),
-            _ => (
+            6 => (
                 frame[0] + CENTRE * frame[2] + CENTRE * frame[4],
                 frame[1] + CENTRE * frame[2] + CENTRE * frame[5],
+            ),
+            7 => (
+                frame[0] + CENTRE * frame[2] + CENTRE * frame[4] + CENTRE * frame[6],
+                frame[1] + CENTRE * frame[2] + CENTRE * frame[5] + CENTRE * frame[6],
+            ),
+            _ => (
+                frame[0] + CENTRE * frame[2] + CENTRE * frame[4] + CENTRE * frame[6],
+                frame[1] + CENTRE * frame[2] + CENTRE * frame[5] + CENTRE * frame[7],
             ),
         };
         let gain = match ch {
             3..=6 => 1.0 / (1.0 + 2.0 * CENTRE),
+            7 | 8 => 1.0 / (1.0 + 3.0 * CENTRE),
             _ => 1.0,
         };
         out.push(left * gain);
@@ -430,6 +439,7 @@ pub struct RustAudioDecoder {
     read: usize,
     out_base: Duration,
     out_frames: u64,
+    source_frames_in: u64,
     base_set: bool,
     frame: Frame,
     metadata: AudioMetadata,
@@ -471,6 +481,7 @@ impl RustAudioDecoder {
             read: 0,
             out_base: Duration::ZERO,
             out_frames: 0,
+            source_frames_in: 0,
             base_set: false,
             frame: Frame::default(),
             metadata,
@@ -488,10 +499,7 @@ impl RustAudioDecoder {
     }
 
     fn timeline_end(&self) -> Duration {
-        let buffered_source_frames = (self.buffered() / 2) as u64;
-        self.out_base
-            + frames_to_duration(self.out_frames, self.target_rate)
-            + frames_to_duration(buffered_source_frames, self.source_rate)
+        self.out_base + frames_to_duration(self.source_frames_in, self.source_rate)
     }
 
     fn insert_gap_silence(&mut self, packet_start: Duration) {
@@ -503,6 +511,7 @@ impl RustAudioDecoder {
         let source_frames = (gap.as_nanos() * self.source_rate as u128 / 1_000_000_000) as usize;
         let silent = source_frames.min(MAX_GAP_FRAMES_FACTOR * self.source_rate as usize);
         self.pending.extend(std::iter::repeat_n(0.0f32, silent * 2));
+        self.source_frames_in += silent as u64;
     }
 
     fn take_chunk(&mut self, frames: usize) -> Vec<f32> {
@@ -593,6 +602,7 @@ impl RustAudioDecoder {
             if !self.base_set {
                 self.out_base = mkv::ticks_to_duration(self.frame.timestamp, self.scale_ns);
                 self.out_frames = 0;
+                self.source_frames_in = 0;
                 self.base_set = true;
             } else {
                 let start = mkv::ticks_to_duration(self.frame.timestamp, self.scale_ns);
@@ -600,6 +610,8 @@ impl RustAudioDecoder {
             }
             match self.codec.decode(&self.frame.data) {
                 Ok(Some(decoded)) => {
+                    self.source_frames_in +=
+                        (decoded.interleaved.len() / decoded.channels.max(1)) as u64;
                     if self.resampler.is_none() && self.buffered() == 0 && decoded.channels == 2 {
                         return Ok(Some(self.emit(decoded.interleaved)));
                     }

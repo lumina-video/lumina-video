@@ -169,6 +169,66 @@ fn downmix_matches_the_itu_coefficients() {
 }
 
 #[test]
+fn downmix_keeps_the_side_channels_of_seven_and_eight_channel_layouts() {
+    let mut out = Vec::new();
+    let mut seven = [0.0f32; 7];
+    seven[6] = 1.0;
+    downmix_to_stereo(&seven, 7, &mut out);
+    assert!(
+        out[0] > 0.1 && out[1] > 0.1,
+        "side centre vanished: {out:?}"
+    );
+    out.clear();
+    let mut eight = [0.0f32; 8];
+    eight[6] = 1.0;
+    downmix_to_stereo(&eight, 8, &mut out);
+    assert!(out[0] > 0.1 && out[1].abs() < 1e-6, "side left: {out:?}");
+    out.clear();
+    let mut eight = [0.0f32; 8];
+    eight[7] = 1.0;
+    downmix_to_stereo(&eight, 8, &mut out);
+    assert!(out[1] > 0.1 && out[0].abs() < 1e-6, "side right: {out:?}");
+}
+
+#[test]
+fn contiguous_audio_through_the_resampler_gets_no_silence_inserted() {
+    let dir = common::scratch_dir("rust-audio-nogap");
+    let packet: Vec<i16> = (0..4810)
+        .flat_map(|i| {
+            let v = ((i as f32 * 2.0 * std::f32::consts::PI * 440.0 / 48_100.0).sin() * 12_000.0)
+                as i16;
+            [v, v]
+        })
+        .collect();
+    let packets: Vec<(u64, Vec<i16>)> = (0..15).map(|i| (i * 100, packet.clone())).collect();
+    let bytes = common::mkv_writer::pcm_mka_with_gap(48_100, &packets);
+    let path = dir.join("nogap.mka");
+    std::fs::write(&path, bytes).unwrap();
+    let mut decoder = RustAudioDecoder::new(path.to_str().unwrap(), 48_000).unwrap();
+    let (frames, samples, _) = drain(&mut decoder, usize::MAX);
+    let seconds = frames as f32 / 48_000.0;
+    assert!(
+        (1.45..1.55).contains(&seconds),
+        "fifteen contiguous 100 ms packets at 48.1 kHz played for {seconds}s, metadata {:?}",
+        decoder.metadata()
+    );
+    let silent_at = samples
+        .windows(3000)
+        .enumerate()
+        .skip(4800)
+        .take(samples.len().saturating_sub(4800 + 9600 + 3000))
+        .find(|(_, w)| w.iter().all(|v| v.abs() < 1e-2))
+        .map(|(i, _)| i);
+    assert!(
+        silent_at.is_none(),
+        "silence inserted into contiguous audio at sample {silent_at:?} of {}, around it {:?}",
+        samples.len(),
+        silent_at.map(|i| samples[i.saturating_sub(8)..i + 8].to_vec())
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn legacy_aac_lc_without_codec_private_decodes() {
     let dir = common::scratch_dir("rust-audio-lc");
     let Some(adts) = common::ffmpeg_fixture(
