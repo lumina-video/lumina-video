@@ -89,8 +89,27 @@ fn fixture() -> Option<Fixture> {
     })
 }
 
+#[derive(Default)]
+struct Cadence {
+    last: Option<Duration>,
+    max_gap: Duration,
+    frames: u64,
+}
+
+impl Cadence {
+    fn see(&mut self, pts: Duration) {
+        if let Some(prev) = self.last {
+            assert!(pts >= prev, "pts went back {prev:?} -> {pts:?}");
+            self.max_gap = self.max_gap.max(pts - prev);
+        }
+        self.last = Some(pts);
+        self.frames += 1;
+    }
+}
+
 fn decode_until(
     d: &mut MediaVideoDecoder,
+    cadence: &mut Cadence,
     what: &str,
     seconds: u64,
     mut done: impl FnMut(&mut MediaVideoDecoder) -> bool,
@@ -98,8 +117,10 @@ fn decode_until(
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while !done(d) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        if d.decode_next().unwrap().is_none() && d.is_eof() {
-            panic!("stream ended while waiting for {what}");
+        match d.decode_next().unwrap() {
+            Some(frame) => cadence.see(frame.pts),
+            None if d.is_eof() => panic!("stream ended while waiting for {what}"),
+            None => {}
         }
     }
 }
@@ -116,43 +137,50 @@ fn bandwidth_changes_switch_the_variant_down_and_up_without_a_gap() {
     assert_eq!(info.snapshot().variants.len(), 2);
     let top = 0u32;
     let low = 1u32;
-
-    f.rate.store(0, Ordering::Relaxed);
-    decode_until(&mut d, "the top variant on a fast link", 30, |d| {
-        d.active_variant() == Some(top)
-    });
-
-    f.rate.store(60_000, Ordering::Relaxed);
-    let mut pts = Vec::new();
-    decode_until(&mut d, "a step down on a throttled link", 60, |d| {
-        d.active_variant() == Some(low)
-    });
+    let mut cadence = Cadence::default();
     assert_eq!(info.snapshot().active_variant, Some(low));
 
     f.rate.store(0, Ordering::Relaxed);
-    let mut last = Duration::ZERO;
-    decode_until(&mut d, "a step back up on a fast link", 60, |d| {
+    decode_until(&mut d, &mut cadence, "the climb on a fast link", 30, |d| {
         d.active_variant() == Some(top)
     });
-    for _ in 0..50 {
-        if let Some(frame) = d.decode_next().unwrap() {
-            pts.push(frame.pts);
-        }
-    }
-    assert!(!pts.is_empty());
-    for p in &pts {
-        assert!(*p >= last, "pts went backwards: {p:?} after {last:?}");
-        last = *p;
-    }
     assert_eq!(d.metadata().height, 360);
+
+    f.rate.store(60_000, Ordering::Relaxed);
+    decode_until(
+        &mut d,
+        &mut cadence,
+        "a step down on a throttled link",
+        60,
+        |d| d.active_variant() == Some(low),
+    );
+    assert_eq!(info.snapshot().active_variant, Some(low));
+    assert_eq!(d.metadata().height, 180);
+
+    f.rate.store(0, Ordering::Relaxed);
+    decode_until(
+        &mut d,
+        &mut cadence,
+        "a step back up on a fast link",
+        60,
+        |d| d.active_variant() == Some(top),
+    );
+    assert_eq!(d.metadata().height, 360);
+    assert!(cadence.frames > 100);
+    assert!(
+        cadence.max_gap < Duration::from_millis(1500),
+        "playback gap of {:?} across the switches",
+        cadence.max_gap
+    );
 }
 
 #[test]
 fn a_switch_resumes_at_the_next_frame_not_the_start() {
     let Some(f) = fixture() else { return };
     let mut d = open(&f);
+    let mut cadence = Cadence::default();
     f.rate.store(0, Ordering::Relaxed);
-    decode_until(&mut d, "the top variant", 30, |d| {
+    decode_until(&mut d, &mut cadence, "the top variant", 30, |d| {
         d.active_variant() == Some(0)
     });
     let mut before = Duration::ZERO;
@@ -194,9 +222,13 @@ fn pinning_stops_the_automatic_switching_and_auto_resumes_it() {
     }
     d.select_variant(None).unwrap();
     assert_eq!(d.media_info().unwrap().snapshot().selected_variant, None);
-    decode_until(&mut d, "automatic climb after unpinning", 30, |d| {
-        d.active_variant() == Some(0)
-    });
+    decode_until(
+        &mut d,
+        &mut Cadence::default(),
+        "automatic climb after unpinning",
+        30,
+        |d| d.active_variant() == Some(0),
+    );
 }
 
 #[test]

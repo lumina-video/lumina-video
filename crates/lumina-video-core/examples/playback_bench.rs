@@ -17,6 +17,11 @@ fn cpu_and_peak_rss() -> (f64, u64) {
 fn main() {
     let mut args = std::env::args().skip(1);
     let url = args.next().expect("usage: playback_bench <url> [seconds]");
+    let url = if url.contains("://") {
+        url
+    } else {
+        format!("file://{url}")
+    };
     let seconds: f64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(20.0);
     std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
 
