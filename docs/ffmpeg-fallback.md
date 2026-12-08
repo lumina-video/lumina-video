@@ -399,7 +399,9 @@ What was run for real:
 | `actionlint` on all workflows | no errors (only existing shellcheck notes on lines I did not change) |
 | `bash -n` on every script, `cargo fmt --all -- --check`, clippy `-D warnings` for core, lumina-video and the demo | clean |
 
-A second finding, made by a parallel writer in this tree and then checked by me: the first LGPL build had HTTPS compiled out (`--disable-everything` removes TLS), so HLS and DASH over https would have failed with `protocol not found`. `build-ffmpeg.sh` now enables GnuTLS on Linux (LGPL, a runtime dependency of the libraries, listed in the deb and rpm dependencies), SecureTransport on macOS and Schannel on Windows, and refuses to continue when `CONFIG_HTTPS_PROTOCOL` is off. The Linux build with GnuTLS passes the licence check, and the new test `the_ffmpeg_build_has_the_https_protocol_compiled_in` passes against it (12 `ffmpeg_media` tests). The flatpak manifest uses the same flags and `libgnutls28-dev` is installed in the Linux jobs. I did not run a TLS handshake against a real https server; the test only shows that the protocol is built in. The macOS and Windows builds were not repeated with the TLS option.
+A second finding, made by a parallel writer in this tree and then checked by me: the first LGPL build had HTTPS compiled out (`--disable-everything` removes TLS), so HLS and DASH over https would have failed with `protocol not found`. `build-ffmpeg.sh` now enables GnuTLS on Linux (LGPL, a runtime dependency of the libraries, listed in the deb and rpm dependencies), SecureTransport on macOS and Schannel on Windows, and refuses to continue when `CONFIG_HTTPS_PROTOCOL` is off. The Linux build with GnuTLS passes the licence check, and the new test `the_ffmpeg_build_has_the_https_protocol_compiled_in` passes against it (12 `ffmpeg_media` tests). The flatpak manifest uses the same flags and `libgnutls28-dev` is installed in the Linux jobs. I did not run a TLS handshake against a real https server; the test only shows that the protocol is built in. The macOS build was repeated with SecureTransport and checked on the Mac (next paragraph); the Windows build was not repeated with Schannel.
+
+A third check, on the Mac after the TLS change (M1 Pro, load 3.6 to 22 on 10 cores): `build-ffmpeg.sh` with `FFMPEG_TARGET_OS=macos` built FFmpeg 7.1.1 with `--disable-gpl --disable-nonfree --disable-autodetect --enable-securetransport`; `CONFIG_HTTPS_PROTOCOL` and `CONFIG_TLS_PROTOCOL` are 1; both libraries report `LGPL version 2.1 or later`; `otool -L` shows only system frameworks; the dylibs total 6,524 KB; `check-ffmpeg-license.sh` passes. The whole `lumina-video-core` suite was then built and run single threaded against that source built LGPL FFmpeg (`otool -L` of the test binary shows all five libraries from that prefix, not Homebrew): 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 0 failed.
 
 Not run, so unverified:
 
@@ -407,7 +409,7 @@ Not run, so unverified:
 2. `build-ffmpeg.sh` on Windows (`--toolchain=msvc` inside MSYS2). It was run on Linux and on the Mac only.
 3. The `.deb`, `.rpm` and flatpak builds, and the macOS bundle step with the new library paths. The `install_name_tool` loop in `release-macos.yml` still rewrites Homebrew paths only; with the source build in `/usr/local/lumina-ffmpeg` it rewrites those paths too (they match `/usr/local`), which was not tested.
 4. The flake: `nix` is not installed here, so `flake.nix` was not evaluated.
-5. macOS tests against the source-built LGPL FFmpeg: the Mac build of the libraries was done and checked, but the player was not rebuilt and tested against it (the slice 4 and 5 Mac runs used Homebrew FFmpeg).
+5. A real LGPL only FFmpeg on Windows from source: `build-ffmpeg.sh` with `--toolchain=msvc` inside MSYS2 has not been run (the Windows runs used the BtbN LGPL build).
 
 ## 10. Unknowns
 
