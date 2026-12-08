@@ -282,7 +282,7 @@ impl CorePlayer {
                             &url,
                             Arc::new(providers),
                         ) {
-                            Ok(d) => Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>),
+                            Ok(d) => Ok(Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
                             Err(e) => {
                                 tracing::warn!(
                                     "FFmpeg could not open {url}, trying GStreamer: {e}"
