@@ -6,8 +6,13 @@ Build-Depends: debhelper-compat (= 13),
                cargo,
                rustc,
                pkg-config,
-               libgstreamer1.0-dev,
-               libgstreamer-plugins-base1.0-dev,
+               libavcodec-dev,
+               libavformat-dev,
+               libavutil-dev,
+               libswscale-dev,
+               libswresample-dev,
+               libclang-dev,
+               libasound2-dev,
                libvulkan-dev,
                libwayland-dev,
                libxkbcommon-dev,
@@ -24,20 +29,13 @@ Package: lumina-video-demo
 Architecture: amd64
 Depends: ${shlibs:Depends},
          ${misc:Depends},
-         gstreamer1.0-plugins-base,
-         gstreamer1.0-plugins-good,
-         gstreamer1.0-plugins-bad,
-         gstreamer1.0-plugins-ugly,
-         gstreamer1.0-libav,
-         gstreamer1.0-vaapi,
-         libvulkan1,
-         mesa-va-drivers | intel-media-va-driver
+         libvulkan1
 Description: Hardware-accelerated video player demo for egui
  lumina-video-demo is a demonstration application showcasing the lumina-video
  video player library with zero-copy GPU rendering.
  .
  Features:
-  - Hardware-accelerated video decoding (VA-API)
+  - Video decoding through FFmpeg
   - Zero-copy GPU rendering (DMABuf -> Vulkan)
   - HLS/m3u8 streaming support
   - Subtitle support (SRT, WebVTT)

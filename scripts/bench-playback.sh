@@ -5,7 +5,7 @@ bin=${1:?usage: bench-playback.sh <playback_bench binary> <file> [rounds] [secon
 file=${2:?file}
 rounds=${3:-8}
 seconds=${4:-20}
-baseline=${5:-gstreamer}
+baseline=${5:-native}
 
 run() {
     local backend=$1

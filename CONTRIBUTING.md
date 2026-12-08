@@ -25,27 +25,16 @@ Be respectful and constructive. We're all here to build great software.
 
    **macOS** - No additional dependencies (uses system AVFoundation/VideoToolbox)
 
-   **Linux** - GStreamer 1.24+ for native video (zero-copy requires 1.24+):
+   **Linux** - FFmpeg development libraries (demuxer, audio and software video decode):
    ```bash
-   # Ubuntu 22.04 - Add savoury1 PPA for GStreamer 1.24+
-   sudo add-apt-repository ppa:savoury1/multimedia
-   sudo apt update
+   # Ubuntu/Debian
+   sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+                    libswresample-dev libclang-dev libasound2-dev pkg-config
 
-   # Ubuntu/Debian - development libraries
-   sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-
-   # Ubuntu/Debian - runtime plugins (needed for playback)
-   sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-                    gstreamer1.0-libav
-
-   # Fedora - development libraries
-   sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel
-
-   # Fedora - runtime plugins (enable RPM Fusion for patent-encumbered codecs)
-   sudo dnf install gstreamer1-plugins-good gstreamer1-plugins-bad-free \
-                    gstreamer1-libav
+   # Fedora
+   sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel
    ```
-   > **Note**: The `va` plugin (in `gstreamer1.0-plugins-bad`) provides hardware-accelerated VA-API decoding. GStreamer 1.24+ is required for zero-copy with explicit DRM modifiers. The deprecated `gstreamer-vaapi` package is no longer needed. On Fedora, enable [RPM Fusion](https://rpmfusion.org/) for full codec support.
+   To build against the same LGPL only FFmpeg the releases ship, run `scripts/build-ffmpeg.sh <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
 
    **Windows** - No additional dependencies (uses system Media Foundation)
 
@@ -62,7 +51,6 @@ Be respectful and constructive. We're all here to build great software.
    ```bash
    # Platform-specific native decoders (recommended)
    cargo build --features macos-native-video    # macOS - VideoToolbox
-   cargo build --features linux-gstreamer-video # Linux - GStreamer
    cargo build --features windows-native-video  # Windows - Media Foundation
 
    # FFmpeg fallback (optional, requires FFmpeg installed)
@@ -228,7 +216,7 @@ crates/lumina-video/src/media/
 ├── audio.rs             # Audio playback
 │
 ├── macos_video.rs       # macOS AVFoundation/VideoToolbox (native)
-├── linux_video_gst.rs   # Linux GStreamer/VA-API (native)
+├── linux_video.rs       # Linux zero-copy metrics types
 ├── windows_video.rs     # Windows Media Foundation (native)
 ├── android_video.rs     # Android MediaCodec (native)
 │
@@ -266,12 +254,7 @@ D3D11VA/DXVA2 integration requires:
 
 ### Linux
 
-VA-API hardware acceleration requires:
-- GStreamer 1.24+ with `va` plugin (in `gstreamer1.0-plugins-bad`)
-- Mesa with VA-API support
-- `libva-dev` package
-
-> **Note**: The modern `va` plugin replaces the deprecated `gstreamer-vaapi` plugin. Zero-copy DMABuf import requires GStreamer 1.24+ for proper DRM modifier support.
+Playback uses FFmpeg (see the install step above). Hardware decode on Linux is separate work (the hwmedia path).
 
 ### Android
 

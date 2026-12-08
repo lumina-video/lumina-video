@@ -13,7 +13,7 @@
 //! | Platform | Decoder | Hardware Acceleration |
 //! |----------|---------|----------------------|
 //! | macOS | AVFoundation | VideoToolbox |
-//! | Linux | GStreamer | VA-API, NVDEC |
+//! | Linux | FFmpeg | Software decode |
 //! | Windows | Media Foundation | DXVA2, D3D11VA |
 //! | Android | MediaCodec | Hardware codecs |
 //!

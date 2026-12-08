@@ -10,7 +10,7 @@
 //! | Platform | Native Framework | Hardware Acceleration |
 //! |----------|------------------|----------------------|
 //! | macOS | AVFoundation + VideoToolbox | Apple Silicon / Intel QuickSync |
-//! | Linux | GStreamer | VA-API, NVDEC (varies by GPU/drivers) |
+//! | Linux | FFmpeg | Software decode (hardware decode is the hwmedia work) |
 //! | Windows | Media Foundation | DXVA2, D3D11VA |
 //! | Android | MediaCodec | Device hardware codecs |
 //!
