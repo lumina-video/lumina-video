@@ -432,7 +432,16 @@ pub fn playback_track(file: &MkvFile, kind: TrackType) -> Option<TrackEntry> {
 
 pub fn first_track(file: &MkvFile, kind: TrackType, codecs: &[&str]) -> Option<TrackEntry> {
     let track = playback_track(file, kind)?;
-    codecs.contains(&track.codec_id()).then_some(track)
+    if codecs.contains(&track.codec_id()) {
+        return Some(track);
+    }
+    if kind != TrackType::Audio {
+        return None;
+    }
+    file.tracks()
+        .iter()
+        .find(|t| t.track_type() == kind && t.flag_enabled() && codecs.contains(&t.codec_id()))
+        .cloned()
 }
 
 pub fn ticks_to_duration(ticks: u64, timestamp_scale_ns: u64) -> Duration {

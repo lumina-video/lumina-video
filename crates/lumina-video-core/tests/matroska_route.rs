@@ -136,6 +136,45 @@ fn av1_in_mkv_decodes_every_frame_in_order() {
 }
 
 #[test]
+fn an_unsupported_default_audio_track_falls_back_to_a_supported_one() {
+    let dir = common::scratch_dir("matroska-audio-fallback");
+    let Some(path) = common::ffmpeg_fixture(
+        &dir,
+        "two-audio.mka",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:sample_rate=48000:duration=2",
+            "-map",
+            "0:a",
+            "-map",
+            "1:a",
+            "-c:a:0",
+            "wmav2",
+            "-c:a:1",
+            "libopus",
+            "-disposition:a:0",
+            "default",
+            "-disposition:a:1",
+            "0",
+        ],
+    ) else {
+        return;
+    };
+    let file = mkv::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(file.tracks()[0].codec_id(), "A_MS/ACM");
+    let chosen = mkv::first_track(&file, matroska_demuxer::TrackType::Audio, &["A_OPUS"]).unwrap();
+    assert_eq!(chosen.codec_id(), "A_OPUS");
+    let video = mkv::first_track(&file, matroska_demuxer::TrackType::Video, &["V_VP9"]);
+    assert!(video.is_none());
+}
+
+#[test]
 fn disabled_first_track_does_not_decide_the_route() {
     let Some(path) = two_video_tracks(
         "disabled.mkv",

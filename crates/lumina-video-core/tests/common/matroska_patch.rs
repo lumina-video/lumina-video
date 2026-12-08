@@ -82,7 +82,6 @@ pub fn disable_first_track(bytes: &mut [u8]) {
                 }
                 if cid == [0xEC] && csize >= 1 {
                     bytes[child] = 0xB9;
-                    bytes[child + 1] = 0x80 | csize as u8;
                     bytes[value_at] = 0;
                     return;
                 }

@@ -159,8 +159,8 @@ fn h264_sps_reorder(sps_nal: &[u8]) -> Option<usize> {
     }
     b.ue()?;
     b.skip(1)?;
-    let width_mbs = b.ue()? + 1;
-    let height_map_units = b.ue()? + 1;
+    let width_mbs = b.ue()?.checked_add(1)?;
+    let height_map_units = b.ue()?.checked_add(1)?;
     let frame_mbs_only = b.bit()?;
     if frame_mbs_only == 0 {
         b.skip(1)?;
@@ -174,9 +174,10 @@ fn h264_sps_reorder(sps_nal: &[u8]) -> Option<usize> {
     if poc_type == 2 {
         return Some(0);
     }
-    let height_mbs = height_map_units * (2 - frame_mbs_only);
+    let height_mbs = height_map_units.checked_mul(2 - frame_mbs_only)?;
+    let frame_mbs = width_mbs.checked_mul(height_mbs)?;
     let level_bound = h264_max_dpb_mbs(level)
-        .map(|mbs| (mbs / (width_mbs * height_mbs).max(1)).min(MAX_REORDER_FRAMES as u32) as usize)
+        .map(|mbs| (mbs / frame_mbs.max(1)).min(MAX_REORDER_FRAMES as u32) as usize)
         .unwrap_or(MAX_REORDER_FRAMES);
     if b.bit()? == 0 {
         return Some(level_bound);
@@ -465,6 +466,65 @@ impl PacketFailures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sps_nal(width_mbs_minus1: u64, height_units_minus1: u64) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        let push = |bits: &mut Vec<bool>, value: u64, n: usize| {
+            for i in (0..n).rev() {
+                bits.push((value >> i) & 1 == 1);
+            }
+        };
+        let exp_golomb = |bits: &mut Vec<bool>, v: u64| {
+            let coded = v + 1;
+            let len = 64 - coded.leading_zeros() as usize;
+            for _ in 0..len - 1 {
+                bits.push(false);
+            }
+            for i in (0..len).rev() {
+                bits.push((coded >> i) & 1 == 1);
+            }
+        };
+        push(&mut bits, 66, 8);
+        push(&mut bits, 0, 8);
+        push(&mut bits, 40, 8);
+        exp_golomb(&mut bits, 0);
+        exp_golomb(&mut bits, 0);
+        exp_golomb(&mut bits, 0);
+        exp_golomb(&mut bits, 1);
+        exp_golomb(&mut bits, 0);
+        bits.push(false);
+        exp_golomb(&mut bits, width_mbs_minus1);
+        exp_golomb(&mut bits, height_units_minus1);
+        bits.push(true);
+        bits.push(true);
+        bits.push(false);
+        bits.push(false);
+        bits.push(false);
+        bits.push(true);
+        let mut nal = vec![0x67u8];
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for (i, bit) in chunk.iter().enumerate() {
+                if *bit {
+                    byte |= 0x80 >> i;
+                }
+            }
+            nal.push(byte);
+        }
+        nal
+    }
+
+    #[test]
+    fn a_well_formed_small_sps_parses() {
+        assert!(h264_sps_reorder(&sps_nal(119, 67)).is_some());
+    }
+
+    #[test]
+    fn an_sps_with_absurd_dimensions_falls_back_instead_of_overflowing() {
+        let nal = sps_nal(4_294_967_000, 4_294_967_000);
+        let outcome = std::panic::catch_unwind(|| h264_sps_reorder(&nal));
+        assert!(outcome.is_ok(), "parsing an oversized SPS must not panic");
+    }
 
     #[test]
     fn exp_golomb_values() {
