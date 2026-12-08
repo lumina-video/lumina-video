@@ -88,9 +88,11 @@ fn split_rendition_fmp4_hls_with_large_decode_time_keeps_playing() {
         }
     }
     assert!(frames >= 45, "only {frames} frames decoded");
+    let first = first.unwrap();
+    let expected_gap = Duration::from_secs_f64(9483.4 - 9104.832);
     assert!(
-        first.unwrap() < Duration::from_secs(5),
-        "first pts {first:?} is not near the start of the playlist"
+        first.abs_diff(expected_gap) < Duration::from_millis(100),
+        "first video pts {first:?}, expected the video to start {expected_gap:?} after the audio"
     );
     assert_eq!(decoder.buffering_percent(), 100);
 }
@@ -123,13 +125,21 @@ fn the_separate_audio_rendition_decodes_next_to_the_video() {
     )
     .expect("audio decoder");
     let mut samples = 0usize;
+    let mut first_audio = None;
     let deadline = Instant::now() + Duration::from_secs(15);
     while samples < 48_000 && Instant::now() < deadline {
         match audio.decode_next() {
-            Ok(Some(s)) => samples += s.data.len() / 2,
+            Ok(Some(s)) => {
+                first_audio.get_or_insert(s.pts);
+                samples += s.data.len() / 2;
+            }
             Ok(None) => break,
             Err(e) => panic!("audio decode error after {samples} samples: {e}"),
         }
     }
     assert!(samples >= 48_000, "only {samples} audio frames decoded");
+    assert!(
+        first_audio.unwrap() < Duration::from_millis(200),
+        "audio starts at {first_audio:?} on the shared timeline"
+    );
 }

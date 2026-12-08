@@ -106,10 +106,13 @@ pub struct ContainerInfo {
 
 impl ContainerInfo {
     pub fn origin(&self) -> Duration {
-        self.best(StreamKind::Video)
-            .and_then(|s| s.start_time)
-            .or_else(|| self.best(StreamKind::Audio).and_then(|s| s.start_time))
-            .unwrap_or(Duration::ZERO)
+        let video = self.best(StreamKind::Video).and_then(|s| s.start_time);
+        let audio = self.best(StreamKind::Audio).and_then(|s| s.start_time);
+        match (video, audio) {
+            (Some(v), Some(a)) => v.min(a),
+            (Some(t), None) | (None, Some(t)) => t,
+            (None, None) => Duration::ZERO,
+        }
     }
 
     pub fn program_streams(&self, program: usize) -> &[usize] {
@@ -409,21 +412,32 @@ mod tests {
     }
 
     #[test]
-    fn origin_is_the_video_start_then_the_audio_start() {
+    fn origin_is_the_earliest_start_of_the_audio_and_video_streams() {
         let mut video = stream(0, StreamKind::Video, true);
         video.start_time = Some(Duration::from_millis(1400));
         let mut audio = stream(1, StreamKind::Audio, true);
         audio.start_time = Some(Duration::from_millis(1450));
         let both = ContainerInfo {
-            streams: vec![video, audio.clone()],
+            streams: vec![video.clone(), audio.clone()],
             ..Default::default()
         };
         assert_eq!(both.origin(), Duration::from_millis(1400));
+        audio.start_time = Some(Duration::from_millis(900));
+        let audio_first = ContainerInfo {
+            streams: vec![video.clone(), audio.clone()],
+            ..Default::default()
+        };
+        assert_eq!(audio_first.origin(), Duration::from_millis(900));
         let only_audio = ContainerInfo {
             streams: vec![audio],
             ..Default::default()
         };
-        assert_eq!(only_audio.origin(), Duration::from_millis(1450));
+        assert_eq!(only_audio.origin(), Duration::from_millis(900));
+        let only_video = ContainerInfo {
+            streams: vec![video],
+            ..Default::default()
+        };
+        assert_eq!(only_video.origin(), Duration::from_millis(1400));
         assert_eq!(ContainerInfo::default().origin(), Duration::ZERO);
     }
 
