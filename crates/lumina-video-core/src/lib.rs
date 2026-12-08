@@ -80,11 +80,7 @@ pub mod macos_video;
 pub mod video_decoder;
 
 #[cfg(target_os = "linux")]
-pub mod linux_media;
-#[cfg(target_os = "linux")]
 pub mod linux_video;
-#[cfg(target_os = "linux")]
-pub mod linux_video_gst;
 
 #[cfg(target_os = "android")]
 pub mod android_video;
@@ -118,8 +114,3 @@ pub mod zero_copy;
     target_os = "android"
 ))]
 pub mod gpu_video;
-
-// === Vendored runtime (Linux only) ===
-
-#[cfg(all(target_os = "linux", feature = "vendored-runtime"))]
-pub mod vendored_runtime;

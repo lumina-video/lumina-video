@@ -69,19 +69,12 @@ opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
 
-# Linux GStreamer-based video decoder + zero-copy (always enabled on Linux)
+# Linux zero-copy DMABuf import
 [target.'cfg(target_os = "linux")'.dependencies]
-gstreamer = { version = "0.24" }
-# v1_24 feature enables propose_allocation callback for VideoMeta support
-gstreamer-app = { version = "0.24", features = ["v1_24"] }
-gstreamer-video = { version = "0.24" }
-gstreamer-allocators = { version = "0.24" }
 # ash for Vulkan DMABuf import (zero-copy)
 ash = { version = "0.38" }
 # libc for FD dup() in zero-copy path
 libc = { version = "0.2" }
-# DRM fourcc codes for video format mapping
-drm-fourcc = { version = "2.2" }
 # wgpu with HAL access for zero-copy Vulkan DMABuf import
 wgpu = { version = "30" }
 cpal = { workspace = true }
@@ -248,7 +241,7 @@ wgpu = { version = "30" }
 #
 #   - macOS: AVFoundation + VideoToolbox + FFmpeg (MKV/WebM)
 #            Requires one-time setup: ./scripts/setup-macos-ffmpeg.sh
-#   - Linux: GStreamer + VA-API → DMABuf → Vulkan → wgpu
+#   - Linux: FFmpeg software decode today; hardware decode through hwmedia is separate work
 #   - Android: MediaCodec → AHardwareBuffer → Vulkan → wgpu
 #   - Web: HTMLVideoElement → WebGPU
 #   - Windows: Requires `windows-native-video` feature (opt-in until validated)
@@ -262,12 +255,6 @@ windows-native-video = ["lumina-video-core/windows-native-video", "windows", "ro
 
 # Profiling support (enabled automatically with windows-native-video)
 profiling = ["dep:profiling"]
-
-# Vendored runtime: Bundle GStreamer libraries with the binary (Linux only)
-# This eliminates the need for users to install GStreamer system packages.
-# The vendored libraries are loaded from `vendor/linux-x86_64/lib/` relative to the executable.
-# LGPL compliance: See vendor/README.md for source availability and relinking instructions.
-vendored-runtime = ["lumina-video-core/vendored-runtime"]
 
 # MoQ: Media over QUIC live streaming transport
 # Feeds encoded media into FFmpeg for decoding, reusing existing frame queue and A/V sync

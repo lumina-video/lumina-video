@@ -31,15 +31,10 @@ webpki-roots = { workspace = true }
 wgpu = { version = "30" }
 wgpu-hal = { version = "30", features = ["vulkan"] }
 
-# Linux GStreamer-based video decoder + zero-copy
+# Linux zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
 cpal = { workspace = true }
-drm-fourcc = { version = "2.2" }
-gstreamer = { version = "0.24" }
-gstreamer-allocators = { version = "0.24" }
-gstreamer-app = { version = "0.24", features = ["v1_24"] }
-gstreamer-video = { version = "0.24" }
 libc = { version = "0.2" }
 opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
@@ -125,7 +120,6 @@ tokio = { workspace = true }
 [features]
 default = ["ffmpeg"]
 ffmpeg = ["dep:ffmpeg-next"]
-vendored-runtime = []
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
 [[test]]

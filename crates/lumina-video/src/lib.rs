@@ -33,9 +33,7 @@
 //!
 //! Native decoders (recommended - one per platform):
 //! - `macos-native-video`: AVFoundation + VideoToolbox on macOS
-//! - `linux-gstreamer-video`: GStreamer + VA-API on Linux
-//!   - Requires runtime packages: `gstreamer1.0-plugins-good`, `gstreamer1.0-libav`,
-//!     `gstreamer1.0-vaapi`, and platform-specific VA-API drivers
+//! - Linux: FFmpeg software decode (the `ffmpeg` feature, on by default)
 //! - `windows-native-video`: Media Foundation + DXVA2 on Windows
 //!
 //! Optional fallback:
@@ -47,10 +45,6 @@ pub mod media;
 
 #[cfg(any(target_os = "android", test))]
 pub mod android_wgpu;
-
-// Vendored runtime support for Linux (bundles GStreamer libraries)
-#[cfg(all(target_os = "linux", feature = "vendored-runtime"))]
-pub use lumina_video_core::vendored_runtime;
 
 // Re-export main video types for convenience
 pub use media::{

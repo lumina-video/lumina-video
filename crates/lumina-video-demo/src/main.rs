@@ -720,11 +720,11 @@ impl eframe::App for DemoApp {
                                     ui.label("Aspect Ratio:");
                                     let aspect = metadata.aspect_ratio();
                                     // Show common aspect ratios by name
-                                    let aspect_name = if (aspect - 16.0/9.0).abs() < 0.01 {
+                                    let aspect_name = if (aspect - 16.0 / 9.0).abs() < 0.01 {
                                         "16:9".to_string()
-                                    } else if (aspect - 4.0/3.0).abs() < 0.01 {
+                                    } else if (aspect - 4.0 / 3.0).abs() < 0.01 {
                                         "4:3".to_string()
-                                    } else if (aspect - 21.0/9.0).abs() < 0.05 {
+                                    } else if (aspect - 21.0 / 9.0).abs() < 0.05 {
                                         "21:9".to_string()
                                     } else if (aspect - 1.0).abs() < 0.01 {
                                         "1:1".to_string()
@@ -740,9 +740,13 @@ impl eframe::App for DemoApp {
 
                                     ui.label("Pixel Format:");
                                     // Derive format info from codec name
-                                    let format = if metadata.codec.contains("h264") || metadata.codec.contains("avc") {
+                                    let format = if metadata.codec.contains("h264")
+                                        || metadata.codec.contains("avc")
+                                    {
                                         "YUV 4:2:0 (H.264)"
-                                    } else if metadata.codec.contains("hevc") || metadata.codec.contains("h265") {
+                                    } else if metadata.codec.contains("hevc")
+                                        || metadata.codec.contains("h265")
+                                    {
                                         "YUV 4:2:0 (HEVC)"
                                     } else if metadata.codec.contains("vp9") {
                                         "YUV 4:2:0 (VP9)"
@@ -765,7 +769,8 @@ impl eframe::App for DemoApp {
                                         let fps_color = if measured >= metadata.frame_rate * 0.95 {
                                             egui::Color32::GREEN
                                         } else if measured >= metadata.frame_rate * 0.8 {
-                                            egui::Color32::from_rgb(255, 165, 0) // orange
+                                            egui::Color32::from_rgb(255, 165, 0)
+                                        // orange
                                         } else {
                                             egui::Color32::RED
                                         };
@@ -779,7 +784,12 @@ impl eframe::App for DemoApp {
                                         let mins = secs / 60;
                                         let hours = mins / 60;
                                         if hours > 0 {
-                                            ui.label(format!("{}:{:02}:{:02}", hours, mins % 60, secs % 60));
+                                            ui.label(format!(
+                                                "{}:{:02}:{:02}",
+                                                hours,
+                                                mins % 60,
+                                                secs % 60
+                                            ));
                                         } else {
                                             ui.label(format!("{}:{:02}", mins, secs % 60));
                                         }
@@ -809,43 +819,71 @@ impl eframe::App for DemoApp {
                                 let state_str = format!("{:?}", player.state());
                                 // Truncate position in state to 2 decimals
                                 let state_display = if state_str.contains("position:") {
-                                    state_str.split("position:").collect::<Vec<_>>().into_iter().enumerate().map(|(i, part)| {
-                                        if i == 0 {
-                                            part.to_string()
-                                        } else {
-                                            let trimmed = part.trim_start();
-                                            if let Some(pos) = trimmed.split_whitespace().next() {
-                                                // Try parsing as simple float (e.g., "10.5s")
-                                                if let Ok(num) = pos.trim_end_matches('s').parse::<f64>() {
-                                                    format!("position: {:.2}s{}", num, &trimmed[pos.len()..])
-                                                } else if trimmed.contains("Duration {") {
-                                                    // Try parsing Debug format: "Duration { secs: X, nanos: Y }"
-                                                    let secs = trimmed
-                                                        .split("secs:")
-                                                        .nth(1)
-                                                        .and_then(|s| s.split(',').next())
-                                                        .and_then(|s| s.trim().parse::<u64>().ok());
-                                                    let nanos = trimmed
-                                                        .split("nanos:")
-                                                        .nth(1)
-                                                        .and_then(|s| s.split([',', '}']).next())
-                                                        .and_then(|s| s.trim().parse::<u32>().ok());
-                                                    if let (Some(s), Some(n)) = (secs, nanos) {
-                                                        let seconds = s as f64 + n as f64 / 1_000_000_000.0;
-                                                        // Find where Duration block ends
-                                                        let end_pos = trimmed.find('}').map(|p| p + 1).unwrap_or(trimmed.len());
-                                                        format!("position: {:.2}s{}", seconds, &trimmed[end_pos..])
+                                    state_str
+                                        .split("position:")
+                                        .collect::<Vec<_>>()
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, part)| {
+                                            if i == 0 {
+                                                part.to_string()
+                                            } else {
+                                                let trimmed = part.trim_start();
+                                                if let Some(pos) = trimmed.split_whitespace().next()
+                                                {
+                                                    // Try parsing as simple float (e.g., "10.5s")
+                                                    if let Ok(num) =
+                                                        pos.trim_end_matches('s').parse::<f64>()
+                                                    {
+                                                        format!(
+                                                            "position: {:.2}s{}",
+                                                            num,
+                                                            &trimmed[pos.len()..]
+                                                        )
+                                                    } else if trimmed.contains("Duration {") {
+                                                        // Try parsing Debug format: "Duration { secs: X, nanos: Y }"
+                                                        let secs = trimmed
+                                                            .split("secs:")
+                                                            .nth(1)
+                                                            .and_then(|s| s.split(',').next())
+                                                            .and_then(|s| {
+                                                                s.trim().parse::<u64>().ok()
+                                                            });
+                                                        let nanos = trimmed
+                                                            .split("nanos:")
+                                                            .nth(1)
+                                                            .and_then(|s| {
+                                                                s.split([',', '}']).next()
+                                                            })
+                                                            .and_then(|s| {
+                                                                s.trim().parse::<u32>().ok()
+                                                            });
+                                                        if let (Some(s), Some(n)) = (secs, nanos) {
+                                                            let seconds = s as f64
+                                                                + n as f64 / 1_000_000_000.0;
+                                                            // Find where Duration block ends
+                                                            let end_pos = trimmed
+                                                                .find('}')
+                                                                .map(|p| p + 1)
+                                                                .unwrap_or(trimmed.len());
+                                                            format!(
+                                                                "position: {:.2}s{}",
+                                                                seconds,
+                                                                &trimmed[end_pos..]
+                                                            )
+                                                        } else {
+                                                            format!("position:{}", part)
+                                                        }
                                                     } else {
                                                         format!("position:{}", part)
                                                     }
                                                 } else {
-                                                    format!("position:{}", part)
+                                                    part.to_string()
                                                 }
-                                            } else {
-                                                part.to_string()
                                             }
-                                        }
-                                    }).collect::<Vec<_>>().join("")
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("")
                                 } else {
                                     state_str
                                 };
@@ -883,9 +921,10 @@ impl eframe::App for DemoApp {
                                         lumina_video::media::MoqDecoderState::Connecting => {
                                             ("Connecting...", egui::Color32::from_rgb(200, 120, 0))
                                         }
-                                        lumina_video::media::MoqDecoderState::FetchingCatalog => {
-                                            ("Fetching Catalog", egui::Color32::from_rgb(200, 120, 0))
-                                        }
+                                        lumina_video::media::MoqDecoderState::FetchingCatalog => (
+                                            "Fetching Catalog",
+                                            egui::Color32::from_rgb(200, 120, 0),
+                                        ),
                                         lumina_video::media::MoqDecoderState::Streaming => {
                                             ("Streaming", egui::Color32::GREEN)
                                         }
@@ -1094,96 +1133,43 @@ impl eframe::App for DemoApp {
                                 ui.end_row();
                             });
 
-                        // Zero-Copy Status (Linux only)
                         #[cfg(target_os = "linux")]
                         {
                             ui.separator();
-                            ui.heading("Zero-Copy Status");
-
-                            if let Some(metrics) = player.linux_zero_copy_metrics() {
-                                let total = metrics.total_frames();
-
-                                // Update measured FPS tracker with total frame count
-                                self.fps_tracker.update(total);
-                                let (status_color, status_text, detail_text) = if total == 0 {
-                                    (
-                                        egui::Color32::GRAY,
-                                        "Initializing",
-                                        "Waiting for frames...".to_string(),
-                                    )
-                                } else if metrics.is_zero_copy_active() {
-                                    (
-                                        egui::Color32::from_rgb(0, 200, 0),
-                                        "✓ Active",
-                                        format!(
-                                            "{} frames via DMABuf → Vulkan\n100% zero-copy, no CPU copies",
-                                            metrics.zero_copy_frames
+                            ui.heading("Decoder");
+                            match player.decode_path() {
+                                Some(info) => {
+                                    let (color, name) = match &info.path {
+                                        lumina_video::media::decode_path::DecodePath::Hardware {
+                                            backend,
+                                        } => (
+                                            egui::Color32::from_rgb(0, 200, 0),
+                                            format!("Hardware ({backend})"),
                                         ),
-                                    )
-                                } else if metrics.fallback_frames == total {
-                                    (
-                                        egui::Color32::from_rgb(255, 140, 0),
-                                        "⚠ CPU Fallback",
-                                        format!(
-                                            "{} frames via CPU copy\nDMABuf import failed",
-                                            metrics.fallback_frames
+                                        lumina_video::media::decode_path::DecodePath::Software => (
+                                            egui::Color32::from_rgb(255, 200, 0),
+                                            "FFmpeg software".to_string(),
                                         ),
-                                    )
-                                } else {
-                                    (
-                                        egui::Color32::from_rgb(255, 200, 0),
-                                        "⚠ Partial",
-                                        format!(
-                                            "{}/{} zero-copy ({:.1}%)\n{} CPU fallback frames",
-                                            metrics.zero_copy_frames,
-                                            total,
-                                            metrics.zero_copy_percentage(),
-                                            metrics.fallback_frames
-                                        ),
-                                    )
-                                };
-
-                                ui.horizontal(|ui| {
-                                    // Draw colored square indicator
-                                    let size = egui::Vec2::splat(12.0);
-                                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                    ui.painter().rect_filled(rect, 2.0, status_color);
-
-                                    ui.label(egui::RichText::new(status_text).strong().color(status_color));
-                                });
-
-                                ui.label(egui::RichText::new(detail_text).small().weak());
-                            } else {
-                                ui.label(egui::RichText::new("Metrics unavailable").small().weak());
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let size = egui::Vec2::splat(12.0);
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(size, egui::Sense::hover());
+                                        ui.painter().rect_filled(rect, 2.0, color);
+                                        ui.label(egui::RichText::new(name).strong().color(color));
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(format!("{:?}", info.reason))
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new("Decoder not open yet").small().weak(),
+                                    );
+                                }
                             }
-
-                            // Audio Sink Info
-                            ui.separator();
-                            ui.heading("Audio Sink");
-
-                            // Default is now alsasink for reliable HTTP seek
-                            let audio_sink = if std::env::var("EGUI_VID_NO_AUDIO").is_ok() {
-                                ("disabled", egui::Color32::GRAY)
-                            } else if std::env::var("EGUI_VID_PULSE_AUDIO").is_ok() {
-                                ("pulsesink", egui::Color32::from_rgb(255, 140, 0))
-                            } else if std::env::var("EGUI_VID_PIPEWIRE_AUDIO").is_ok() {
-                                ("pipewiresink", egui::Color32::YELLOW)
-                            } else if std::env::var("EGUI_VID_FAKE_AUDIO").is_ok() {
-                                ("fakesink", egui::Color32::GRAY)
-                            } else {
-                                ("alsasink (default)", egui::Color32::GREEN)
-                            };
-
-                            ui.horizontal(|ui| {
-                                let size = egui::Vec2::splat(12.0);
-                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                ui.painter().rect_filled(rect, 2.0, audio_sink.1);
-                                ui.label(egui::RichText::new(audio_sink.0).strong().color(audio_sink.1));
-                            });
-
-                            ui.label(egui::RichText::new(
-                                "alsasink: reliable seek, shares audio via dmix"
-                            ).small().weak());
                         }
                     } else {
                         ui.label("No video loaded");

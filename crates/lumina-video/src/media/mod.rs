@@ -36,6 +36,7 @@
 // These re-exports preserve super:: paths for MoQ and other local consumers.
 
 pub use lumina_video_core::audio;
+pub use lumina_video_core::decode_path;
 pub use lumina_video_core::subtitles;
 pub use lumina_video_core::video;
 
@@ -67,8 +68,6 @@ pub use lumina_video_core::video_decoder;
 
 #[cfg(target_os = "linux")]
 pub use lumina_video_core::linux_video;
-#[cfg(target_os = "linux")]
-pub use lumina_video_core::linux_video_gst;
 
 #[cfg(target_os = "android")]
 pub use lumina_video_core::android_video;
@@ -152,9 +151,7 @@ pub use android_video::{AndroidVideoDecoder, AndroidZeroCopySnapshot, ZeroCopySt
 pub use macos_video::{MacOSVideoDecoder, MacOSZeroCopyStatsSnapshot};
 
 #[cfg(target_os = "linux")]
-pub use linux_video::{LinuxZeroCopyMetricsSnapshot, ZeroCopyGStreamerDecoder};
-#[cfg(target_os = "linux")]
-pub use linux_video_gst::GStreamerDecoder;
+pub use linux_video::LinuxZeroCopyMetricsSnapshot;
 
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub use windows_video::WindowsVideoDecoder;

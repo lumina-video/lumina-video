@@ -23,8 +23,6 @@ use crate::audio::AudioHandle;
 ))]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
-#[cfg(target_os = "linux")]
-use crate::linux_video::ZeroCopyGStreamerDecoder;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
@@ -232,9 +230,6 @@ impl CorePlayer {
             }
         };
 
-        #[cfg(target_os = "linux")]
-        let linux_metrics_holder = Arc::clone(&self.linux_zero_copy_metrics);
-
         let handle = std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
@@ -287,32 +282,14 @@ impl CorePlayer {
 
             #[cfg(target_os = "linux")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                let force_gstreamer = std::env::var("LUMINA_VIDEO_BACKEND")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("gstreamer"));
-                let ffmpeg_first = crate::media_backend::default_providers()
-                    .filter(|_| !force_gstreamer && cfg!(feature = "ffmpeg"));
-                let open_gstreamer = || {
-                    ZeroCopyGStreamerDecoder::new(&url).map(|decoder| {
-                        *linux_metrics_holder.lock() = Some(Arc::clone(decoder.metrics()));
-                        Box::new(decoder) as Box<dyn VideoDecoderBackend + Send>
-                    })
-                };
-                match ffmpeg_first {
+                match crate::media_backend::default_providers() {
                     Some(providers) => {
-                        match crate::media_decoder::MediaVideoDecoder::open(
-                            &url,
-                            Arc::new(providers),
-                        ) {
-                            Ok(d) => Ok(Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
-                            Err(e) => {
-                                tracing::warn!(
-                                    "FFmpeg could not open {url}, trying GStreamer: {e}"
-                                );
-                                open_gstreamer()
-                            }
-                        }
+                        crate::media_decoder::MediaVideoDecoder::open(&url, Arc::new(providers))
+                            .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>)
                     }
-                    None => open_gstreamer(),
+                    None => Err(VideoError::DecoderInit(
+                        "no media backend is built, enable the ffmpeg feature".to_string(),
+                    )),
                 }
             };
 
