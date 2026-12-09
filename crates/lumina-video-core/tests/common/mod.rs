@@ -120,11 +120,28 @@ pub fn serve_with_rate(
 }
 
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
+    let Ok(output) = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    for encoder in ["libx264", "aac"] {
+        let present = listing
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(encoder));
+        assert!(
+            present,
+            "the `ffmpeg` program on PATH has no `{encoder}` encoder, so the test fixtures cannot be made. \
+             Put a full FFmpeg build with libx264 and aac first on PATH for the tests; \
+             it is used only to make fixtures and is never linked or shipped."
+        );
+    }
+    true
 }
 
 pub fn scratch_dir(name: &str) -> PathBuf {

@@ -168,15 +168,6 @@ Each is filed as an issue in this repo, goal g1, backlog, in this order.
 
 PR 76 (drop FFmpeg on macOS) and PR 77 (hwmedia) are not touched by this plan. Slice 2 reads PR 77 but does not merge it. The decision about PR 76 belongs to the owner.
 
-## 9a. Decision change: constrained Linux targets
-
-Some Linux hosts of this library are appliance systems with no browser, no shell for users, no system package manager and no ALSA. For them:
-
-1. Audio output on Linux goes through PipeWire only. FFmpeg decodes and resamples to the PipeWire graph rate, and no ALSA device is opened by our code. Today `cpal` is the output on Linux and its backend is ALSA (reached through the PipeWire ALSA plugin on desktops). Replacing that with a native PipeWire stream is a separate slice, filed as its own issue, and it is not part of the FFmpeg slices.
-2. Distribution cannot depend on distro packages. The FFmpeg shared libraries we build (section 4) ship beside the binary, and the `.deb` and `.rpm` dependency lists are only one of the supported routes.
-3. Our FFmpeg build enables no ALSA, no device input and no external tools (`--disable-programs`, `--disable-avdevice`), so it adds no audio backend of its own.
-4. Nothing in the player may shell out. Test scripts that call the `ffmpeg` program stay in the test tree only.
-
 ## 11. Slice 2 results (issue 2162)
 
 Built from the FFmpeg release tarballs with `--disable-gpl --disable-nonfree --disable-version3 --enable-shared --disable-programs --disable-avdevice --disable-avfilter --disable-postproc --disable-everything` plus the demuxer, decoder, parser and protocol lists of section 4, on this machine (3 jobs).
@@ -461,7 +452,7 @@ The hwmedia branch (issue 2017). Read only: `git merge-tree` of this branch agai
 
 Not verified: the Windows suite after this slice; the flatpak, deb and rpm builds with the new dependency lists; `nix` evaluation of the flake; the buffer underruns noted above.
 
-## 18. Final report of the series (issues 2159 to 2168, 2201, 2220, 2225, 2228)
+## 18. Final report of the series (issues 2159 to 2168, 2220, 2225, 2228)
 
 End state: local `main` equals the branch `issue-2159-ffmpeg-as-the-one-software-fallback-and`. Nothing was pushed, no PR was opened, origin and the hwmedia worktree (issue 2017) were not touched. The user opens the one PR and does the rebase of 2017.
 
@@ -492,9 +483,8 @@ Open items, none of which I could do here:
 4. Issue 2220: a core network test panics in rustls when `moq` is on and both crates are tested in one cargo command.
 5. Issue 2228: the Windows doctest above.
 6. Issue 2225: a second writer resumed after server restarts and committed my working tree several times.
-7. Issue 2201: Linux audio through PipeWire only (no ALSA) for the appliance target.
-8. The rebase of the hwmedia branch (issue 2017) onto this branch: 12 conflicting files listed in section 17, the `gstreamer` feature gates and the `audio_policy` hook to move to an FFmpeg query.
-9. Not measured at any point: audible audio on any platform, seek latency, a live MoQ relay end to end, hardware decode (there is no Linux hardware provider until hwmedia lands), H.265, VP9 and AV1 live streams, and Windows native Media Foundation timestamps in the bench.
+7. The rebase of the hwmedia branch (issue 2017) onto this branch: 12 conflicting files listed in section 17, the `gstreamer` feature gates and the `audio_policy` hook to move to an FFmpeg query.
+8. Not measured at any point: audible audio on any platform, seek latency, a live MoQ relay end to end, hardware decode (there is no Linux hardware provider until hwmedia lands), H.265, VP9 and AV1 live streams, and Windows native Media Foundation timestamps in the bench.
 
 ## 10. Unknowns
 
@@ -507,4 +497,3 @@ Open items, none of which I could do here:
 7. Whether the flatpak runtime can carry our FFmpeg libraries or needs the runtime codec extension.
 8. Whether iOS should ever carry FFmpeg.
 9. Legal review of the patent paragraph for the project's distribution.
-10. Whether `cpal` offers a PipeWire backend at the version we pin, or a direct PipeWire client is needed.

@@ -148,8 +148,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install LLVM and the fixture encoder
-        run: choco install llvm ffmpeg -y
+      - name: Install LLVM
+        run: choco install llvm -y
       - name: Restore LGPL FFmpeg
         id: ffmpeg
         uses: actions/cache@v4
@@ -167,16 +167,31 @@ jobs:
       - name: Point the build at it
         shell: pwsh
         run: |
+          Remove-Item ffmpeg-lgpl\bin\ffmpeg.exe, ffmpeg-lgpl\bin\ffprobe.exe, ffmpeg-lgpl\bin\ffplay.exe -ErrorAction SilentlyContinue
           "FFMPEG_DIR=$PWD\ffmpeg-lgpl" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$PWD\ffmpeg-lgpl\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Download the fixture encoder, a full FFmpeg program kept out of the build
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile fixture-encoder.zip
+          Expand-Archive -Path fixture-encoder.zip -DestinationPath fixture-encoder-x
+          $bin = Get-ChildItem fixture-encoder-x -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force fixture-encoder | Out-Null
+          Move-Item $bin.FullName fixture-encoder\ffmpeg.exe
       - name: Build
         run: cargo build --package lumina-video-core --features windows-native-video --lib
-      - name: Run the FFmpeg and HLS suites
+      - name: Run the FFmpeg and HLS suites with the fixture encoder first on PATH
+        shell: pwsh
         run: |
+          $env:PATH = "$PWD\fixture-encoder;$env:PATH"
+          ffmpeg -hide_banner -encoders | Select-String ' libx264 | aac '
           cargo test --package lumina-video-core --features windows-native-video --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --package lumina-video-core --features windows-native-video --test ffmpeg_media -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --package lumina-video-core --features windows-native-video --test hls_adaptive -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   check-android:
     name: Check (Android)
