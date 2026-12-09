@@ -206,7 +206,7 @@ impl SyncMetrics {
     /// Sets whether A/V sync is managed externally by a native player.
     ///
     /// When true, drift measurements are not meaningful because the native player
-    /// (AVPlayer, GStreamer) handles A/V sync internally. The UI should indicate
+    /// (AVPlayer, ExoPlayer) handles A/V sync internally. The UI should indicate
     /// this rather than showing 0ms drift.
     pub fn set_sync_externally_managed(&self, managed: bool) {
         self.inner
@@ -778,7 +778,7 @@ pub struct SyncMetricsSnapshot {
     // ========================================================================
     // External sync management
     // ========================================================================
-    /// Whether A/V sync is managed externally by a native player (AVPlayer, GStreamer)
+    /// Whether A/V sync is managed externally by a native player (AVPlayer, ExoPlayer)
     /// When true, drift values are not meaningful and UI should show "externally managed"
     pub sync_externally_managed: bool,
 }

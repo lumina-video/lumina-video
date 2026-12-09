@@ -1,0 +1,11 @@
+file f1080.mkv rounds 3 secs 12 start load% 23
+round 1 native load%=14 first_frame_ms=357.4 init_ms=292.9 cpu_s_per_s=0.1992 peak_rss_mb=138.4 frames=187 pts_span_s=12.43 dropped=1 max_pts_gap_ms=100.0 fps=15.00 wall_s=12.00
+round 1 ffmpeg load%=23 first_frame_ms=41.3 init_ms=27.4 cpu_s_per_s=0.3216 peak_rss_mb=113.1 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+round 1 native load%=28 first_frame_ms=359.7 init_ms=291.1 cpu_s_per_s=0.2070 peak_rss_mb=136.2 frames=369 pts_span_s=24.57 dropped=1 max_pts_gap_ms=100.0 fps=15.00 wall_s=12.00
+round 2 ffmpeg load%=26 first_frame_ms=39.0 init_ms=25.1 cpu_s_per_s=0.3021 peak_rss_mb=113.3 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+round 2 native load%=42 first_frame_ms=358.1 init_ms=293.0 cpu_s_per_s=0.2122 peak_rss_mb=132.7 frames=369 pts_span_s=24.57 dropped=1 max_pts_gap_ms=100.0 fps=15.00 wall_s=12.00
+round 2 ffmpeg load%=17 first_frame_ms=28.1 init_ms=14.6 cpu_s_per_s=0.2591 peak_rss_mb=113.2 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+round 3 native load%=22 first_frame_ms=346.6 init_ms=286.7 cpu_s_per_s=0.1875 peak_rss_mb=137.6 frames=188 pts_span_s=12.50 dropped=1 max_pts_gap_ms=100.0 fps=15.00 wall_s=12.00
+round 3 ffmpeg load%=32 first_frame_ms=44.7 init_ms=26.1 cpu_s_per_s=0.2577 peak_rss_mb=110.7 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+round 3 native load%=51 first_frame_ms=354.1 init_ms=294.5 cpu_s_per_s=0.2214 peak_rss_mb=135.3 frames=369 pts_span_s=24.57 dropped=1 max_pts_gap_ms=100.0 fps=15.00 wall_s=12.00
+end load% 23

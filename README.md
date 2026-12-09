@@ -62,70 +62,32 @@ cargo run --package lumina-video-demo
 <details>
 <summary><b>Linux</b></summary>
 
-#### Ubuntu 24.04+ (Recommended)
+#### Ubuntu and Debian
 
-**Zero-dependency option** — GStreamer libraries are bundled automatically:
-
-```bash
-cargo add lumina-video --features vendored-runtime
-cargo build  # Downloads GStreamer automatically
-```
-
-**Or install system packages:**
+Build against the FFmpeg development packages, or build the pinned LGPL FFmpeg with `scripts/build-ffmpeg.sh` and point `PKG_CONFIG_PATH` at its `lib/pkgconfig`:
 
 ```bash
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
-    gstreamer1.0-vaapi
+sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+    libswresample-dev libclang-dev libasound2-dev pkg-config
 
 cargo add lumina-video
 cargo build
 ```
 
-#### Ubuntu 22.04
-
-**Option 1: PPA for GStreamer 1.24 (recommended)** — zero-copy works:
+#### Fedora
 
 ```bash
-# Add savoury1 PPA for GStreamer 1.24+
-sudo add-apt-repository ppa:savoury1/multimedia
-sudo apt update
-
-# Install GStreamer
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
-    gstreamer1.0-vaapi
-
+sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel
 cargo build
 ```
 
-**Option 2: Nix** — handles all dependencies:
+#### Other ways
 
-```bash
-nix develop github:lumina-video/lumina-video
-cargo build
-```
-
-**Option 3: Flatpak** — for distributing apps:
-
-```bash
-flatpak install --user ./lumina-video-demo-*.flatpak
-```
-
-> **Note:** The `vendored-runtime` feature requires Ubuntu 24.04+ (glibc 2.39). Ubuntu 22.04 users should use the PPA, Nix, or Flatpak.
-
-#### Fedora 38+
-
-```bash
-sudo dnf install gstreamer1-devel gstreamer1-plugins-base-devel \
-    gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-libav \
-    gstreamer1-vaapi
-cargo build
-```
+Nix (`nix develop github:lumina-video/lumina-video`) and the Flatpak bundle (`flatpak install --user ./lumina-video-demo-*.flatpak`) bring their own FFmpeg.
 
 #### NixOS / Nix
 
-No manual dependency installation needed. The flake pins nixos-24.11 (GStreamer 1.24 for DMABuf zero-copy):
+No manual dependency installation needed:
 
 ```bash
 nix run github:lumina-video/lumina-video
@@ -353,7 +315,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 ## Features
 
-- **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation, GStreamer)
+- **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation); Linux decodes with FFmpeg in software until the hwmedia path lands
 - **Zero-copy GPU rendering** where supported — frames go directly from decoder to GPU texture
 - **Minimal dependencies** — Linux/Android/Web need no FFmpeg; macOS uses FFmpeg for MKV/WebM containers
 - **Subtitles** — SRT and WebVTT with customizable styling
@@ -367,7 +329,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 |----------|---------|-----------|--------|
 | macOS | VideoToolbox + FFmpeg | Yes (IOSurface) | **Tested** |
 | iOS | VideoToolbox (AVPlayer) | Yes (IOSurface → Metal) | **Tested** |
-| Linux | GStreamer + VA-API | Yes (DMABuf) | **Tested** |
+| Linux | FFmpeg (software) | No, CPU frames uploaded | **Tested** |
 | Android | ExoPlayer | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement | GPU-to-GPU | **Tested** |
 | Windows | Media Foundation | Pending testing | WIP |
@@ -395,7 +357,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 |----------|-----------------|--------------|
 | macOS | VideoToolbox + FFmpeg (MKV/WebM) | None (always-on) |
 | iOS | VideoToolbox (AVPlayer) + Metal | None (always-on) |
-| Linux | GStreamer + Vulkan DMABuf | None (always-on) |
+| Linux | FFmpeg (software decode) | None (always-on) |
 | Android | MediaCodec + Vulkan AHardwareBuffer | None (always-on) |
 | Web | HTMLVideoElement + WebGPU | None (always-on) |
 | Windows | Media Foundation + D3D12 | `windows-native-video` |
@@ -406,23 +368,10 @@ cargo run --package lumina-video-demo --features windows-native-video
 |---------|-------------|
 | `moq` | Media over QUIC live streaming (experimental) |
 | `windows-native-video` | Enable Windows native video (opt-in until validated) |
-| `vendored-runtime` | Bundle GStreamer libraries with binary (Linux only, no system deps) |
 
-<details>
-<summary><b>Vendored Runtime (Linux)</b></summary>
+## FFmpeg and licensing
 
-The `vendored-runtime` feature bundles GStreamer libraries with your binary, eliminating the need for users to install system packages. Useful for AppImage, standalone binaries, or environments where GStreamer installation is difficult.
-
-```toml
-[dependencies]
-lumina-video = { git = "...", features = ["vendored-runtime"] }
-```
-
-**Setup:** Run `./scripts/fetch-vendor-libs.sh linux-x86_64` to populate the vendor directory, then build with the feature enabled.
-
-**LGPL Compliance:** GStreamer is LGPL-2.1+. When distributing vendored binaries, you must provide source availability for relinking. See `vendor/README.md` for details.
-
-</details>
+FFmpeg is the demuxer, the audio decoder and the software video fallback on Linux, macOS and Windows. Release archives ship FFmpeg as shared libraries built from the unmodified FFmpeg sources as **LGPL 2.1 or later only** (`--disable-gpl --disable-nonfree --disable-version3`, no x264, x265 or fdk-aac). The libraries are loaded dynamically, so you can replace them with your own build of the same major versions without rebuilding the application. Each archive carries `THIRD_PARTY_LICENSES`, the exact configure line and the source URL. See `vendor/README.md` for the full plan, how to build the libraries with `scripts/build-ffmpeg.sh`, and the note on codec patents for software H.264, HEVC and AAC decode. If you link FFmpeg statically into your own binary, the LGPL duties for that combined work are yours.
 
 ## API Overview
 
@@ -539,12 +488,8 @@ if let Some(duration) = player.duration() {
 export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 cargo build
 
-# Linux (install GStreamer dev libs + VA-API for zero-copy)
-sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-vaapi
+# Linux (FFmpeg development packages, see the Linux section above)
 cargo build
-
-# Linux (alternative: vendored GStreamer, no system deps)
-cargo build --features vendored-runtime
 
 # Windows (native video is opt-in)
 cargo build --features windows-native-video
@@ -570,7 +515,7 @@ lumina-video                            GPU backend: wgpu (Vulkan, Metal, DX12, 
 │   ├── moq-transport-bridge.js  # MoQ transport + WebCodecs decode
 │   └── moq-audio-worklet.js     # AudioWorklet ring buffer
 ├── macos_video.rs     # VideoToolbox + AVPlayer (macOS/iOS)
-├── linux_video.rs     # GStreamer + VA-API (Linux)
+├── linux_video.rs     # Linux zero-copy metrics types
 ├── windows_video.rs   # Media Foundation + DXVA (Windows)
 └── android_video.rs   # MediaCodec (Android)
 

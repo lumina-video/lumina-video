@@ -95,7 +95,6 @@ fn hls_frames_carry_playlist_time_not_the_mpegts_clock() {
     }
     let stop = Arc::new(AtomicBool::new(false));
     let port = serve(dir.clone(), Arc::clone(&stop));
-    std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
     let mut player = CorePlayer::new(format!("http://127.0.0.1:{port}/index.m3u8"));
     player.init_decoder();
     let deadline = Instant::now() + Duration::from_secs(40);

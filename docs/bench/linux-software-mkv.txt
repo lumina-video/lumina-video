@@ -1,0 +1,16 @@
+backend round load1 metrics
+gstreamer 1 11.66 first_frame_ms=54.9 init_ms=49.4 cpu_s_per_s=0.1902 peak_rss_mb=535.5 frames=285 pts_span_s=11.87 dropped=72 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 1 10.80 first_frame_ms=21.1 init_ms=8.3 cpu_s_per_s=0.1362 peak_rss_mb=138.5 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 1 10.15 first_frame_ms=52.3 init_ms=47.4 cpu_s_per_s=0.1907 peak_rss_mb=535.3 frames=294 pts_span_s=11.87 dropped=63 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 2 9.72 first_frame_ms=27.4 init_ms=10.5 cpu_s_per_s=0.1374 peak_rss_mb=138.0 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 2 8.24 first_frame_ms=48.5 init_ms=43.3 cpu_s_per_s=0.1877 peak_rss_mb=538.0 frames=276 pts_span_s=11.87 dropped=81 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 2 7.73 first_frame_ms=23.5 init_ms=10.4 cpu_s_per_s=0.1343 peak_rss_mb=137.9 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 3 7.89 first_frame_ms=51.3 init_ms=45.8 cpu_s_per_s=0.1879 peak_rss_mb=538.7 frames=294 pts_span_s=11.87 dropped=63 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 3 8.65 first_frame_ms=23.5 init_ms=10.4 cpu_s_per_s=0.1358 peak_rss_mb=137.6 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 3 8.87 first_frame_ms=52.5 init_ms=47.4 cpu_s_per_s=0.1923 peak_rss_mb=536.9 frames=294 pts_span_s=11.57 dropped=54 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 4 8.85 first_frame_ms=23.4 init_ms=10.4 cpu_s_per_s=0.1398 peak_rss_mb=136.9 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 4 8.41 first_frame_ms=54.3 init_ms=49.5 cpu_s_per_s=0.1906 peak_rss_mb=537.5 frames=294 pts_span_s=11.87 dropped=63 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 4 7.43 first_frame_ms=23.4 init_ms=10.4 cpu_s_per_s=0.1350 peak_rss_mb=140.6 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 5 7.07 first_frame_ms=54.5 init_ms=49.6 cpu_s_per_s=0.1897 peak_rss_mb=535.6 frames=296 pts_span_s=11.93 dropped=63 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00
+ffmpeg 5 6.79 first_frame_ms=23.2 init_ms=10.4 cpu_s_per_s=0.1430 peak_rss_mb=140.4 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=34.0 fps=30.00 wall_s=12.00
+gstreamer 5 7.21 first_frame_ms=52.1 init_ms=47.4 cpu_s_per_s=0.1989 peak_rss_mb=535.2 frames=285 pts_span_s=11.87 dropped=72 max_pts_gap_ms=334.0 fps=30.00 wall_s=12.00

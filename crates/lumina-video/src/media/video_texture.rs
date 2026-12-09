@@ -33,7 +33,12 @@ use super::video::{CpuFrame, PixelFormat};
 
 // ZeroCopyError is platform-agnostic (defined at module root, not in platform submodules)
 // Only import on platforms where from_imported_yuv_planes is used
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 use super::zero_copy::ZeroCopyError;
 
 // Platform-specific module aliases (for accessing ::macos, ::linux, etc. submodules)
@@ -630,7 +635,12 @@ impl VideoTexture {
     /// Returns `ZeroCopyError::NotAvailable` if:
     /// - Insufficient planes provided (NV12 needs 2, YUV420p needs 3)
     /// - Non-YUV format passed (only NV12 and YUV420p supported)
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     pub fn from_imported_yuv_planes(
         device: &wgpu::Device,
         resources: &VideoRenderResources,
@@ -1068,28 +1078,65 @@ mod native_render_callback {
                     let mut texture_guard = self.texture.lock();
                     let mut imported_ok = false;
 
-                    // For zero-copy, we need to recreate the texture each frame because
-                    // the IOSurface changes with each decoded frame
-                    match unsafe {
-                        zero_copy::macos::import_iosurface(
-                            device,
-                            surface.io_surface,
+                    let imported = if surface.format == PixelFormat::Nv12 {
+                        let plane = |index: usize, w: u32, h: u32, f: wgpu::TextureFormat| unsafe {
+                            zero_copy::macos::import_iosurface_plane(
+                                device,
+                                surface.io_surface,
+                                index,
+                                w,
+                                h,
+                                f,
+                            )
+                        };
+                        plane(
+                            0,
                             surface.width,
                             surface.height,
-                            wgpu::TextureFormat::Bgra8Unorm,
+                            wgpu::TextureFormat::R8Unorm,
                         )
-                    } {
-                        Ok(imported_texture) => {
-                            // Create a VideoTexture wrapper for the imported texture
-                            // This creates the bind group needed for rendering
-                            let video_texture = VideoTexture::from_imported_rgba(
+                        .and_then(|y| {
+                            plane(
+                                1,
+                                surface.width.div_ceil(2),
+                                surface.height.div_ceil(2),
+                                wgpu::TextureFormat::Rg8Unorm,
+                            )
+                            .map(|uv| vec![y, uv])
+                        })
+                        .and_then(|planes| {
+                            VideoTexture::from_imported_yuv_planes(
                                 device,
                                 video_resources,
-                                imported_texture,
+                                planes,
+                                surface.width,
+                                surface.height,
+                                PixelFormat::Nv12,
+                            )
+                        })
+                    } else {
+                        unsafe {
+                            zero_copy::macos::import_iosurface(
+                                device,
+                                surface.io_surface,
+                                surface.width,
+                                surface.height,
+                                wgpu::TextureFormat::Bgra8Unorm,
+                            )
+                        }
+                        .map(|texture| {
+                            VideoTexture::from_imported_rgba(
+                                device,
+                                video_resources,
+                                texture,
                                 surface.width,
                                 surface.height,
                                 surface.format,
-                            );
+                            )
+                        })
+                    };
+                    match imported {
+                        Ok(video_texture) => {
                             *texture_guard = Some(video_texture);
                             imported_ok = true;
                             tracing::trace!(

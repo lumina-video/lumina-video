@@ -346,6 +346,21 @@ pub mod macos {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Result<wgpu::Texture, ZeroCopyError> {
+        import_iosurface_plane(device, io_surface, 0, width, height, format)
+    }
+
+    /// Imports one plane of an IOSurface as a wgpu texture.
+    ///
+    /// # Safety
+    /// `io_surface` must be a valid IOSurfaceRef that stays alive for the call and the texture's life.
+    pub unsafe fn import_iosurface_plane(
+        device: &wgpu::Device,
+        io_surface: IOSurfaceRef,
+        plane: usize,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, ZeroCopyError> {
         if io_surface.is_null() {
             return Err(ZeroCopyError::InvalidResource(
                 "IOSurface is null".to_string(),
@@ -389,7 +404,7 @@ pub mod macos {
             // SAFETY: io_surface was checked non-null above and the caller keeps the IOSurface alive for this call.
             let surface = &*(io_surface as *const objc2_io_surface::IOSurfaceRef);
             let Some(metal_texture) =
-                metal_device.newTextureWithDescriptor_iosurface_plane(&descriptor, surface, 0)
+                metal_device.newTextureWithDescriptor_iosurface_plane(&descriptor, surface, plane)
             else {
                 warn!("Metal newTextureWithDescriptor:iosurface:plane: returned null");
                 return Err(ZeroCopyError::TextureCreationFailed(
@@ -488,7 +503,7 @@ pub mod macos {
 /// - Linux kernel with DMABuf support
 /// - wgpu using Vulkan backend
 /// - Vulkan extensions: `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`
-/// - Video frames as DMABuf fd (e.g., from VA-API, V4L2, GStreamer)
+/// - Video frames as DMABuf fd (e.g., from VA-API, V4L2)
 ///
 /// # Supported DRM Modifiers
 ///
@@ -867,7 +882,7 @@ pub mod linux {
     ///
     /// This function creates a wgpu::Texture that directly references the DMABuf's
     /// GPU memory, enabling zero-copy video frame display from hardware decoders
-    /// like VA-API, V4L2, or GStreamer with dmabuf export.
+    /// like VA-API or V4L2 with dmabuf export.
     ///
     /// # Implementation Notes
     ///
@@ -908,7 +923,7 @@ pub mod linux {
     ///
     /// ```ignore
     /// // From VA-API: vaSyncSurface + vaExportSurfaceHandle
-    /// // From GStreamer: gst_buffer_get_dmabuf_memory
+    /// // From a VA-API decoder: export the surface as a DMABuf fd
     /// let dmabuf = DmaBufHandle::single_plane(
     ///     va_surface_fd,
     ///     width * height * 4,  // size
@@ -6409,8 +6424,6 @@ pub mod windows {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Result<wgpu::Texture, ZeroCopyError> {
-        use windows::core::Interface;
-
         if shared_handle.is_invalid() {
             return Err(ZeroCopyError::InvalidResource(
                 "Shared handle is invalid".to_string(),

@@ -4,7 +4,7 @@
 //! playback. It contains:
 //!
 //! - Core types: [`video`], [`audio`], [`subtitles`]
-//! - Platform decoders: macOS (AVFoundation), Linux (GStreamer), Android (ExoPlayer), Windows (Media Foundation)
+//! - Platform decoders: macOS (AVFoundation), Linux (FFmpeg), Android (ExoPlayer), Windows (Media Foundation)
 //! - Zero-copy GPU import: `zero_copy`
 //! - Threading primitives: [`frame_queue`], [`triple_buffer`], [`sync_metrics`]
 //! - Network utilities: [`network`]
@@ -15,9 +15,20 @@
 
 // === Universal modules (compile on all targets including wasm32) ===
 
+pub mod abr;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod audio;
+pub mod audio_policy;
+pub mod decode_path;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod ffmpeg_media;
+pub mod media_backend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod media_decoder;
 pub mod media_info;
 pub mod subtitles;
 pub mod video;
@@ -26,7 +37,12 @@ pub mod video;
 /// NOT semver-stable. Do not depend on this module directly from external crates.
 /// May change or be removed in any minor version.
 #[doc(hidden)]
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod audio_ring_buffer;
 
 // === Native-only modules (not available on wasm32) ===
@@ -45,21 +61,30 @@ pub mod triple_buffer;
 
 // === Platform decoders ===
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub mod apple_media;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "windows"
+))]
 pub mod audio_decoder;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub mod macos_video;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows",
+    target_os = "linux"
+))]
 pub mod video_decoder;
 
-#[cfg(target_os = "linux")]
-pub mod linux_media;
+#[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
+pub mod hwmedia_video;
+
 #[cfg(target_os = "linux")]
 pub mod linux_video;
-#[cfg(target_os = "linux")]
-pub mod linux_video_gst;
 
 #[cfg(target_os = "android")]
 pub mod android_video;
@@ -93,8 +118,3 @@ pub mod zero_copy;
     target_os = "android"
 ))]
 pub mod gpu_video;
-
-// === Vendored runtime (Linux only) ===
-
-#[cfg(all(target_os = "linux", feature = "vendored-runtime"))]
-pub mod vendored_runtime;

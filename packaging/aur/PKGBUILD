@@ -7,15 +7,9 @@ arch=('x86_64')
 url="https://github.com/lumina-video/lumina-video"
 license=('MIT OR Apache-2.0')
 
-# Runtime dependencies for zero-copy playback
+# Runtime dependencies
 depends=(
-    'gstreamer'
-    'gst-plugins-base'
-    'gst-plugins-good'
-    'gst-plugins-bad'
-    'gst-plugins-ugly'
-    'gst-libav'
-    'gstreamer-vaapi'
+    'ffmpeg'
     'vulkan-icd-loader'
     'libva'
     'wayland'
@@ -32,6 +26,7 @@ makedepends=(
     'cargo'
     'pkg-config'
     'cmake'
+    'clang'
     'vulkan-headers'
 )
 

@@ -13,6 +13,7 @@ bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "c5a68d5e9020c8129876209dbb353ccb5dd5ee01", optional = true }
 
 # Android native decoder + zero-copy
 [target.'cfg(target_os = "android")'.dependencies]
@@ -31,15 +32,10 @@ webpki-roots = { workspace = true }
 wgpu = { version = "30" }
 wgpu-hal = { version = "30", features = ["vulkan"] }
 
-# Linux GStreamer-based video decoder + zero-copy
+# Linux zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
 cpal = { workspace = true }
-drm-fourcc = { version = "2.2" }
-gstreamer = { version = "0.24" }
-gstreamer-allocators = { version = "0.24" }
-gstreamer-app = { version = "0.24", features = ["v1_24"] }
-gstreamer-video = { version = "0.24" }
 libc = { version = "0.2" }
 opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
@@ -51,7 +47,6 @@ wgpu = { version = "30" }
 block2 = { workspace = true }
 dispatch2 = "0.3"
 cpal = { workspace = true }
-ffmpeg-next = { workspace = true }
 objc2-io-surface = { version = "0.3" }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLAllocation", "MTLLibrary", "MTLTypes", "objc2-io-surface"] }
 objc2 = { workspace = true }
@@ -85,6 +80,7 @@ wgpu = { version = "30" }
 
 # Windows native Media Foundation decoder
 [target.'cfg(target_os = "windows")'.dependencies]
+cpal = { workspace = true }
 windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
@@ -97,12 +93,18 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
     "Win32_Security",
     "Win32_UI_Shell_PropertiesSystem",
 ], optional = true }
 rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-all"], optional = true }
 profiling = { version = "1.0", optional = true }
 wgpu = { version = "30", optional = true }
+
+# FFmpeg: universal demuxer, audio decoder and software video fallback
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+ffmpeg-next = { workspace = true, optional = true }
 
 # Native-only dependencies (not available on wasm32)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -117,17 +119,26 @@ rustls = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = []
-vendored-runtime = []
+default = ["ffmpeg"]
+ffmpeg = ["dep:ffmpeg-next"]
+hwmedia = ["dep:hwmedia"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
-[[test]]
-name = "macos_media_info"
-path = "tests/macos_media_info/main.rs"
-harness = false
-
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-clippy\"))"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-clippy\", \"zero-copy\"))"] }
 
 [dev-dependencies]
 pollster = "0.4"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+[[example]]
+name = "hwmedia_bench"
+required-features = ["hwmedia"]

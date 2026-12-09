@@ -33,7 +33,7 @@ if let Some(player) = &mut self.player {
 | Platform | Decoder | Zero-Copy Path |
 |----------|---------|----------------|
 | macOS | VideoToolbox | IOSurface -> wgpu::Texture |
-| Linux | GStreamer + VA-API | DMA-BUF -> wgpu::Texture |
+| Linux | FFmpeg (software decode) | CPU frames uploaded to wgpu::Texture |
 | Android | MediaCodec | AHardwareBuffer -> Vulkan -> wgpu::Texture |
 | Windows | Media Foundation | D3D11 shared handle -> D3D12 -> wgpu::Texture |
 | Web | HTMLVideoElement / WebCodecs | WebGPU texture |
@@ -50,7 +50,6 @@ For custom wgpu setups, the player accepts any `wgpu::Device`/`Queue` — it doe
 |---------|-------------|
 | `moq` | Media over QUIC live streaming (experimental) |
 | `windows-native-video` | Windows Media Foundation decoder (opt-in) |
-| `vendored-runtime` | Bundle GStreamer with binary (Linux) |
 
 ## License
 

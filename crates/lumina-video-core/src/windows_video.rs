@@ -48,10 +48,12 @@ use crate::video::{
 use crate::windows_audio::{AudioFormatInfo, AudioFrame};
 use crate::windows_media::{self, RateControl, StreamInfo, TempSource};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "zero-copy")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 // ============================================================================
 // Media Foundation Lifecycle Guard
@@ -169,21 +171,29 @@ impl Drop for ComGuard {
         }
     }
 }
+#[cfg(feature = "zero-copy")]
+use windows::Win32::{
+    Foundation::HANDLE,
+    Graphics::Direct3D11::{
+        ID3D11Query, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+        D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_USAGE_DEFAULT,
+    },
+    Graphics::Dxgi::{IDXGIResource1, DXGI_SHARED_RESOURCE_READ},
+    Security::SECURITY_ATTRIBUTES,
+};
 use windows::{
-    core::{Interface, HSTRING, PCWSTR},
+    core::{Interface, HSTRING},
     Win32::{
-        Foundation::{HANDLE, HMODULE},
+        Foundation::HMODULE,
         Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
         Graphics::Direct3D10::ID3D10Multithread,
         Graphics::Direct3D11::{
-            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
-            D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-            D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
         },
         Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12},
-        Graphics::Dxgi::{IDXGIResource1, DXGI_SHARED_RESOURCE_READ},
         Media::MediaFoundation::{
             IMF2DBuffer2,
             IMFAttributes,
@@ -228,7 +238,6 @@ use windows::{
             MF_SOURCE_READER_FIRST_VIDEO_STREAM,
             MF_SOURCE_READER_MEDIASOURCE,
         },
-        Security::SECURITY_ATTRIBUTES,
         System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT},
         System::Com::{CoDecrementMTAUsage, CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE},
     },
@@ -1359,7 +1368,7 @@ impl WindowsVideoDecoder {
             f if f == DXGI_FORMAT_NV12 => {
                 // NV12: Y plane followed by interleaved UV plane
                 let y_size = stride * height as usize;
-                let uv_height = (height as usize + 1) / 2;
+                let uv_height = (height as usize).div_ceil(2);
                 let uv_size = stride * uv_height;
 
                 let y_data = unsafe { std::slice::from_raw_parts(data_ptr, y_size).to_vec() };
@@ -1447,7 +1456,7 @@ impl WindowsVideoDecoder {
         let frame = match self.output_format {
             OutputFormat::Nv12 => {
                 // For NV12: total_size = stride * height * 1.5
-                let uv_height = (height_usize + 1) / 2;
+                let uv_height = height_usize.div_ceil(2);
                 let total_height = height_usize + uv_height; // Always >= 2 since height_usize >= 1
                 let stride = (current_length as usize / total_height).max(width_usize);
 
@@ -1753,10 +1762,8 @@ impl WindowsVideoDecoder {
             // Could re-read format here, but for now just log
         }
 
-        if flags & MF_SOURCE_READERF_NEWSTREAM.0 as u32 != 0 {
-            if self.debug_logging {
-                info!("New audio stream detected");
-            }
+        if flags & MF_SOURCE_READERF_NEWSTREAM.0 as u32 != 0 && self.debug_logging {
+            info!("New audio stream detected");
         }
 
         let sample = match sample {
@@ -1794,14 +1801,18 @@ impl WindowsVideoDecoder {
             16 => {
                 // PCM 16-bit: 2 bytes per sample, little-endian
                 byte_slice
-                    .chunks_exact(2)
-                    .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| i16::from_le_bytes(*chunk))
                     .collect()
             }
             24 => {
                 // PCM 24-bit: 3 bytes per sample, convert to 16-bit by taking top 16 bits
                 byte_slice
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|chunk| {
                         // 24-bit little-endian: [low, mid, high]
                         // Take top 16 bits: mid and high
@@ -1812,19 +1823,19 @@ impl WindowsVideoDecoder {
             32 => {
                 // 32-bit: could be i32 PCM or f32 PCM
                 byte_slice
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|chunk| {
                         if audio_format.is_float {
                             // 32-bit float: convert f32 [-1.0, 1.0] to i16
-                            let sample =
-                                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let sample = f32::from_le_bytes(*chunk);
                             // Clamp to [-1.0, 1.0] and scale to i16 range
                             let clamped = sample.clamp(-1.0, 1.0);
                             (clamped * i16::MAX as f32) as i16
                         } else {
                             // 32-bit integer PCM: take top 16 bits
-                            let sample =
-                                i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let sample = i32::from_le_bytes(*chunk);
                             (sample >> 16) as i16
                         }
                     })
@@ -1923,7 +1934,7 @@ impl WindowsVideoDecoder {
 
         let frame = match self.output_format {
             OutputFormat::Nv12 => {
-                let uv_height = (height_usize + 1) / 2;
+                let uv_height = height_usize.div_ceil(2);
                 let y_size = stride * height_usize;
                 let uv_size = stride * uv_height;
                 let required_size = y_size + uv_size;

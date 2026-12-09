@@ -9,7 +9,6 @@ use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::VideoState;
 
 fn open(path: &std::path::Path) -> CorePlayer {
-    std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
     let mut player = CorePlayer::new(format!("file://{}", path.display()));
     player.init_decoder();
     let deadline = Instant::now() + Duration::from_secs(30);

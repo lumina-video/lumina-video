@@ -412,11 +412,10 @@ impl VideoRenderer {
             .then(|| frame.plane(0))
             .flatten()
             .map(|p| rgb24_to_rgba(&p.data, p.stride, frame.width, frame.height));
-        for i in 0..frame.format.num_planes() {
+        for (i, &(w, h)) in sizes.iter().enumerate().take(frame.format.num_planes()) {
             let Some(plane) = frame.plane(i) else {
                 continue;
             };
-            let (w, h) = sizes[i];
             let (stride, data): (usize, &[u8]) = match &rgb24_converted {
                 Some(rgba) => (w as usize * 4, rgba),
                 None => (plane.stride, &plane.data),
@@ -466,11 +465,90 @@ impl VideoRenderer {
                     None => Err(e),
                 },
             },
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            DecodedFrame::MacOS(surface) => match self.import_iosurface(device, surface) {
+                Ok(t) => Ok(t),
+                Err(e) => match &surface.cpu_fallback {
+                    Some(cpu) => {
+                        tracing::debug!("iosurface import failed, using cpu copy: {e}");
+                        Ok(self.upload_cpu(device, queue, cpu, reuse))
+                    }
+                    None => Err(e),
+                },
+            },
             #[allow(unreachable_patterns)]
             _ => Err(GpuVideoError::Unsupported(
                 "no importer for this surface on this platform".into(),
             )),
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn import_iosurface(
+        &self,
+        device: &wgpu::Device,
+        surface: &crate::video::MacOSGpuSurface,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        use crate::zero_copy::macos as zc;
+        let err = |e: crate::zero_copy::ZeroCopyError| GpuVideoError::Import(e.to_string());
+        let dummy = || self.dummy.clone();
+        let planes: [wgpu::Texture; 3] = match surface.format {
+            PixelFormat::Bgra => {
+                // SAFETY: the surface's owner keeps the IOSurface alive.
+                let t = unsafe {
+                    zc::import_iosurface(
+                        device,
+                        surface.io_surface,
+                        surface.width,
+                        surface.height,
+                        wgpu::TextureFormat::Bgra8Unorm,
+                    )
+                }
+                .map_err(err)?;
+                [t, dummy(), dummy()]
+            }
+            PixelFormat::Nv12 => {
+                let (w, h) = (surface.width, surface.height);
+                // SAFETY: the surface's owner keeps the IOSurface alive.
+                let y = unsafe {
+                    zc::import_iosurface_plane(
+                        device,
+                        surface.io_surface,
+                        0,
+                        w,
+                        h,
+                        wgpu::TextureFormat::R8Unorm,
+                    )
+                }
+                .map_err(err)?;
+                // SAFETY: the surface's owner keeps the IOSurface alive.
+                let uv = unsafe {
+                    zc::import_iosurface_plane(
+                        device,
+                        surface.io_surface,
+                        1,
+                        w.div_ceil(2),
+                        h.div_ceil(2),
+                        wgpu::TextureFormat::Rg8Unorm,
+                    )
+                }
+                .map_err(err)?;
+                [y, uv, dummy()]
+            }
+            other => {
+                return Err(GpuVideoError::Unsupported(format!(
+                    "iosurface format {other:?}"
+                )))
+            }
+        };
+        Ok(self.with_planes(
+            device,
+            planes,
+            surface.width,
+            surface.height,
+            surface.format,
+            true,
+        ))
     }
 
     #[cfg(target_os = "linux")]

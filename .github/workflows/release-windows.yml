@@ -1,0 +1,105 @@
+name: Release Windows
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build (e.g., 0.2.1)'
+        required: true
+        default: '0.2.1'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ffmpeg:
+    name: Build the LGPL FFmpeg
+    uses: ./.github/workflows/package-ffmpeg.yml
+
+  build-windows:
+    name: Build Windows x86_64 zip
+    needs: ffmpeg
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get version
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            VERSION="${TAG_NAME#v}"
+          else
+            VERSION="$INPUT_VERSION"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install LLVM
+        run: choco install llvm -y
+
+      - name: Download the FFmpeg built by package-ffmpeg.yml
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lgpl-windows-x86_64
+          path: ffmpeg-download
+
+      - name: Unpack it
+        shell: bash
+        run: |
+          tar xzf ffmpeg-download/ffmpeg-lgpl-windows-x86_64.tar.gz
+          mv ffmpeg-windows-x86_64 ffmpeg-lgpl
+
+      - name: Check the FFmpeg licence
+        shell: bash
+        run: bash scripts/check-ffmpeg-license.sh ffmpeg-lgpl
+
+      - name: Build release binary
+        env:
+          FFMPEG_DIR: ${{ github.workspace }}\ffmpeg-lgpl
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: cargo build --release --locked --package lumina-video-demo
+
+      - name: Assemble the zip
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\lumina-video-demo.exe dist\
+          Copy-Item ffmpeg-lgpl\bin\*.dll dist\ -Exclude 'avdevice-*.dll','avfilter-*.dll'
+          Copy-Item LICENSE-MIT, LICENSE-APACHE dist\
+          Copy-Item ffmpeg-lgpl\COPYING.LGPLv2.1 dist\
+          Copy-Item ffmpeg-lgpl\CONFIGURE_LINE.txt, ffmpeg-lgpl\SOURCE_URL.txt dist\
+          Copy-Item ffmpeg-lgpl\THIRD_PARTY_LICENSES dist\
+          Compress-Archive -Path dist\* -DestinationPath "lumina-video-demo-$env:VERSION-windows-x86_64.zip"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-zip
+          path: lumina-video-demo-*-windows-x86_64.zip
+
+  upload-release:
+    name: Upload to Release
+    needs: build-windows
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-zip
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
