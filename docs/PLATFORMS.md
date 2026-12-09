@@ -74,7 +74,7 @@ Audio output is not connected on Windows yet: the decoder produces PCM through `
 
 - **OS**: any distro that provides FFmpeg 6.1 or newer development libraries, or build the pinned LGPL FFmpeg with `scripts/build-ffmpeg.sh`
 - **Decode**: FFmpeg software decode through the provider traits. Hardware decode on Linux is the hwmedia work (issue 2017) and is not part of this build.
-- **Audio**: cpal output (ALSA backend on desktop). PipeWire only output for appliance targets is tracked in issue 2201.
+- **Audio**: cpal output (ALSA backend on desktop).
 
 ### Linux MoQ live streaming (local relay run)
 
