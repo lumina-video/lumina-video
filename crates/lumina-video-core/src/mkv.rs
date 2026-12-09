@@ -1,11 +1,8 @@
-use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::http_range::HttpRangeReader;
 use matroska_demuxer::{Frame, MatroskaFile, TrackEntry, TrackType};
 
 const EBML_HEADER: u32 = 0x1A45_DFA3;
@@ -36,55 +33,25 @@ struct GuardState {
 }
 
 pub enum Source {
-    File(File),
-    #[cfg(not(target_arch = "wasm32"))]
-    Http(Box<HttpRangeReader>),
     Memory(Cursor<Arc<[u8]>>),
 }
 
 #[derive(Clone)]
 pub enum Location {
-    Url(String),
     Bytes(Arc<[u8]>),
 }
 
 impl Source {
     fn open(location: &Location) -> Result<(Self, u64), MkvError> {
-        let url = match location {
-            Location::Bytes(bytes) => {
-                let len = bytes.len() as u64;
-                return Ok((Source::Memory(Cursor::new(Arc::clone(bytes))), len));
-            }
-            Location::Url(url) => url,
-        };
-        if url.starts_with("http://") || url.starts_with("https://") {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let reader = HttpRangeReader::open(url).map_err(MkvError)?;
-                let len = reader.len();
-                return Ok((Source::Http(Box::new(reader)), len));
-            }
-            #[cfg(target_arch = "wasm32")]
-            return Err(MkvError(
-                "fetch the file and use open_bytes in the browser".into(),
-            ));
-        }
-        let path = local_path(url)?;
-        let file = File::open(path).map_err(|e| MkvError(format!("open {path}: {e}")))?;
-        let len = file
-            .metadata()
-            .map_err(|e| MkvError(format!("stat {path}: {e}")))?
-            .len();
-        Ok((Source::File(file), len))
+        let Location::Bytes(bytes) = location;
+        let len = bytes.len() as u64;
+        Ok((Source::Memory(Cursor::new(Arc::clone(bytes))), len))
     }
 }
 
 impl Read for Source {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Source::File(f) => f.read(buf),
-            #[cfg(not(target_arch = "wasm32"))]
-            Source::Http(h) => h.read(buf),
             Source::Memory(m) => m.read(buf),
         }
     }
@@ -93,9 +60,6 @@ impl Read for Source {
 impl Seek for Source {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         match self {
-            Source::File(f) => f.seek(pos),
-            #[cfg(not(target_arch = "wasm32"))]
-            Source::Http(h) => h.seek(pos),
             Source::Memory(m) => m.seek(pos),
         }
     }
@@ -168,14 +132,6 @@ pub struct MkvFile {
     state: Arc<GuardState>,
     location: Location,
     cues: Option<Vec<(u64, u64)>>,
-}
-
-pub fn local_path(url: &str) -> Result<&str, MkvError> {
-    Ok(url.strip_prefix("file://").unwrap_or(url))
-}
-
-pub fn open(url: &str) -> Result<MkvFile, MkvError> {
-    open_location(Location::Url(url.to_string()))
 }
 
 pub fn open_bytes(bytes: Arc<[u8]>) -> Result<MkvFile, MkvError> {

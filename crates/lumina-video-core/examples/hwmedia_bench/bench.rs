@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lumina_video_core::gpu_video::VideoRenderer;
-use lumina_video_core::hwmedia_video::HwmediaDecoder;
-use lumina_video_core::linux_video::ZeroCopyGStreamerDecoder;
+use lumina_video_core::media_backend::default_providers;
+use lumina_video_core::media_decoder::MediaVideoDecoder;
 use lumina_video_core::video::{DecodedFrame, VideoDecoderBackend};
 
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -50,22 +51,11 @@ fn gpu_device() -> (wgpu::Device, wgpu::Queue, String) {
 
 fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     let renderer = VideoRenderer::new(device, TARGET).expect("renderer");
-    let mut gst: Option<ZeroCopyGStreamerDecoder> = None;
-    let mut hw: Option<HwmediaDecoder> = None;
-    let (dec, mode): (&mut dyn VideoDecoderBackend, String) = match route {
-        "hwmedia" => {
-            let mut d = HwmediaDecoder::open(url).expect("hwmedia open");
-            d.record_timings();
-            (hw.insert(d), "nvdec-cpu-nv12".into())
-        }
-        _ => {
-            let uri = format!("file://{url}");
-            let d = ZeroCopyGStreamerDecoder::new(&uri).expect("gst open");
-            let mode = format!("{:?}", d.mode());
-            d.set_unsynced();
-            (gst.insert(d), mode)
-        }
-    };
+    let providers = Arc::new(default_providers().expect("providers"));
+    let hardware_disabled = route != "hwmedia";
+    let mut dec = MediaVideoDecoder::open_with(url, providers, hardware_disabled).expect("open");
+    let path = dec.decode_path();
+    println!("DECODE_PATH route={route} {path:?}");
     let mut decode = Vec::new();
     let mut deep_clone = Vec::new();
     let mut import = Vec::new();
@@ -111,18 +101,8 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     }
     let wall_s = wall.elapsed().as_secs_f64();
     let cpu_s = cpu_seconds() - cpu0;
-    let (submit, poll, map) = match route {
-        "hwmedia" => {
-            let t = hw
-                .as_mut()
-                .and_then(|d| d.take_timings())
-                .unwrap_or_default();
-            (stats(&t.submit), stats(&t.poll), stats(&t.map))
-        }
-        _ => ("0,0,0".into(), "0,0,0".into(), "0,0,0".into()),
-    };
     println!(
-        "RESULT route={route} mode={mode} frames={frames} order_breaks={order_breaks} fps={:.2} cpu_pct={:.1} frame_bytes={bytes} decode={} submit={submit} poll={poll} map={map} clone={} import={}",
+        "RESULT route={route} frames={frames} order_breaks={order_breaks} fps={:.2} cpu_pct={:.1} frame_bytes={bytes} decode={} clone={} import={}",
         frames as f64 / wall_s,
         cpu_s / wall_s * 100.0,
         stats(&decode),

@@ -488,7 +488,7 @@ pub mod macos {
 /// - Linux kernel with DMABuf support
 /// - wgpu using Vulkan backend
 /// - Vulkan extensions: `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`
-/// - Video frames as DMABuf fd (e.g., from VA-API, V4L2, GStreamer)
+/// - Video frames as DMABuf fd (e.g., from VA-API, V4L2)
 ///
 /// # Supported DRM Modifiers
 ///
@@ -867,7 +867,7 @@ pub mod linux {
     ///
     /// This function creates a wgpu::Texture that directly references the DMABuf's
     /// GPU memory, enabling zero-copy video frame display from hardware decoders
-    /// like VA-API, V4L2, or GStreamer with dmabuf export.
+    /// like VA-API or V4L2 with dmabuf export.
     ///
     /// # Implementation Notes
     ///
@@ -908,7 +908,7 @@ pub mod linux {
     ///
     /// ```ignore
     /// // From VA-API: vaSyncSurface + vaExportSurfaceHandle
-    /// // From GStreamer: gst_buffer_get_dmabuf_memory
+    /// // From a VA-API decoder: export the surface as a DMABuf fd
     /// let dmabuf = DmaBufHandle::single_plane(
     ///     va_surface_fd,
     ///     width * height * 4,  // size

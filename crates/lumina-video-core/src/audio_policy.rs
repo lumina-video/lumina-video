@@ -229,30 +229,6 @@ pub fn choose_track(
         .map(|(i, _)| i)
 }
 
-static LAST_SINK_CAPS: std::sync::Mutex<Option<SinkCaps>> = std::sync::Mutex::new(None);
-
-pub fn record_sink_caps(caps: SinkCaps) {
-    *LAST_SINK_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = Some(caps);
-}
-
-static NEGOTIATED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub fn record_negotiated(caps: String) {
-    *NEGOTIATED.lock().unwrap_or_else(|e| e.into_inner()) = Some(caps);
-}
-
-pub fn negotiated_sink_caps() -> Option<String> {
-    NEGOTIATED.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-pub fn last_sink_caps() -> SinkCaps {
-    LAST_SINK_CAPS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .unwrap_or_else(|| SinkCaps::pcm(2))
-}
-
 pub fn label_suffix(codec: AudioCodec, title: Option<&str>) -> Option<&'static str> {
     let atmos = title.is_some_and(|t| t.to_lowercase().contains("atmos"));
     (codec == AudioCodec::TrueHd && atmos).then_some("Atmos core")

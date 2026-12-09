@@ -12,7 +12,10 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use crate::audio::AudioHandle;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 use crate::audio_decoder::AudioDecoder;
 use crate::sync_metrics::{StallType, SyncMetrics};
 use crate::video::{VideoDecoderBackend, VideoFrame};
@@ -774,7 +777,10 @@ fn decode_loop<D: VideoDecoderBackend>(
 
 /// An audio decode thread that decodes audio and sends samples to a channel.
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub struct AudioThread {
     /// Handle to the audio thread
     handle: Option<JoinHandle<()>>,
@@ -786,7 +792,10 @@ pub struct AudioThread {
     audio_handle: crate::audio::AudioHandle,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 impl AudioThread {
     /// Creates and starts a new audio decode thread.
     ///
@@ -838,6 +847,14 @@ impl AudioThread {
         let _ = self.command_tx.send(DecodeCommand::Seek(position));
     }
 
+    pub fn select_audio(&self, index: u32) {
+        let _ = self.command_tx.send(DecodeCommand::SelectAudio(index));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
+    }
+
     /// Stops the audio thread.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -845,7 +862,10 @@ impl AudioThread {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 impl Drop for AudioThread {
     fn drop(&mut self) {
         self.stop();
@@ -856,13 +876,18 @@ impl Drop for AudioThread {
 }
 
 /// Processes a single audio command. Returns the result to apply.
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 fn process_audio_command(
     cmd: DecodeCommand,
     player: &mut crate::audio::AudioPlayer,
     decoder: &mut AudioDecoder,
     producer: &crate::audio_ring_buffer::RingBufferProducer,
     first_samples: &mut bool,
+    handle: &crate::audio::AudioHandle,
+    base_rate: &u32,
 ) -> CommandResult {
     match cmd {
         DecodeCommand::Stop => CommandResult::Stop,
@@ -885,15 +910,32 @@ fn process_audio_command(
         // SetMuted and SetVolume are handled by the video decoder thread
         DecodeCommand::SetMuted(_)
         | DecodeCommand::SetVolume(_)
-        | DecodeCommand::SelectAudio(_)
         | DecodeCommand::SelectSubtitle(_)
-        | DecodeCommand::SelectVariant(_)
-        | DecodeCommand::SetSpeed(_) => CommandResult::Continue(None),
+        | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
+        DecodeCommand::SelectAudio(track) => {
+            *first_samples = true;
+            producer.request_flush();
+            if let Err(e) = decoder.select_track(track) {
+                tracing::warn!("Audio track selection failed: {e}");
+            } else if let Err(e) = decoder.seek(handle.position_for_sync()) {
+                tracing::debug!("Audio reseek after track change: {e}");
+            }
+            CommandResult::Seeking
+        }
+        DecodeCommand::SetSpeed(speed) => {
+            let rate = (*base_rate as f32 / speed).round().max(1.0) as u32;
+            decoder.set_output_rate(rate);
+            handle.set_speed(speed);
+            CommandResult::Continue(None)
+        }
     }
 }
 
 /// The main audio thread function - creates player and runs decode loop.
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,
@@ -924,7 +966,7 @@ fn audio_thread_main(
                 return;
             }
         };
-    let mut decoder = match AudioDecoder::new(&url, device_sample_rate) {
+    let mut decoder = match AudioDecoder::new_on_video_timeline(&url, device_sample_rate) {
         Ok(d) => d,
         Err(e) => {
             tracing::error!("Failed to create audio decoder: {}", e);
@@ -957,6 +999,8 @@ fn audio_thread_main(
                 &mut decoder,
                 &producer,
                 &mut first_samples,
+                &handle,
+                &device_sample_rate,
             ) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
@@ -982,6 +1026,8 @@ fn audio_thread_main(
                 &mut decoder,
                 &producer,
                 &mut first_samples,
+                &handle,
+                &device_sample_rate,
             ) {
                 CommandResult::Stop => return,
                 CommandResult::Continue(Some(new_playing)) => playing = new_playing,
@@ -2471,7 +2517,7 @@ impl FrameScheduler {
             // be selected (next_pts > current_pos is always true).
             //
             // For native platforms where audio is handled internally (macOS AVPlayer,
-            // GStreamer), we should either:
+            // Android ExoPlayer), we should either:
             // 1. Query the native player's audio position (AVPlayer.currentTime), OR
             // 2. Fall back to wall-clock timing (current approach)
             //
@@ -2507,7 +2553,7 @@ impl FrameScheduler {
                 .unwrap_or(false);
 
             if uses_native_audio {
-                // Native audio (AVPlayer, GStreamer): A/V sync is handled internally
+                // Native audio (AVPlayer, ExoPlayer): A/V sync is handled internally
                 // by the native player. We can't meaningfully measure drift since
                 // our frame display may lag behind the native player's internal state.
                 // Mark sync as externally managed so UI shows appropriate message.

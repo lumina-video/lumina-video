@@ -7,7 +7,7 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 | Platform | Decoder | HW Decode | Rendering | Status |
 |----------|---------|-----------|-----------|--------|
 | macOS | VideoToolbox | Yes | Zero-copy (MP4); CPU for MKV | **Tested** |
-| Linux | GStreamer + VA-API | Yes | Zero-copy (DMABuf → Vulkan) | **Tested** |
+| Linux | FFmpeg software decode | Yes | CPU frames uploaded (no zero-copy until hwmedia) | **Tested** |
 | Android | ExoPlayer + MediaCodec | Yes | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement + hls.js | Yes (browser) | GPU-to-GPU (WebGPU) | **Tested** |
 | Windows | Media Foundation | Yes | CPU copy to wgpu; zero-copy import untested | **Partial**: playback, audio tracks, speed, HLS variants tested on a Windows 11 box; embedded subtitles and chapters not available |
@@ -72,35 +72,9 @@ Audio output is not connected on Windows yet: the decoder produces PCM through `
 
 ## Linux
 
-- **OS**: Ubuntu 22.04+, Fedora 38+, or any distro with GStreamer 1.24+
-- **Hardware**: VA-API compatible GPU with appropriate drivers
-  - Intel: Haswell (4th gen) or newer with `intel-media-va-driver`
-  - AMD: GCN 1.0 or newer with Mesa VA-API
-  - NVIDIA: With proprietary drivers and NVDEC via `nvcodec` plugin
-- **Runtime packages**: `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`
-- **GStreamer requirement**: 1.24+ required for zero-copy (explicit DRM modifier support via `drm-format` caps field)
-
-> **Note**: The modern `va` plugin (in `gstreamer1.0-plugins-bad`) replaces the deprecated `gstreamer-vaapi` plugin. The `va` decoders have higher rank and support explicit DRM modifiers for zero-copy.
-
-### Linux Audio Configuration
-
-By default, lumina-video uses **alsasink** for audio output on Linux. This bypasses PulseAudio to avoid a known bug where video freezes after 2-4 seeks on HTTP streams.
-
-**Trade-offs:**
-- ✅ Reliable video seeking on HTTP streams
-- ✅ Audio sharing works via ALSA's dmix plugin
-- ⚠️ No per-app volume control in system tray
-- ⚠️ No automatic audio device switching (Bluetooth, headphones)
-
-**Environment variables to override:**
-
-| Variable | Audio Sink | Notes |
-|----------|------------|-------|
-| *(default)* | alsasink | Reliable seeking |
-| `LUMINA_VIDEO_PULSE_AUDIO=1` | pulsesink | May freeze after seek on HTTP |
-| `LUMINA_VIDEO_PIPEWIRE_AUDIO=1` | pipewiresink | May glitch on backward seek |
-| `LUMINA_VIDEO_FAKE_AUDIO=1` | fakesink | No audio output |
-| `LUMINA_VIDEO_NO_AUDIO=1` | *(disabled)* | Video only |
+- **OS**: any distro that provides FFmpeg 6.1 or newer development libraries, or build the pinned LGPL FFmpeg with `scripts/build-ffmpeg.sh`
+- **Decode**: FFmpeg software decode through the provider traits. Hardware decode on Linux is the hwmedia work (issue 2017) and is not part of this build.
+- **Audio**: cpal output (ALSA backend on desktop). PipeWire only output for appliance targets is tracked in issue 2201.
 
 ### Linux MoQ live streaming (local relay run)
 
@@ -194,7 +168,7 @@ When the `ffmpeg` feature is enabled, lumina-video automatically falls back to F
 | Platform | FFmpeg Fallback When |
 |----------|---------------------|
 | **macOS** | MKV, WebM, OGG containers; unsupported codecs |
-| **Linux** | GStreamer init fails; missing plugins |
+| **Linux** | Always: FFmpeg is the Linux decoder |
 | **Windows** | *(FFmpeg primary currently)* |
 | **Android** | *(No FFmpeg on Android)* |
 
@@ -211,5 +185,5 @@ lumina-video = { git = "https://github.com/lumina-video/lumina-video", features 
 |----------|---------------|
 | **macOS** | VideoToolbox is a system framework — ship your `.app` as-is |
 | **Windows** | Media Foundation is built-in. Document HEVC Extensions if needed |
-| **Linux** | Declare GStreamer plugins as package dependencies in `.deb`/`.rpm` |
+| **Linux** | Ship the FFmpeg shared libraries next to the binary (see vendor/README.md), or depend on the distro FFmpeg packages |
 | **Android** | MediaCodec is part of Android. ExoPlayer is bundled in your APK |

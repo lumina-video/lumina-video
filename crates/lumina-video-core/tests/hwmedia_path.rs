@@ -1,11 +1,15 @@
-#![cfg(all(target_os = "linux", feature = "hwmedia"))]
+#![cfg(all(target_os = "linux", feature = "hwmedia", feature = "ffmpeg"))]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use hwmedia::{Codec, Direction, Media};
+use hwmedia::{Codec, Direction, EmptyBackend, Media};
+use lumina_video_core::decode_path::{DecodePath, DecodePathReason};
 use lumina_video_core::gpu_video::{ColorParams, VideoRenderer};
-use lumina_video_core::hwmedia_video::HwmediaDecoder;
-use lumina_video_core::video::{DecodedFrame, VideoDecoderBackend, VideoError};
+use lumina_video_core::hwmedia_video::HwmediaVideoProvider;
+use lumina_video_core::media_backend::{default_providers, MediaProviders};
+use lumina_video_core::media_decoder::MediaVideoDecoder;
+use lumina_video_core::video::{DecodedFrame, VideoDecoderBackend, VideoState};
 
 const W: u32 = 320;
 const H: u32 = 240;
@@ -42,6 +46,20 @@ fn hardware_h264_hevc() -> bool {
     [Codec::H264, Codec::Hevc]
         .iter()
         .all(|codec| !caps.find(Media::Video, Direction::Decode, codec).is_empty())
+}
+
+fn providers() -> Arc<MediaProviders> {
+    Arc::new(default_providers().expect("providers"))
+}
+
+fn providers_with_backend(backend: Arc<dyn hwmedia::Backend>) -> Arc<MediaProviders> {
+    let mut p = providers();
+    let inner = Arc::get_mut(&mut p).expect("unique providers");
+    inner.hardware_video.clear();
+    inner
+        .hardware_video
+        .push(Arc::new(HwmediaVideoProvider::with_backend(backend)));
+    p
 }
 
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -141,15 +159,73 @@ fn render(
 }
 
 #[test]
-fn core_player_plays_the_file_through_hwmedia_without_gstreamer() {
+fn hardware_decode_reports_hardware_with_the_provider_name() {
+    if !hardware_h264_hevc() {
+        eprintln!("no hardware H.264 and HEVC decode here, skipping");
+        return;
+    }
+    for (name, _) in STREAMS {
+        let decoder = MediaVideoDecoder::open(&fixture(name), providers()).expect("open");
+        let info = decoder.decode_path();
+        match info.path {
+            DecodePath::Hardware { ref backend } => {
+                assert!(backend.starts_with("hwmedia:"), "{backend}")
+            }
+            DecodePath::Software => panic!("{name} played in software: {:?}", info.reason),
+        }
+    }
+}
+
+#[test]
+fn no_hardware_in_the_backend_plays_software_and_says_why() {
+    let backend: Arc<dyn hwmedia::Backend> = Arc::new(EmptyBackend::new("none"));
+    let mut decoder = MediaVideoDecoder::open(
+        &fixture("counter_h264.mkv"),
+        providers_with_backend(backend),
+    )
+    .expect("open");
+    let info = decoder.decode_path();
+    assert_eq!(info.path, DecodePath::Software);
+    assert!(
+        matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("hwmedia")),
+        "{:?}",
+        info.reason
+    );
+    assert!(decoder.decode_next().expect("software decode").is_some());
+}
+
+#[test]
+fn ten_bit_stream_plays_software_and_names_the_depth() {
+    let decoder = MediaVideoDecoder::open(&fixture("counter_hevc_10bit.mkv"), providers())
+        .expect("software fallback opens");
+    let info = decoder.decode_path();
+    assert_eq!(info.path, DecodePath::Software);
+    assert!(
+        matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("10 bit")),
+        "{:?}",
+        info.reason
+    );
+}
+
+#[test]
+fn host_can_turn_hardware_off() {
+    let decoder = MediaVideoDecoder::open_with(&fixture("counter_h264.mkv"), providers(), true)
+        .expect("open");
+    let info = decoder.decode_path();
+    assert_eq!(info.path, DecodePath::Software);
+    assert_eq!(info.reason, DecodePathReason::HardwareDisabledByHost);
+}
+
+#[test]
+fn core_player_plays_through_hwmedia_and_reports_the_decode_path() {
     use lumina_video_core::player::CorePlayer;
-    use lumina_video_core::video::VideoState;
     use std::time::{Duration, Instant};
 
     if !hardware_h264_hevc() {
         eprintln!("no hardware H.264 and HEVC decode here, skipping");
         return;
     }
+    std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
     let mut player = CorePlayer::new(format!("file://{}", fixture("counter_h264.mkv")));
     player.init_decoder();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -161,6 +237,11 @@ fn core_player_plays_the_file_through_hwmedia_without_gstreamer() {
         !matches!(player.state(), VideoState::Error(_)),
         "{:?}",
         player.state()
+    );
+    let info = player.decode_path().expect("decode path");
+    assert!(
+        matches!(&info.path, DecodePath::Hardware { backend } if backend.starts_with("hwmedia:")),
+        "{info:?}"
     );
     player.play_with_muted(true);
     let mut counters = Vec::new();
@@ -182,84 +263,6 @@ fn core_player_plays_the_file_through_hwmedia_without_gstreamer() {
     assert!(counters.windows(2).all(|w| w[1] > w[0]), "{counters:?}");
 }
 
-#[cfg(feature = "gstreamer")]
-#[test]
-fn file_hwmedia_cannot_demux_falls_back_to_the_platform_decoder() {
-    use lumina_video_core::player::CorePlayer;
-    use lumina_video_core::video::VideoState;
-    use std::time::{Duration, Instant};
-
-    let dir = std::env::temp_dir().join(format!("lumina-fallback-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("clip.mp4");
-    let made = std::process::Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("testsrc2=s=320x240:r=25:d=2")
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
-        .arg(&path)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !made {
-        eprintln!("ffmpeg missing, skipping");
-        return;
-    }
-    std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
-    let mut player = CorePlayer::new(format!("file://{}", path.display()));
-    player.init_decoder();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !player.check_init_complete() {
-        assert!(Instant::now() < deadline, "init timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        !matches!(player.state(), VideoState::Error(_)),
-        "{:?}",
-        player.state()
-    );
-    player.play_with_muted(true);
-    loop {
-        assert!(Instant::now() < deadline, "no frame from the fallback");
-        if player.poll_new_frame().is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn open_without_a_capability_names_hwmedia() {
-    let empty = hwmedia::EmptyBackend::new("none");
-    let err = HwmediaDecoder::open_with(&fixture("counter_h264.mkv"), &empty)
-        .err()
-        .expect("must refuse");
-    match err {
-        VideoError::UnsupportedFormat(m) => assert!(m.contains("hwmedia"), "{m}"),
-        other => panic!("wrong error {other:?}"),
-    }
-}
-
-#[test]
-fn ten_bit_track_is_refused_at_open_so_the_player_can_fall_back() {
-    let backend = hwmedia::default_backend();
-    let err = HwmediaDecoder::open_with(&fixture("counter_hevc_10bit.mkv"), backend.as_ref())
-        .err()
-        .expect("a 10 bit track must be refused");
-    match err {
-        VideoError::UnsupportedFormat(m) => assert!(m.contains("10 bit"), "{m}"),
-        other => panic!("wrong error {other:?}"),
-    }
-}
-
-#[test]
-fn missing_file_is_an_open_error() {
-    let err = HwmediaDecoder::open("/nonexistent/none.mkv")
-        .err()
-        .expect("must fail");
-    assert!(matches!(err, VideoError::OpenFailed(_)), "{err:?}");
-}
-
 #[test]
 fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
     if !hardware_h264_hevc() {
@@ -268,7 +271,11 @@ fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
     }
     let lavapipe = headless_device();
     for (name, want_hash) in STREAMS {
-        let mut dec = HwmediaDecoder::open(&fixture(name)).expect("open");
+        let mut dec = MediaVideoDecoder::open(&fixture(name), providers()).expect("open");
+        assert!(
+            matches!(dec.decode_path().path, DecodePath::Hardware { .. }),
+            "{name} must decode in hardware"
+        );
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
         let mut seen = Vec::new();
         let mut last_pts = None;

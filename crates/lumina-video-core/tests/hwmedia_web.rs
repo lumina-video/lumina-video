@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lumina_video_core::hwmedia_video::{HwmediaDecoder, HwmediaOptions};
+use lumina_video_core::hwmedia_mkv::{HwmediaDecoder, HwmediaOptions};
 use lumina_video_core::video::{DecodedFrame, PixelFormat, VideoDecoderBackend};
 use wasm_bindgen_test::*;
 

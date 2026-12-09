@@ -9,15 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn build_hls(dir: &Path) -> bool {
+    build_hls_for(dir, 6)
+}
+
+pub fn build_hls_for(dir: &Path, seconds: u32) -> bool {
+    let video_source = format!("testsrc=s=640x360:r=25:d={seconds}");
+    let audio_source = format!("sine=frequency=440:sample_rate=48000:duration={seconds}");
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=6"])
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=6",
-        ])
+        .args(["-f", "lavfi", "-i", &video_source])
+        .args(["-f", "lavfi", "-i", &audio_source])
         .args([
             "-filter_complex",
             "[0:v]split=2[a][b];[b]scale=320:180[small]",
@@ -48,6 +49,14 @@ pub fn build_hls(dir: &Path) -> bool {
 }
 
 pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
+    serve_with_rate(root, stop, Arc::new(AtomicUsize::new(0)))
+}
+
+pub fn serve_with_rate(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    bytes_per_second: Arc<AtomicUsize>,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -58,6 +67,7 @@ pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                 continue;
             };
             let root = root.clone();
+            let rate = Arc::clone(&bytes_per_second);
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 2048];
@@ -84,7 +94,18 @@ pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                             body.len()
                         );
                         let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&body);
+                        let limit = rate.load(Ordering::Relaxed);
+                        if limit == 0 || path.ends_with(".m3u8") {
+                            let _ = stream.write_all(&body);
+                        } else {
+                            let chunk = (limit / 20).max(1);
+                            for part in body.chunks(chunk) {
+                                if stream.write_all(part).is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
                     }
                     Err(_) => {
                         let _ = stream.write_all(

@@ -1,7 +1,7 @@
 # Native A/V Sync Best Practices
 
 This document captures lessons learned from implementing A/V synchronization
-for native video decoders (AVFoundation, MediaFoundation, GStreamer, ExoPlayer).
+for native video decoders (AVFoundation, MediaFoundation, ExoPlayer).
 
 ## Expert Feedback → Universal Principles
 
@@ -107,11 +107,10 @@ For even tighter sync on macOS:
 - Use `IMFMediaSession` for playback control
 - D3D11 surfaces for zero-copy video
 
-### Linux (GStreamer)
+### Linux (FFmpeg)
 
-- Pipeline handles A/V sync internally
-- Can extract clock position from pipeline
-- DMABuf for zero-copy video
+- The player owns the audio clock (cpal output), the same path as the other FFmpeg users
+- Frames are CPU frames until a hardware decoder is added
 
 ### Android (ExoPlayer)
 

@@ -1,17 +1,12 @@
 #![cfg(target_os = "linux")]
 
-#[cfg(feature = "gstreamer")]
 use std::process::Command;
-#[cfg(feature = "gstreamer")]
 use std::time::{Duration, Instant};
 
 use lumina_video_core::gpu_video::{ColorParams, Placement, VideoRenderer};
 use lumina_video_core::media_info::AspectMode;
-#[cfg(feature = "gstreamer")]
 use lumina_video_core::player::CorePlayer;
-#[cfg(feature = "gstreamer")]
-use lumina_video_core::video::VideoState;
-use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
+use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoState};
 
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SIZE: u32 = 64;
@@ -244,7 +239,6 @@ fn two_placed_draws_in_one_submission_keep_their_own_crops() {
     );
 }
 
-#[cfg(feature = "gstreamer")]
 fn generate(path: &std::path::Path, colour: &str) -> bool {
     Command::new("ffmpeg")
         .args([
@@ -264,7 +258,6 @@ fn generate(path: &std::path::Path, colour: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(feature = "gstreamer")]
 #[test]
 fn decoded_video_reaches_texture_on_callers_device() {
     let Some((device, queue)) = headless_device() else {

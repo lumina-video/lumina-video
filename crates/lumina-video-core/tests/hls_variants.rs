@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", feature = "gstreamer"))]
+#![cfg(target_os = "linux")]
 
 mod common;
 

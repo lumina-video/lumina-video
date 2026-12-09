@@ -506,12 +506,17 @@ impl VideoPlayer {
         self.core.sync_metrics_snapshot()
     }
 
-    /// Returns a snapshot of Linux zero-copy metrics (Linux GStreamer only).
-    #[cfg(all(target_os = "linux", feature = "gstreamer"))]
+    /// Returns a snapshot of Linux zero-copy metrics, available when a decoder reports them.
+    #[cfg(target_os = "linux")]
     pub fn linux_zero_copy_metrics(
         &self,
     ) -> Option<super::linux_video::LinuxZeroCopyMetricsSnapshot> {
         self.core.linux_zero_copy_metrics()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn decode_path(&self) -> Option<super::decode_path::DecodePathInfo> {
+        self.core.decode_path()
     }
 
     /// Returns a snapshot of MoQ decoder stats (MoQ streams only).
