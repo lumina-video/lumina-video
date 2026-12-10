@@ -73,6 +73,12 @@ mod real_impl {
                     hw_config.hw_type
                 )));
             }
+            let inner = if hw_config.hw_type != HwAccelType::None && !hw_config.fallback_to_software
+            {
+                inner.without_software_fallback()
+            } else {
+                inner
+            };
             Ok(Self { inner, hw_config })
         }
 

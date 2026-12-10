@@ -54,6 +54,15 @@ pub(crate) fn audio_selection_route(
     }
 }
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
+    to.set_volume(from.volume());
+    to.set_muted(from.is_muted());
+}
+
 pub(crate) fn ffmpeg_requested(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.eq_ignore_ascii_case("ffmpeg"))
 }
@@ -420,6 +429,7 @@ impl CorePlayer {
                     if let Some(audio_thread) =
                         AudioThread::new(&self.url, metadata.start_time, self.media_info.clone())
                     {
+                        transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();
                         self.scheduler.set_audio_handle(self.audio_handle.clone());
                         tracing::info!("FFmpeg audio playback initialized for {}", self.url);
@@ -1075,6 +1085,21 @@ mod tests {
             audio_selection_route(false, false),
             AudioSelectionRoute::VideoDecoder
         );
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn gain_set_before_the_audio_worker_starts_carries_over() {
+        let before = AudioHandle::new();
+        before.set_volume(35);
+        before.set_muted(true);
+        let worker = AudioHandle::new();
+        transfer_gain(&before, &worker);
+        assert_eq!(worker.volume(), 35);
+        assert!(worker.is_muted());
     }
 
     #[test]

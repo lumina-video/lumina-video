@@ -312,6 +312,7 @@ pub struct MediaVideoDecoder {
     eof_sent: bool,
     eof: bool,
     hardware_disabled: bool,
+    software_fallback: bool,
     path: DecodePathInfo,
     path_handle: crate::decode_path::DecodePathHandle,
     hardware_errors: u32,
@@ -427,6 +428,7 @@ impl MediaVideoDecoder {
             eof_sent: false,
             eof: false,
             hardware_disabled,
+            software_fallback: true,
             path_handle: crate::decode_path::DecodePathHandle::new(path.clone()),
             path,
             hardware_errors: 0,
@@ -536,6 +538,12 @@ impl MediaVideoDecoder {
             .ok_or_else(|| VideoError::Generic(format!("no variant {variant}")))?;
         let (decoder, path) = Self::pick_decoder(&self.providers, &stream, self.hardware_disabled)
             .inspect_err(|_| self.resync_abr_to_active())?;
+        if !self.software_fallback && path.is_software() {
+            self.resync_abr_to_active();
+            return Err(VideoError::Generic(format!(
+                "variant {variant} needs software decode and software fallback is off"
+            )));
+        }
         tracing::info!(
             "variant switch {:?} -> {variant} ({}x{})",
             self.adaptive.as_ref().map(|a| a.active),
@@ -650,6 +658,11 @@ impl MediaVideoDecoder {
         self
     }
 
+    pub fn without_software_fallback(mut self) -> Self {
+        self.software_fallback = false;
+        self
+    }
+
     fn release(&mut self, frame: VideoFrame) -> Option<VideoFrame> {
         if !self.paced {
             return Some(frame);
@@ -684,6 +697,11 @@ impl MediaVideoDecoder {
     }
 
     fn hand_over_to_software(&mut self, why: String) -> Result<(), VideoError> {
+        if !self.software_fallback {
+            return Err(VideoError::Generic(format!(
+                "hardware decoder failed and software fallback is off: {why}"
+            )));
+        }
         tracing::warn!("hardware decoder failed, switching to software: {why}");
         let options = DecoderOptions {
             threads: std::thread::available_parallelism()
@@ -1871,6 +1889,22 @@ mod tests {
         decoder.select_variant(Some(0)).expect("switch");
         assert_eq!(decoder.hardware_silent_packets, 0);
         assert_eq!(decoder.hardware_errors, 0);
+    }
+
+    #[test]
+    fn a_decoder_without_software_fallback_reports_hardware_failure_instead_of_switching() {
+        let mut decoder = MediaVideoDecoder::open("fake://vod", flaky_providers(Some(5), None))
+            .expect("open")
+            .without_software_fallback();
+        let mut failure = None;
+        for _ in 0..12 {
+            if let Err(e) = decoder.decode_next() {
+                failure = Some(e);
+                break;
+            }
+        }
+        assert!(failure.is_some());
+        assert!(!decoder.decode_path().is_software());
     }
 
     #[test]
