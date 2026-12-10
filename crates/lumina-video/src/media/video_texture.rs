@@ -99,6 +99,21 @@ fn pad_plane_data(data: &[u8], stride: usize, height: u32) -> (u32, Cow<'_, [u8]
     (aligned_stride, Cow::Owned(padded))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineKind {
+    Yuv420p,
+    Nv12,
+    Rgb,
+}
+
+pub(crate) fn pipeline_kind_for(format: PixelFormat) -> PipelineKind {
+    match format {
+        PixelFormat::Yuv420p => PipelineKind::Yuv420p,
+        PixelFormat::Nv12 => PipelineKind::Nv12,
+        PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => PipelineKind::Rgb,
+    }
+}
+
 /// Resources for rendering video frames via wgpu.
 ///
 /// This struct is stored in egui's callback resources and contains
@@ -1926,12 +1941,10 @@ mod native_render_callback {
             // Get the video texture
             let texture_guard = self.texture.lock();
             if let Some(ref texture) = *texture_guard {
-                let pipeline = match texture.format {
-                    PixelFormat::Yuv420p => &video_resources.pipeline_yuv420p,
-                    PixelFormat::Nv12 => &video_resources.pipeline_nv12,
-                    PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => {
-                        &video_resources.pipeline_rgb
-                    }
+                let pipeline = match pipeline_kind_for(texture.format) {
+                    PipelineKind::Yuv420p => &video_resources.pipeline_yuv420p,
+                    PipelineKind::Nv12 => &video_resources.pipeline_nv12,
+                    PipelineKind::Rgb => &video_resources.pipeline_rgb,
                 };
                 tracing::debug!(
                     "paint: rendering {}x{} texture with format {:?}",
@@ -1951,3 +1964,44 @@ mod native_render_callback {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_render_callback::VideoRenderCallback;
+
+#[cfg(test)]
+mod pipeline_choice_tests {
+    use super::{pipeline_kind_for, PipelineKind};
+    use lumina_video_core::video::PixelFormat;
+
+    #[test]
+    fn every_format_selects_the_pipeline_that_reads_its_planes() {
+        let expected = [
+            (PixelFormat::Yuv420p, PipelineKind::Yuv420p),
+            (PixelFormat::Nv12, PipelineKind::Nv12),
+            (PixelFormat::Rgb24, PipelineKind::Rgb),
+            (PixelFormat::Rgba, PipelineKind::Rgb),
+            (PixelFormat::Bgra, PipelineKind::Rgb),
+        ];
+        for (format, kind) in expected {
+            assert_eq!(pipeline_kind_for(format), kind, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn paint_selects_from_the_installed_texture_not_the_callback_default() {
+        let source = include_str!("video_texture.rs");
+        let paint = source
+            .split("fn paint(")
+            .nth(1)
+            .expect("the callback has a paint function");
+        let body = paint
+            .split("} // end native_render_callback module")
+            .next()
+            .unwrap_or(paint);
+        assert!(
+            body.contains("pipeline_kind_for(texture.format)"),
+            "the pipeline must follow the installed texture format"
+        );
+        assert!(
+            !body.contains("pipeline_kind_for(self.format)"),
+            "self.format is the callback default and is Yuv420p for a first NV12 frame"
+        );
+    }
+}
