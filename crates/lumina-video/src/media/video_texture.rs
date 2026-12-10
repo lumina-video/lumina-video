@@ -1923,18 +1923,16 @@ mod native_render_callback {
                 clip.height_px.max(0) as u32,
             );
 
-            // Select pipeline based on format
-            let pipeline = match self.format {
-                PixelFormat::Yuv420p => &video_resources.pipeline_yuv420p,
-                PixelFormat::Nv12 => &video_resources.pipeline_nv12,
-                PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => {
-                    &video_resources.pipeline_rgb
-                }
-            };
-
             // Get the video texture
             let texture_guard = self.texture.lock();
             if let Some(ref texture) = *texture_guard {
+                let pipeline = match texture.format {
+                    PixelFormat::Yuv420p => &video_resources.pipeline_yuv420p,
+                    PixelFormat::Nv12 => &video_resources.pipeline_nv12,
+                    PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => {
+                        &video_resources.pipeline_rgb
+                    }
+                };
                 tracing::debug!(
                     "paint: rendering {}x{} texture with format {:?}",
                     texture.width,
