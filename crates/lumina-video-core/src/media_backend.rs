@@ -106,13 +106,12 @@ pub struct ContainerInfo {
 
 impl ContainerInfo {
     pub fn origin(&self) -> Duration {
-        let video = self.best(StreamKind::Video).and_then(|s| s.start_time);
-        let audio = self.best(StreamKind::Audio).and_then(|s| s.start_time);
-        match (video, audio) {
-            (Some(v), Some(a)) => v.min(a),
-            (Some(t), None) | (None, Some(t)) => t,
-            (None, None) => Duration::ZERO,
-        }
+        self.streams
+            .iter()
+            .filter(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+            .filter_map(|s| s.start_time)
+            .min()
+            .unwrap_or(Duration::ZERO)
     }
 
     pub fn program_streams(&self, program: usize) -> &[usize] {
@@ -456,6 +455,23 @@ mod tests {
         };
         assert_eq!(only_video.origin(), Duration::from_millis(1400));
         assert_eq!(ContainerInfo::default().origin(), Duration::ZERO);
+    }
+
+    #[test]
+    fn origin_counts_an_audio_track_that_is_not_the_default() {
+        let mut video = stream(0, StreamKind::Video, true);
+        video.start_time = Some(Duration::from_secs(6));
+        let mut default_audio = stream(1, StreamKind::Audio, true);
+        default_audio.start_time = Some(Duration::from_secs(5));
+        let mut other_audio = stream(2, StreamKind::Audio, false);
+        other_audio.start_time = Some(Duration::from_secs(4));
+        let mut subtitle = stream(3, StreamKind::Subtitle, false);
+        subtitle.start_time = Some(Duration::from_secs(1));
+        let info = ContainerInfo {
+            streams: vec![video, default_audio, other_audio, subtitle],
+            ..Default::default()
+        };
+        assert_eq!(info.origin(), Duration::from_secs(4));
     }
 
     #[test]
