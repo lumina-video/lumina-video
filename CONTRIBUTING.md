@@ -23,7 +23,7 @@ Be respectful and constructive. We're all here to build great software.
 
 2. **Install platform dependencies:**
 
-   **macOS** - No additional dependencies (uses system AVFoundation/VideoToolbox)
+   **macOS** - AVFoundation and VideoToolbox are part of the system (see the FFmpeg note below)
 
    **Linux** - FFmpeg development libraries (demuxer, audio and software video decode):
    ```bash
@@ -34,9 +34,20 @@ Be respectful and constructive. We're all here to build great software.
    # Fedora
    sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel
    ```
-   To build against the same LGPL only FFmpeg the releases ship, run `scripts/build-ffmpeg.sh <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`.
+   To build against the same LGPL only FFmpeg the releases ship, run `scripts/build-ffmpeg.sh <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`. A prefix outside the system library directories also needs `LD_LIBRARY_PATH=<prefix>/lib` (`DYLD_LIBRARY_PATH` on macOS) when you run `cargo test` or the binary, because Cargo does not add it to the runtime search path. The script needs `nasm`, `pkg-config`, `libgnutls28-dev`, `libdav1d-dev` and `libxml2-dev` (Debian names) installed first, and a relative prefix is resolved against the directory you run it from.
 
-   **Windows** - No additional dependencies (uses system Media Foundation)
+   **Windows** - FFmpeg is on by default, so the build needs an FFmpeg development package and LLVM:
+   ```powershell
+   choco install llvm -y
+   # Build the LGPL FFmpeg from an MSVC and MSYS2 shell (see .github/workflows/package-ffmpeg.yml),
+   # or unpack any shared FFmpeg 7 or 9 development build.
+   $env:FFMPEG_DIR = "C:\path\to\ffmpeg"          # contains include\ and lib\
+   $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+   $env:PATH = "$env:FFMPEG_DIR\bin;$env:PATH"    # so the tests find the FFmpeg DLLs
+   ```
+   Windows 11 with Media Foundation is still used for the native decoder (`--features windows-native-video`). Tests that make their own clips also need an `ffmpeg.exe` with libx264 and AAC on `PATH`.
+
+   **macOS** - FFmpeg is on by default too: `brew install ffmpeg pkg-config`, or build the LGPL FFmpeg with `FFMPEG_TARGET_OS=macos scripts/build-ffmpeg.sh <prefix>`.
 
    **Optional: FFmpeg fallback** (if native decoders are unavailable):
    ```bash
