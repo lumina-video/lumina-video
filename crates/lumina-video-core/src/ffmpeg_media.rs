@@ -849,11 +849,27 @@ struct FfmpegSubtitleDecode {
 // SAFETY: the decoder is owned by this value alone and is only used through &mut self.
 unsafe impl Send for FfmpegSubtitleDecode {}
 
+struct SubtitleGuard(ffmpeg::Subtitle);
+
+impl SubtitleGuard {
+    fn new() -> Self {
+        Self(ffmpeg::Subtitle::new())
+    }
+}
+
+impl Drop for SubtitleGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns the AVSubtitle, which was either zeroed or filled by avcodec_decode_subtitle2, and avsubtitle_free accepts both.
+        unsafe { ffi::avsubtitle_free(self.0.as_mut_ptr()) };
+    }
+}
+
 impl SubtitleDecode for FfmpegSubtitleDecode {
     fn decode(&mut self, packet: &Packet) -> Result<Vec<SubtitleCue>, MediaError> {
         let ff = ff_packet(packet)?;
-        let mut sub = ffmpeg::Subtitle::new();
-        if !self.decoder.decode(ff, &mut sub).unwrap_or(false) {
+        let mut guard = SubtitleGuard::new();
+        let sub = &mut guard.0;
+        if !self.decoder.decode(ff, sub).unwrap_or(false) {
             return Ok(Vec::new());
         }
         let base = packet
