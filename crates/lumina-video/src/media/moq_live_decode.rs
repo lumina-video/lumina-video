@@ -159,6 +159,15 @@ impl LiveVideoDecoder {
         }
     }
 
+    pub(crate) fn drain(&mut self) -> Vec<VideoFrame> {
+        self.decoder.drain();
+        let mut out = Vec::new();
+        while let Ok(Receive::Item(frame)) = self.decoder.receive() {
+            out.push(VideoFrame::new(frame.pts, frame.frame));
+        }
+        out
+    }
+
     pub(crate) fn resync(&mut self) {
         self.decoder.flush();
         self.awaiting_keyframe = true;
@@ -213,6 +222,13 @@ pub(crate) mod tests {
     }
 
     fn build_access_units(dir: &std::path::Path) -> Result<(Bytes, Vec<AccessUnit>), String> {
+        build_access_units_with(dir, 0)
+    }
+
+    fn build_access_units_with(
+        dir: &std::path::Path,
+        bframes: u32,
+    ) -> Result<(Bytes, Vec<AccessUnit>), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("scratch dir: {e}"))?;
         let mp4 = dir.join("live.mp4");
         let status = std::process::Command::new("ffmpeg")
@@ -226,7 +242,7 @@ pub(crate) mod tests {
                 "-pix_fmt",
                 "yuv420p",
             ])
-            .args(["-g", "25", "-bf", "0"])
+            .args(["-g", "25", "-bf", &bframes.to_string()])
             .arg(&mp4)
             .status()
             .map_err(|e| format!("run ffmpeg: {e}"))?;
@@ -263,8 +279,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn h264_access_units() -> Option<(Bytes, Vec<AccessUnit>)> {
+        h264_access_units_with(0)
+    }
+
+    pub(crate) fn h264_access_units_with(bframes: u32) -> Option<(Bytes, Vec<AccessUnit>)> {
         let dir = fixture_scratch("au");
-        let built = build_access_units(&dir);
+        let built = build_access_units_with(&dir, bframes);
         std::fs::remove_dir_all(&dir).ok();
         match built {
             Ok(fixture) => Some(fixture),
@@ -274,6 +294,33 @@ pub(crate) mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn pictures_held_for_reordering_come_out_when_the_stream_ends() {
+        let Some((extradata, units)) = h264_access_units_with(2) else {
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut live =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
+        let mut frames = 0;
+        for (i, (data, key)) in units.iter().enumerate() {
+            if live
+                .decode(data, i as u64 * 40_000, *key, true)
+                .unwrap()
+                .is_some()
+            {
+                frames += 1;
+            }
+        }
+        let held = units.len() - frames;
+        assert!(held > 0, "the fixture did not reorder, nothing to drain");
+        let tail = live.drain();
+        assert_eq!(tail.len(), held);
+        assert_eq!(frames + tail.len(), units.len());
+        assert!(live.drain().is_empty());
     }
 
     #[test]

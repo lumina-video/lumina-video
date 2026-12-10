@@ -482,6 +482,8 @@ pub struct MoqDecoder {
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     live: Option<super::moq_live_decode::LiveVideoDecoder>,
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+    live_tail: Option<std::collections::VecDeque<VideoFrame>>,
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     subscription_epoch: u64,
     /// macOS VTDecompressionSession for hardware decoding (zero-copy)
     #[cfg(target_os = "macos")]
@@ -686,6 +688,8 @@ impl MoqDecoder {
             start_time: std::time::Instant::now(),
             #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
             live: None,
+            #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+            live_tail: None,
             #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
             subscription_epoch: 0,
             #[cfg(target_os = "macos")]
@@ -2005,6 +2009,22 @@ impl Drop for MoqDecoder {
     }
 }
 
+impl MoqDecoder {
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+    fn next_tail_frame(&mut self) -> Option<VideoFrame> {
+        if self.live_tail.is_none() {
+            let tail = self.live.as_mut().map(|l| l.drain()).unwrap_or_default();
+            self.live_tail = Some(tail.into());
+        }
+        self.live_tail.as_mut().and_then(|t| t.pop_front())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+    fn next_tail_frame(&mut self) -> Option<VideoFrame> {
+        None
+    }
+}
+
 impl VideoDecoderBackend for MoqDecoder {
     fn open(url: &str) -> Result<Self, VideoError>
     where
@@ -2014,9 +2034,8 @@ impl VideoDecoderBackend for MoqDecoder {
     }
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
-        // Check if we've reached EOF
         if self.shared.eof_reached.load(Ordering::Relaxed) {
-            return Ok(None);
+            return Ok(self.next_tail_frame());
         }
 
         // Check for errors
@@ -2095,7 +2114,7 @@ impl VideoDecoderBackend for MoqDecoder {
                     "MoQ: frame_tx sender dropped (worker ended or shutdown), setting eof"
                 );
                 self.shared.eof_reached.store(true, Ordering::Relaxed);
-                Ok(None)
+                Ok(self.next_tail_frame())
             }
         }
     }
@@ -4055,7 +4074,7 @@ mod tests {
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     mod live_path {
         use super::super::*;
-        use crate::media::moq_live_decode::tests::h264_access_units;
+        use crate::media::moq_live_decode::tests::{h264_access_units, h264_access_units_with};
 
         fn decoder_with_catalog(extradata: &bytes::Bytes) -> MoqDecoder {
             let decoder = MoqDecoder::new("moq://127.0.0.1:1/live/test").expect("decoder");
@@ -4075,6 +4094,25 @@ mod tests {
                 data: bytes::Bytes::copy_from_slice(data),
                 is_keyframe: key,
             }
+        }
+
+        #[test]
+        fn pictures_held_for_reordering_are_delivered_after_the_stream_ends() {
+            let Some((extradata, units)) = h264_access_units_with(2) else {
+                return;
+            };
+            let mut decoder = decoder_with_catalog(&extradata);
+            let mut got = 0;
+            for (n, (data, key)) in units.iter().enumerate() {
+                if decoder.decode_frame(&frame(data, *key, n as u64)).is_ok() {
+                    got += 1;
+                }
+            }
+            decoder.shared.eof_reached.store(true, Ordering::Relaxed);
+            while let Ok(Some(_)) = decoder.decode_next() {
+                got += 1;
+            }
+            assert_eq!(got, units.len());
         }
 
         #[test]
