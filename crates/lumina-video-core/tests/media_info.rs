@@ -113,6 +113,10 @@ fn selecting_subtitle_track_yields_cues_for_that_language() {
 
 #[test]
 fn selecting_audio_track_updates_selection_and_keeps_playing() {
+    if lumina_video_core::audio::AudioPlayer::query_device_sample_rate().is_err() {
+        eprintln!("no audio output device, so the audio worker drops the selection, skipping");
+        return;
+    }
     let Some((dir, mkv)) = fixture() else { return };
     let mut player = open(&mkv);
     info_with_tracks(&player);
