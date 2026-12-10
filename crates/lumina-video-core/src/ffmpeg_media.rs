@@ -639,6 +639,7 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
             resampler: None,
             output,
             time_base: stream.time_base,
+            next_pts: None,
         }))
     }
 }
@@ -648,6 +649,7 @@ struct FfmpegAudioDecode {
     resampler: Option<ffmpeg::software::resampling::Context>,
     output: AudioOutput,
     time_base: (i32, i32),
+    next_pts: Option<i64>,
 }
 
 // SAFETY: the decoder and resampler are owned by this value alone and are only used
@@ -681,6 +683,47 @@ impl FfmpegAudioDecode {
             );
         }
         Ok(())
+    }
+}
+
+impl FfmpegAudioDecode {
+    fn flush_resampler_tail(&mut self) -> Option<AudioSamples> {
+        let mut resampler = self.resampler.take()?;
+        let layout = if self.output.channels == 1 {
+            ffmpeg::ChannelLayout::MONO
+        } else {
+            ffmpeg::ChannelLayout::STEREO
+        };
+        let capacity = resampler.delay().map_or(0, |d| d.output.max(0) as usize) + 64;
+        let mut out = ffmpeg::frame::Audio::new(
+            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+            capacity,
+            layout,
+        );
+        resampler.flush(&mut out).ok()?;
+        let channels = self.output.channels.max(1) as usize;
+        let wanted = out.samples() * channels;
+        if wanted == 0 {
+            return None;
+        }
+        let data: Vec<f32> = out
+            .data(0)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(wanted)
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect();
+        let pts = self
+            .next_pts
+            .and_then(|t| ticks_to_duration(t, self.time_base))
+            .unwrap_or(Duration::ZERO);
+        Some(AudioSamples {
+            data,
+            sample_rate: self.output.sample_rate,
+            channels: self.output.channels,
+            pts,
+        })
     }
 }
 
@@ -731,6 +774,7 @@ impl AudioDecode for FfmpegAudioDecode {
                     .map(|b| f32::from_ne_bytes(*b))
                     .collect();
                 let ts = frame.pts().unwrap_or(0);
+                self.next_pts = Some(ts + frame.samples() as i64);
                 Ok(Receive::Item(AudioSamples {
                     data,
                     sample_rate: self.output.sample_rate,
@@ -738,7 +782,10 @@ impl AudioDecode for FfmpegAudioDecode {
                     pts: ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO),
                 }))
             }
-            Err(ffmpeg::Error::Eof) => Ok(Receive::Finished),
+            Err(ffmpeg::Error::Eof) => match self.flush_resampler_tail() {
+                Some(tail) => Ok(Receive::Item(tail)),
+                None => Ok(Receive::Finished),
+            },
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
                 Ok(Receive::NeedInput)
             }
@@ -749,6 +796,7 @@ impl AudioDecode for FfmpegAudioDecode {
     fn flush(&mut self) {
         self.decoder.flush();
         self.resampler = None;
+        self.next_pts = None;
     }
 
     fn set_output_rate(&mut self, sample_rate: u32) {

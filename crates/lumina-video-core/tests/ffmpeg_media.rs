@@ -142,6 +142,39 @@ fn audio_decoder_resamples_to_stereo_f32_on_mkv_and_mp4() {
 }
 
 #[test]
+fn audio_resampled_to_a_new_rate_keeps_its_tail() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-audio-tail");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let src = dir.join("tail.flac");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+        ])
+        .args(["-c:a", "flac"])
+        .arg(&src)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg could not make the tail fixture");
+    let mut a = AudioDecoder::new(src.to_str().unwrap(), 48_000).expect("audio open");
+    let mut frames = 0usize;
+    while let Some(s) = a.decode_next().unwrap() {
+        frames += s.data.len() / 2;
+    }
+    let missing = 48_000usize.saturating_sub(frames);
+    assert!(
+        missing <= 2,
+        "resampled 1 s of 44.1 kHz audio to {frames} frames at 48 kHz, {missing} lost at the end"
+    );
+}
+
+#[test]
 fn audio_metadata_follows_the_selected_track() {
     if !common::ffmpeg_available() {
         return;
