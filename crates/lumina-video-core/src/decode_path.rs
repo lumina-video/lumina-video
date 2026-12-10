@@ -220,10 +220,11 @@ impl VideoDecoderBackend for FallbackDecoder {
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
+        self.active.seek(position)?;
         self.last_pts = Some(position);
         self.discard_until = None;
         self.consecutive_errors = 0;
-        self.active.seek(position)
+        Ok(())
     }
 
     fn metadata(&self) -> &VideoMetadata {
@@ -498,6 +499,47 @@ mod tests {
             FallbackDecoder::open(&params(), &Probe(Err("none".into())), false, None, sw).unwrap();
         assert!(d.decode_next().unwrap().is_some());
         assert!(d.decode_next().is_err());
+    }
+
+    #[test]
+    fn a_refused_seek_keeps_the_previous_resume_point() {
+        struct RefusesSeek(Fake);
+        impl VideoDecoderBackend for RefusesSeek {
+            fn open(_url: &str) -> Result<Self, VideoError> {
+                Err(VideoError::Generic("unused".into()))
+            }
+            fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+                self.0.decode_next()
+            }
+            fn seek(&mut self, _position: Duration) -> Result<(), VideoError> {
+                Err(VideoError::SeekFailed("refused".into()))
+            }
+            fn metadata(&self) -> &VideoMetadata {
+                self.0.metadata()
+            }
+        }
+        let seeks = Arc::new(AtomicU32::new(0));
+        let inner = Arc::clone(&seeks);
+        let hardware: DecoderFactory =
+            Box::new(move |_| Ok(Box::new(RefusesSeek(fake("hardware", Some(3), &inner)))));
+        let mut d = FallbackDecoder::open(
+            &params(),
+            &Probe(Ok("vaapi".into())),
+            false,
+            Some(hardware),
+            sw_factory(&seeks),
+        )
+        .unwrap();
+        d.decode_next().unwrap();
+        d.decode_next().unwrap();
+        assert!(d.seek(Duration::from_secs(10)).is_err());
+        for _ in 0..4 {
+            d.decode_next().unwrap();
+        }
+        assert_eq!(
+            d.decode_path().switched_at,
+            Some(Duration::from_millis(100))
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ const BLOCKED_READ: Duration = Duration::from_millis(4);
 const EWMA_WEIGHT: f64 = 0.5;
 const DOWN_HEADROOM: f64 = 1.15;
 const FAST_HEADROOM: f64 = 2.0;
+const UP_MARGIN: f64 = 0.5;
 const MIN_SAMPLE_BYTES: usize = 8 * 1024;
 const MAX_WINDOW: Duration = Duration::from_millis(1500);
 const PROBE_SECONDS_BASE: f64 = 4.0;
@@ -103,7 +104,12 @@ impl AbrController {
         } else {
             window_bytes as f64 * 8.0 / seconds
         };
-        if bps >= current_rate * FAST_HEADROOM {
+        let up_line = self
+            .next_higher()
+            .map_or(current_rate * FAST_HEADROOM, |i| {
+                self.rate_of(i) as f64 * (1.0 + UP_MARGIN)
+            });
+        if bps >= up_line {
             self.unblocked_bytes += window_bytes as u64;
             return self.maybe_probe_up();
         }
@@ -315,6 +321,39 @@ mod tests {
         assert_eq!(c.current(), 0);
         c.pin(9);
         assert_eq!(c.current(), 0);
+    }
+
+    #[test]
+    fn sustained_throughput_that_clears_the_next_variants_margin_steps_up() {
+        let close: Vec<Variant> = [(400_000u64, 180u32), (450_000, 200), (1_500_000, 360)]
+            .iter()
+            .enumerate()
+            .map(|(i, (bitrate, h))| Variant {
+                index: i as u32,
+                bitrate: *bitrate,
+                width: Some(h * 16 / 9),
+                height: Some(*h),
+                codecs: None,
+                uri: None,
+            })
+            .collect();
+        let mut c = AbrController::new(&close).unwrap();
+        assert_eq!(c.current(), 0);
+        let measured_bytes_per_sec = 700_000 / 8;
+        let mut switched = false;
+        for _ in 0..(40 * 5) {
+            if c.record_read(measured_bytes_per_sec / 5, Duration::from_millis(200))
+                == AbrDecision::Switch(1)
+            {
+                switched = true;
+                break;
+            }
+        }
+        assert!(
+            switched,
+            "700 kb/s measured never lifted a 400 kb/s stream to 450 kb/s"
+        );
+        assert_eq!(c.current(), 1);
     }
 
     #[test]

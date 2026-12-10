@@ -384,7 +384,8 @@ pub fn duration_to_ticks(d: Duration, time_base: (i32, i32)) -> i64 {
     if time_base.0 <= 0 || time_base.1 <= 0 {
         return 0;
     }
-    (d.as_micros() as i128 * time_base.1 as i128 / (time_base.0 as i128 * 1_000_000)) as i64
+    let ticks = d.as_micros() as i128 * time_base.1 as i128 / (time_base.0 as i128 * 1_000_000);
+    i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -416,6 +417,16 @@ mod tests {
             time_base: (1, 1000),
             start_time: None,
         }
+    }
+
+    #[test]
+    fn a_duration_too_long_for_the_time_base_saturates_instead_of_going_negative() {
+        let huge = Duration::from_secs(10_000_000_000_000);
+        assert_eq!(duration_to_ticks(huge, (1, 1_000_000)), i64::MAX);
+        assert_eq!(
+            duration_to_ticks(Duration::from_secs(2), (1, 90_000)),
+            180_000
+        );
     }
 
     #[test]
