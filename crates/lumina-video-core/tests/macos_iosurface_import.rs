@@ -58,6 +58,56 @@ fn make_surface() -> *mut c_void {
 }
 
 #[test]
+fn an_imported_texture_keeps_the_surface_owner_alive_until_it_is_dropped() {
+    use lumina_video_core::gpu_video::VideoRenderer;
+    use lumina_video_core::video::{DecodedFrame, MacOSGpuSurface, PixelFormat};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct Owner(Arc<AtomicBool>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("device");
+    let renderer = VideoRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).expect("renderer");
+
+    let surface = make_surface();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let gpu_surface = unsafe {
+        MacOSGpuSurface::new(
+            surface,
+            WIDTH,
+            HEIGHT,
+            PixelFormat::Bgra,
+            None,
+            Arc::new(Owner(Arc::clone(&dropped))),
+        )
+    };
+    let frame = DecodedFrame::MacOS(gpu_surface);
+    let texture = renderer
+        .import_frame(&device, &queue, &frame, None)
+        .expect("import");
+    assert!(texture.is_zero_copy());
+    drop(frame);
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "the owner was released while the texture still samples the surface"
+    );
+    drop(texture);
+    assert!(dropped.load(Ordering::SeqCst));
+    unsafe { CFRelease(surface) };
+}
+
+#[test]
 fn iosurface_imported_into_wgpu_metal_texture_has_same_pixels() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter =

@@ -73,6 +73,7 @@ pub struct VideoTexture {
     height: u32,
     format: PixelFormat,
     zero_copy: bool,
+    keepalive: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl VideoTexture {
@@ -351,6 +352,7 @@ impl VideoRenderer {
             height,
             format,
             zero_copy,
+            keepalive: None,
         }
     }
 
@@ -541,14 +543,16 @@ impl VideoRenderer {
                 )))
             }
         };
-        Ok(self.with_planes(
+        let mut texture = self.with_planes(
             device,
             planes,
             surface.width,
             surface.height,
             surface.format,
             true,
-        ))
+        );
+        texture.keepalive = Some(surface.owner());
+        Ok(texture)
     }
 
     #[cfg(target_os = "linux")]

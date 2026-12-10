@@ -119,6 +119,10 @@ impl MacOSGpuSurface {
             _owner: owner,
         }
     }
+
+    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
