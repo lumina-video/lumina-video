@@ -521,7 +521,7 @@ mod tests {
         let seeks = Arc::new(AtomicU32::new(0));
         let inner = Arc::clone(&seeks);
         let hardware: DecoderFactory =
-            Box::new(move |_| Ok(Box::new(RefusesSeek(fake("hardware", Some(3), &inner)))));
+            Box::new(move |_| Ok(Box::new(RefusesSeek(fake("hardware", Some(2), &inner)))));
         let mut d = FallbackDecoder::open(
             &params(),
             &Probe(Ok("vaapi".into())),
@@ -538,7 +538,7 @@ mod tests {
         }
         assert_eq!(
             d.decode_path().switched_at,
-            Some(Duration::from_millis(200))
+            Some(Duration::from_millis(100))
         );
     }
 
