@@ -18,7 +18,7 @@ fn hls_master_variants_are_listed_and_selectable() {
     }
     let dir = common::scratch_dir("hls");
     if !build_hls(&dir) {
-        eprintln!("ffmpeg cannot build hls, skipping");
+        common::fixture_failed("ffmpeg cannot build hls");
         return;
     }
     let stop = Arc::new(AtomicBool::new(false));

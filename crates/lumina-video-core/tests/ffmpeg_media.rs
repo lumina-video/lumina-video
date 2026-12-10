@@ -246,7 +246,11 @@ fn avcc_stream_fixture() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         .arg(&mp4)
         .status()
         .ok()?;
-    status.success().then_some((dir, mp4))
+    if !status.success() {
+        common::fixture_failed("ffmpeg cannot make the raw H.264 fixture");
+        return None;
+    }
+    Some((dir, mp4))
 }
 
 #[test]
@@ -311,7 +315,7 @@ fn no_hardware_plays_the_real_file_through_ffmpeg() {
     assert_eq!(params.codec, "h264");
     assert_eq!(params.bit_depth, 8);
     let software: DecoderFactory = Box::new(move |_| {
-        MediaVideoDecoder::open(&url, providers())
+        MediaVideoDecoder::open_with(&url, providers(), true)
             .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
     });
     let mut d = FallbackDecoder::open(&params, &Never, false, None, software).unwrap();
@@ -373,7 +377,7 @@ fn hardware_failing_mid_stream_hands_over_to_ffmpeg_with_continuous_pts() {
         }))
     });
     let software: DecoderFactory = Box::new(move |_| {
-        MediaVideoDecoder::open(&url, providers())
+        MediaVideoDecoder::open_with(&url, providers(), true)
             .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
     });
     let mut d = FallbackDecoder::open(&params, &Yes, false, Some(hardware), software).unwrap();

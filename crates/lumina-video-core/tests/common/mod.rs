@@ -161,6 +161,14 @@ pub fn fixtures_required() -> bool {
     std::env::var("LUMINA_REQUIRE_FIXTURES").is_ok_and(|v| v == "1")
 }
 
+pub fn fixture_failed(what: &str) {
+    assert!(
+        !fixtures_required(),
+        "LUMINA_REQUIRE_FIXTURES is set and {what}, so the test would pass without running"
+    );
+    eprintln!("{what}, skipping");
+}
+
 fn fixture_encoder_present() -> bool {
     let Ok(output) = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])

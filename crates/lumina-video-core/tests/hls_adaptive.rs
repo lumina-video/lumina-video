@@ -79,7 +79,7 @@ fn fixture() -> Option<Fixture> {
     }
     let dir = common::scratch_dir("abr");
     if !build_long_hls(&dir) {
-        eprintln!("ffmpeg cannot build hls, skipping");
+        common::fixture_failed("ffmpeg cannot build hls");
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -205,10 +205,12 @@ fn a_switch_resumes_at_the_next_frame_not_the_start() {
         after.iter().all(|p| *p > before),
         "frames repeated after the switch: before {before:?}, after {after:?}"
     );
-    let gap = after[0].saturating_sub(before);
+    let first_after = *after.first().expect("a frame after the switch");
+    let frame_interval = Duration::from_millis(40);
+    let gap = first_after.saturating_sub(before);
     assert!(
-        gap <= Duration::from_secs(3),
-        "gap of {gap:?} at the switch"
+        gap <= frame_interval * 3,
+        "gap of {gap:?} at the switch, one frame is {frame_interval:?}"
     );
 }
 

@@ -72,12 +72,13 @@ fn dropping_a_player_whose_network_read_stalls_returns_quickly() {
     }
     let dir = common::scratch_dir("stall");
     let Some(mp4) = faststart_mp4(&dir) else {
-        eprintln!("ffmpeg missing, skipping");
+        common::fixture_failed("ffmpeg cannot make the stall fixture");
         return;
     };
     let body = std::fs::read(mp4).expect("read fixture");
     let port = stalling_server(body.clone(), body.len() / 10);
     let url = format!("http://127.0.0.1:{port}/stall.mp4");
+    let (ready_tx, ready_rx) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut player = CorePlayer::new(url);
@@ -95,11 +96,15 @@ fn dropping_a_player_whose_network_read_stalls_returns_quickly() {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        ready_tx.send(frames).ok();
         let started = Instant::now();
         drop(player);
-        tx.send((frames, started.elapsed())).ok();
+        tx.send(started.elapsed()).ok();
     });
-    let (frames, took) = rx
+    let frames = ready_rx
+        .recv_timeout(Duration::from_secs(40))
+        .expect("the player never finished its playback phase");
+    let took = rx
         .recv_timeout(Duration::from_secs(25))
         .expect("dropping the player did not return within 25 s of a stalled read");
     assert!(frames > 0, "the player never reached the stalled read");

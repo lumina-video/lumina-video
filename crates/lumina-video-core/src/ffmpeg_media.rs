@@ -859,12 +859,15 @@ mod tests {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let (requested_tx, requested_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut socket) = stream else { continue };
+                let requested_tx = requested_tx.clone();
                 std::thread::spawn(move || {
                     let mut request = [0u8; 1024];
                     let _ = socket.read(&mut request);
+                    let _ = requested_tx.send(());
                     std::thread::sleep(Duration::from_secs(60));
                 });
             }
@@ -872,13 +875,20 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let raise = Arc::clone(&cancel);
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            raise.store(true, Ordering::Release);
+            if requested_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+                std::thread::sleep(Duration::from_millis(300));
+                raise.store(true, Ordering::Release);
+            }
         });
         let started = std::time::Instant::now();
         let result = FfmpegDemuxerProvider
             .open_cancellable(&format!("http://127.0.0.1:{port}/a.mp4"), cancel);
         assert!(result.is_err());
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "open failed after {:?}, before the request reached the stalled server",
+            started.elapsed()
+        );
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "open took {:?}",
