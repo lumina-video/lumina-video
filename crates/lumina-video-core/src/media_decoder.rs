@@ -313,6 +313,7 @@ pub struct MediaVideoDecoder {
     eof: bool,
     hardware_disabled: bool,
     path: DecodePathInfo,
+    path_handle: crate::decode_path::DecodePathHandle,
     hardware_errors: u32,
     hardware_silent_packets: u32,
     adaptive: Option<Adaptive>,
@@ -426,6 +427,7 @@ impl MediaVideoDecoder {
             eof_sent: false,
             eof: false,
             hardware_disabled,
+            path_handle: crate::decode_path::DecodePathHandle::new(path.clone()),
             path,
             hardware_errors: 0,
             hardware_silent_packets: 0,
@@ -567,6 +569,7 @@ impl MediaVideoDecoder {
             self.video = video;
             self.decoder = decoder;
             self.path = path;
+            self.path_handle.set(self.path.clone());
             self.eof_sent = eof_sent;
             self.discard_until = discard_until;
             self.metadata.width = width;
@@ -580,6 +583,7 @@ impl MediaVideoDecoder {
         if let Some(a) = self.adaptive.as_mut() {
             a.active = variant;
         }
+        self.path_handle.set(self.path.clone());
         self.media
             .update(|m| m.active_variant = Some(variant as u32));
         Ok(())
@@ -707,6 +711,7 @@ impl MediaVideoDecoder {
             reason: DecodePathReason::HardwareFailedDuringPlayback(why),
             switched_at: resume,
         };
+        self.path_handle.set(self.path.clone());
         Ok(())
     }
 
@@ -851,6 +856,10 @@ impl VideoDecoderBackend for MediaVideoDecoder {
 
     fn decode_path(&self) -> DecodePathInfo {
         self.path.clone()
+    }
+
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        Some(self.path_handle.clone())
     }
 
     fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
@@ -1815,6 +1824,22 @@ mod tests {
         ));
         assert_eq!(info.switched_at, Some(pts[4]));
         assert_eq!(decoder.hw_accel_type(), HwAccelType::None);
+    }
+
+    #[test]
+    fn the_published_path_follows_a_handover_and_a_variant_switch() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", flaky_providers(Some(5), None)).expect("open");
+        let handle = decoder.decode_path_handle().expect("handle");
+        assert!(!handle.get().is_software());
+        pull_pts(&mut decoder, 12);
+        let published = handle.get();
+        assert!(published.is_software());
+        assert!(matches!(
+            published.reason,
+            DecodePathReason::HardwareFailedDuringPlayback(_)
+        ));
+        assert_eq!(published, decoder.decode_path());
     }
 
     #[test]

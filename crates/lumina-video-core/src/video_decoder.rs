@@ -136,6 +136,10 @@ mod real_impl {
             self.inner.decode_path()
         }
 
+        fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+            self.inner.decode_path_handle()
+        }
+
         fn cancel_handle(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
             self.inner.cancel_handle()
         }

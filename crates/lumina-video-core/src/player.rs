@@ -97,6 +97,7 @@ fn is_avfoundation_supported_container(url: &str) -> bool {
 pub struct CorePlayer {
     media_info: Option<crate::media_info::MediaInfoHandle>,
     decode_path: Option<crate::decode_path::DecodePathInfo>,
+    decode_path_handle: Option<crate::decode_path::DecodePathHandle>,
     speed: f32,
     /// Current playback state
     state: VideoState,
@@ -144,6 +145,7 @@ impl CorePlayer {
             state: VideoState::Loading,
             media_info: None,
             decode_path: None,
+            decode_path_handle: None,
             speed: 1.0,
             metadata: None,
             frame_queue: Arc::new(FrameQueue::with_default_capacity()),
@@ -179,6 +181,7 @@ impl CorePlayer {
         let metadata = decoder.metadata().clone();
         let media_info = decoder.media_info();
         let decode_path = Some(decoder.decode_path());
+        let decode_path_handle = decoder.decode_path_handle();
         let frame_queue = Arc::new(FrameQueue::with_default_capacity());
 
         let decode_thread = DecodeThread::new(decoder, Arc::clone(&frame_queue));
@@ -187,6 +190,7 @@ impl CorePlayer {
             state: VideoState::Ready,
             media_info,
             decode_path,
+            decode_path_handle,
             speed: 1.0,
             metadata: Some(metadata),
             frame_queue,
@@ -368,6 +372,7 @@ impl CorePlayer {
                 let metadata = decoder.metadata().clone();
                 self.media_info = decoder.media_info();
                 self.decode_path = Some(decoder.decode_path());
+                self.decode_path_handle = decoder.decode_path_handle();
                 self.metadata = Some(metadata.clone());
 
                 let uses_native_audio = decoder.handles_audio_internally();
@@ -818,7 +823,10 @@ impl CorePlayer {
     }
 
     pub fn decode_path(&self) -> Option<crate::decode_path::DecodePathInfo> {
-        self.decode_path.clone()
+        match &self.decode_path_handle {
+            Some(handle) => Some(handle.get()),
+            None => self.decode_path.clone(),
+        }
     }
 
     pub fn media_info(&self) -> crate::media_info::MediaInfo {

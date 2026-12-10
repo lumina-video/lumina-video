@@ -1213,6 +1213,10 @@ pub trait VideoDecoderBackend: Send {
         None
     }
 
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        None
+    }
+
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         match self.hw_accel_type() {
             HwAccelType::None => crate::decode_path::DecodePathInfo::software(
@@ -1335,6 +1339,10 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         (**self).decode_path()
+    }
+
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        (**self).decode_path_handle()
     }
 
     fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
