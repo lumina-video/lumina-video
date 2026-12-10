@@ -180,6 +180,20 @@ build_script_rejects_a_tarball_with_the_wrong_hash() {
     [ "$status" -ne 0 ] && printf '%s' "$out" | grep -qiE 'FAILED|did NOT match|checksum'
 }
 
+build_script_resolves_a_relative_prefix_before_changing_directory() {
+    grep -q 'prefix=$(cd "$prefix" && pwd)' "$root/scripts/build-ffmpeg.sh" &&
+        grep -n 'prefix=$(cd' "$root/scripts/build-ffmpeg.sh" | head -1 | cut -d: -f1 | {
+            read -r resolve
+            cd_line=$(grep -n '^cd "$work"' "$root/scripts/build-ffmpeg.sh" | head -1 | cut -d: -f1)
+            [ "$resolve" -lt "$cd_line" ]
+        }
+}
+
+packaging_workflow_takes_a_checksum_for_a_version_override() {
+    grep -q 'ffmpeg_sha256' "$root/.github/workflows/package-ffmpeg.yml" &&
+        grep -q 'FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}' "$root/.github/workflows/package-ffmpeg.yml"
+}
+
 build_script_installs_the_licence_text_into_the_prefix() {
     grep -q 'COPYING.LGPLv2.1' "$root/scripts/build-ffmpeg.sh"
 }
@@ -258,6 +272,8 @@ check bench_script_stops_when_the_benchmark_fails bench_script_stops_when_the_be
 check build_script_always_verifies_the_source_hash build_script_always_verifies_the_source_hash
 check build_script_rejects_a_tarball_with_the_wrong_hash build_script_rejects_a_tarball_with_the_wrong_hash
 check build_script_installs_the_licence_text_into_the_prefix build_script_installs_the_licence_text_into_the_prefix
+check build_script_resolves_a_relative_prefix_before_changing_directory build_script_resolves_a_relative_prefix_before_changing_directory
+check packaging_workflow_takes_a_checksum_for_a_version_override packaging_workflow_takes_a_checksum_for_a_version_override
 check every_workflow_that_writes_the_notice_also_writes_the_licence_text every_workflow_that_writes_the_notice_also_writes_the_licence_text
 check licence_script_accepts_the_prefix_as_the_output_directory licence_script_accepts_the_prefix_as_the_output_directory
 check guard_rejects_an_enabled_version3_in_a_nix_file guard_rejects_an_enabled_version3_in_a_nix_file

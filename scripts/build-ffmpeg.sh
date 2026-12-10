@@ -12,6 +12,8 @@ work=${2:-$(mktemp -d)}
 target_os=${FFMPEG_TARGET_OS:-}
 
 mkdir -p "$work" "$prefix"
+prefix=$(cd "$prefix" && pwd)
+work=$(cd "$work" && pwd)
 cd "$work"
 
 tarball="ffmpeg-${version}.tar.xz"

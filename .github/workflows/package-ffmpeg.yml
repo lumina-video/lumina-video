@@ -8,6 +8,10 @@ on:
         description: 'FFmpeg release to build'
         required: false
         default: '7.1.1'
+      ffmpeg_sha256:
+        description: 'SHA-256 of the source tarball, required when the version is not 7.1.1'
+        required: false
+        default: ''
   push:
     paths:
       - 'scripts/build-ffmpeg.sh'
@@ -21,6 +25,7 @@ on:
 
 env:
   FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '7.1.1' }}
+  FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}
 
 jobs:
   guard:
