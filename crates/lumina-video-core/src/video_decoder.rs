@@ -62,8 +62,17 @@ mod real_impl {
         pub fn new_with_config(url: &str, hw_config: HwAccelConfig) -> Result<Self, VideoError> {
             let providers = crate::media_backend::default_providers()
                 .ok_or_else(|| VideoError::DecoderInit("no media backend built".into()))?;
-            let hardware_disabled = hw_config.hw_type == HwAccelType::None;
+            let hardware_disabled = hw_config.hw_type != HwAccelType::platform_default();
             let inner = MediaVideoDecoder::open_with(url, Arc::new(providers), hardware_disabled)?;
+            if hw_config.hw_type != HwAccelType::None
+                && !hw_config.fallback_to_software
+                && inner.decode_path().is_software()
+            {
+                return Err(VideoError::DecoderInit(format!(
+                    "hardware decode with {:?} is not available and software fallback is off",
+                    hw_config.hw_type
+                )));
+            }
             Ok(Self { inner, hw_config })
         }
 
@@ -355,6 +364,57 @@ mod tests {
         assert_eq!(b.hw_config.hw_type, HwAccelType::None);
         assert!(b.hw_config.fallback_to_software);
         assert_eq!(b.hw_config.preferred_output_format, Some(PixelFormat::Nv12));
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        not(feature = "hwmedia"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    mod requested_hardware {
+        use super::*;
+
+        fn clip() -> String {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/counter_h264.mkv")
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        #[test]
+        fn a_hardware_request_without_fallback_fails_when_only_software_is_available() {
+            let config = HwAccelConfig {
+                fallback_to_software: false,
+                ..HwAccelConfig::with_hw_type(HwAccelType::platform_default())
+            };
+            let err = FfmpegDecoder::new_with_config(&clip(), config).err();
+            assert!(matches!(err, Some(VideoError::DecoderInit(_))), "{err:?}");
+        }
+
+        #[test]
+        fn a_hardware_request_with_fallback_plays_in_software() {
+            let d = FfmpegDecoder::new_with_config(
+                &clip(),
+                HwAccelConfig::with_hw_type(HwAccelType::platform_default()),
+            )
+            .expect("open");
+            assert!(!d.is_hw_accel_active());
+        }
+
+        #[test]
+        fn an_explicit_type_the_platform_does_not_have_never_enables_hardware() {
+            let other = if HwAccelType::platform_default() == HwAccelType::Vaapi {
+                HwAccelType::VideoToolbox
+            } else {
+                HwAccelType::Vaapi
+            };
+            let d = FfmpegDecoder::new_with_config(&clip(), HwAccelConfig::with_hw_type(other))
+                .expect("open");
+            assert!(matches!(
+                d.decode_path().reason,
+                crate::decode_path::DecodePathReason::HardwareDisabledByHost
+            ));
+        }
     }
 
     #[cfg(all(

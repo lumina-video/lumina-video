@@ -167,9 +167,9 @@ FFmpeg is built in by default on Linux, macOS and Windows (the `ffmpeg` feature 
 
 | Platform | FFmpeg is used when |
 |----------|---------------------|
-| **macOS** | MKV, WebM, OGG containers; unsupported codecs; `LUMINA_VIDEO_BACKEND=ffmpeg` |
-| **Linux** | Always: FFmpeg is the Linux decoder |
-| **Windows** | Media Foundation fails to open the file, or `LUMINA_VIDEO_BACKEND=ffmpeg` |
+| **macOS** | Hardware decode (hwmedia) does not take the stream, or `LUMINA_VIDEO_BACKEND=ffmpeg` turns hardware decode off; FFmpeg always does the demuxing |
+| **Linux** | Always the demuxer and audio; video falls back to it when hwmedia does not take the stream, or when `LUMINA_VIDEO_BACKEND=ffmpeg` |
+| **Windows** | Media Foundation fails to open the file, `LUMINA_VIDEO_BACKEND=ffmpeg`, or the build has no `windows-native-video` feature (then FFmpeg is always used) |
 | **Android** | Never: no FFmpeg on Android |
 
 To turn it off, depend on `lumina-video-core` with `default-features = false`; the macOS and Windows fallbacks then return an error instead of playing.
