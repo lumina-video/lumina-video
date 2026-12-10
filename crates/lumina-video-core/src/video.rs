@@ -119,6 +119,10 @@ impl MacOSGpuSurface {
             _owner: owner,
         }
     }
+
+    pub fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -420,7 +424,7 @@ unsafe impl Sync for AndroidGpuSurface {}
 /// - YUV420p: Plane 0 = Y, Plane 1 = U, Plane 2 = V
 ///
 /// Each plane may have its own file descriptor (multiple FD case) or share a single
-/// FD with different offsets (single FD case). GStreamer/VA-API can produce either.
+/// FD with different offsets (single FD case). VA-API can produce either.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct DmaBufPlane {
@@ -438,7 +442,7 @@ pub struct DmaBufPlane {
 /// Linux GPU surface holding DMABuf file descriptors for zero-copy import.
 ///
 /// DMABuf is the standard Linux kernel mechanism for sharing GPU memory between
-/// devices. VA-API and GStreamer can export decoded frames as DMABuf FDs, which
+/// devices. VA-API can export decoded frames as DMABuf FDs, which
 /// can be imported directly into Vulkan/wgpu without CPU copies.
 ///
 /// # Purpose
@@ -456,7 +460,7 @@ pub struct DmaBufPlane {
 /// - **NV12**: `planes.len() == 2` (Y + interleaved UV)
 /// - **YUV420p**: `planes.len() == 3` (Y + U + V)
 ///
-/// GStreamer can export planes in two configurations:
+/// A VA-API decoder can export planes in two configurations:
 /// 1. **Single FD with offsets**: All planes share one fd, distinguished by offset
 /// 2. **Multiple FDs**: Each plane has its own fd (offset is typically 0)
 ///
@@ -470,7 +474,7 @@ pub struct DmaBufPlane {
 /// use lumina_video_core::video::{LinuxGpuSurface, DmaBufPlane, PixelFormat};
 ///
 /// // LinuxGpuSurface::new() is unsafe because it requires valid DMABuf file descriptors.
-/// // In practice, surfaces are created by the decoder (GStreamer/VA-API), not user code.
+/// // In practice, surfaces are created by the decoder (VA-API), not user code.
 /// // Here we demonstrate field access patterns:
 ///
 /// fn process_linux_frame(surface: &LinuxGpuSurface) {
@@ -495,7 +499,7 @@ pub struct DmaBufPlane {
 ///
 ///     if primary_fd >= 0 {
 ///         // Import DMABuf into wgpu via zero_copy::linux::import_dmabuf()
-///         // The _owner field (not directly accessible) keeps the GStreamer sample alive
+///         // The _owner field (not directly accessible) keeps the decoder's frame alive
 ///     }
 ///
 ///     // Iterate over all planes for multi-plane formats
@@ -519,7 +523,7 @@ pub struct DmaBufPlane {
 /// The [`LinuxGpuSurface::new()`] and [`LinuxGpuSurface::new_single_plane()`]
 /// constructors are unsafe because:
 /// - All file descriptors in `planes` must be valid DMABuf FDs
-/// - The `owner` must keep the underlying GStreamer sample alive for the surface's lifetime
+/// - The `owner` must keep the underlying decoder frame alive for the surface's lifetime
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct LinuxGpuSurface {
@@ -541,7 +545,7 @@ pub struct LinuxGpuSurface {
     /// CPU fallback frame data for when zero-copy import fails.
     /// Populated at decode time to ensure graceful degradation.
     pub cpu_fallback: Option<CpuFrame>,
-    /// Reference to keep the underlying GStreamer sample alive.
+    /// Reference to keep the underlying decoder frame alive.
     /// This ensures the DMABuf fds remain valid.
     _owner: Arc<dyn std::any::Any + Send + Sync>,
 }
@@ -552,7 +556,7 @@ impl LinuxGpuSurface {
     ///
     /// # Safety
     /// - All fds in `planes` must be valid DMABuf file descriptors
-    /// - `owner` must be the object that owns the DMABuf(s) (typically the GStreamer sample)
+    /// - `owner` must be the object that owns the DMABuf(s) (typically the decoder frame)
     /// - The owner must remain alive for the lifetime of this surface
     ///
     /// # Arguments
@@ -594,7 +598,7 @@ impl LinuxGpuSurface {
     ///
     /// # Safety
     /// - `fd` must be a valid DMABuf file descriptor
-    /// - `owner` must be the object that owns the DMABuf (typically the GStreamer sample)
+    /// - `owner` must be the object that owns the DMABuf (typically the decoder frame)
     /// - The owner must remain alive for the lifetime of this surface
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn new_single_plane(
@@ -631,6 +635,10 @@ impl LinuxGpuSurface {
     ///
     /// For single-plane formats, this is the only fd.
     /// For multi-plane formats, this is the fd for the Y/luma plane.
+    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
+
     pub fn primary_fd(&self) -> std::os::fd::RawFd {
         self.planes.first().map(|p| p.fd).unwrap_or(-1)
     }
@@ -662,7 +670,7 @@ impl LinuxGpuSurface {
 }
 
 // SAFETY: The DMABuf fd is safe to send/sync because:
-// - The underlying GStreamer sample is kept alive by Arc<dyn Any + Send + Sync>
+// - The underlying decoder frame is kept alive by Arc<dyn Any + Send + Sync>
 // - DMABuf fds are kernel handles that can be used from any thread
 #[cfg(target_os = "linux")]
 unsafe impl Send for LinuxGpuSurface {}
@@ -1123,7 +1131,7 @@ pub trait VideoDecoderBackend: Send {
 
     /// Returns true if this decoder handles audio playback internally.
     ///
-    /// Decoders like macOS VideoToolbox (AVPlayer), GStreamer, and Android ExoPlayer
+    /// Decoders like macOS VideoToolbox (AVPlayer) and Android ExoPlayer
     /// handle audio internally with proper A/V sync. For these decoders, no separate
     /// audio thread should be started.
     ///
@@ -1198,6 +1206,27 @@ pub trait VideoDecoderBackend: Send {
     }
 
     fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        None
+    }
+
+    fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        None
+    }
+
+    fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
+        match self.hw_accel_type() {
+            HwAccelType::None => crate::decode_path::DecodePathInfo::software(
+                crate::decode_path::DecodePathReason::Requested,
+            ),
+            other => crate::decode_path::DecodePathInfo::hardware(format!("{other:?}")),
+        }
+    }
+
+    fn take_audio_feed(&mut self) -> Option<crate::media_backend::AudioFeed> {
         None
     }
 
@@ -1306,6 +1335,22 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
         (**self).media_info()
+    }
+
+    fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
+        (**self).decode_path()
+    }
+
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        (**self).decode_path_handle()
+    }
+
+    fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        (**self).cancel_handle()
+    }
+
+    fn take_audio_feed(&mut self) -> Option<crate::media_backend::AudioFeed> {
+        (**self).take_audio_feed()
     }
 
     fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {

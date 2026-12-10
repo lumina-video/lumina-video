@@ -248,7 +248,7 @@ fn hls_variants_are_listed_selected_and_reset_at_the_same_position() {
     }
     let dir = common::scratch_dir("win-hls");
     if !common::build_hls(&dir) {
-        eprintln!("ffmpeg cannot build hls, skipping");
+        common::fixture_failed("ffmpeg cannot build hls");
         return;
     }
     let stop = Arc::new(AtomicBool::new(false));

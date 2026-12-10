@@ -1,0 +1,138 @@
+name: Package FFmpeg (LGPL)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: 'FFmpeg release to build'
+        required: false
+        default: '7.1.1'
+      ffmpeg_sha256:
+        description: 'SHA-256 of the source tarball, required when the version is not 7.1.1'
+        required: false
+        default: ''
+  push:
+    paths:
+      - 'scripts/build-ffmpeg.sh'
+      - 'scripts/build-ffmpeg-windows.sh'
+      - 'scripts/check-ffmpeg-license.sh'
+      - '.github/workflows/package-ffmpeg.yml'
+    branches:
+      - main
+  release:
+    types: [published]
+
+env:
+  FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '7.1.1' }}
+  FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}
+
+jobs:
+  guard:
+    name: No GPL FFmpeg in the repo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/check-no-gpl-ffmpeg.sh
+
+  linux:
+    name: FFmpeg for Linux x86_64
+    needs: guard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm pkg-config libgnutls28-dev libdav1d-dev libxml2-dev
+      - name: Build LGPL FFmpeg
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-linux-x86_64"
+      - name: Package
+        run: |
+          cp LICENSE-MIT LICENSE-APACHE ffmpeg-linux-x86_64/ 2>/dev/null || true
+          bash scripts/write-third-party-licenses.sh ffmpeg-linux-x86_64 ffmpeg-linux-x86_64 > ffmpeg-linux-x86_64/THIRD_PARTY_LICENSES
+          tar czf ffmpeg-lgpl-linux-x86_64.tar.gz ffmpeg-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lgpl-linux-x86_64
+          path: ffmpeg-lgpl-linux-x86_64.tar.gz
+
+  macos:
+    name: FFmpeg for macOS arm64
+    needs: guard
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: brew install nasm pkg-config dav1d libxml2
+      - name: Build LGPL FFmpeg
+        env:
+          FFMPEG_TARGET_OS: macos
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-macos-arm64"
+      - name: Package
+        run: |
+          bash scripts/write-third-party-licenses.sh ffmpeg-macos-arm64 ffmpeg-macos-arm64 > ffmpeg-macos-arm64/THIRD_PARTY_LICENSES
+          tar czf ffmpeg-lgpl-macos-arm64.tar.gz ffmpeg-macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lgpl-macos-arm64
+          path: ffmpeg-lgpl-macos-arm64.tar.gz
+
+  windows:
+    name: FFmpeg for Windows x86_64
+    needs: guard
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: >-
+            make diffutils pkgconf nasm yasm curl tar xz binutils git
+      - name: Put the MSVC tools on the MSYS2 path
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') {
+              if ($Matches[1] -in 'PATH','INCLUDE','LIB','LIBPATH') {
+                "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append
+              }
+            }
+          }
+          "MSYS2_PATH_TYPE=inherit" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Check cl is found from the MSYS2 shell
+        run: command -v cl
+      - name: Build LGPL FFmpeg
+        run: bash scripts/build-ffmpeg-windows.sh "$PWD/ffmpeg-windows-x86_64" "$PWD/windows-deps"
+      - name: Package
+        run: |
+          bash scripts/write-third-party-licenses.sh ffmpeg-windows-x86_64 ffmpeg-windows-x86_64 > ffmpeg-windows-x86_64/THIRD_PARTY_LICENSES
+          tar czf ffmpeg-lgpl-windows-x86_64.tar.gz ffmpeg-windows-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-lgpl-windows-x86_64
+          path: ffmpeg-lgpl-windows-x86_64.tar.gz
+
+  publish:
+    name: Attach to the release
+    if: github.event_name == 'release'
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ffmpeg-artifacts
+          merge-multiple: true
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" ffmpeg-artifacts/*.tar.gz --repo "${{ github.repository }}" --clobber

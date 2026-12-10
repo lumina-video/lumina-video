@@ -14,11 +14,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  FFMPEG_VERSION: "7.1.1"
 
 jobs:
   build-binary:
     name: Build Linux Binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -26,16 +27,21 @@ jobs:
 
       - name: Get version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            # Strip 'v' prefix from tag
-            VERSION="${{ github.event.release.tag_name }}"
-            VERSION="${VERSION#v}"
+          if [ "$EVENT_NAME" = "release" ]; then
+            VERSION="${TAG_NAME#v}"
           else
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building version: $VERSION"
+
+      - name: Guard against GPL FFmpeg options
+        run: bash scripts/check-no-gpl-ffmpeg.sh
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -47,63 +53,92 @@ jobs:
           sudo apt-get install -y \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-            libasound2-dev libavutil-dev libavformat-dev libavcodec-dev \
-            libavdevice-dev libavfilter-dev libswscale-dev libswresample-dev \
-            libclang-dev
+            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev libdav1d-dev libxml2-dev
+
+      - name: Build LGPL FFmpeg
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-prefix"
 
       - name: Build release binary
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/ffmpeg-prefix/lib/pkgconfig
+          LD_LIBRARY_PATH: ${{ github.workspace }}/ffmpeg-prefix/lib
         run: cargo build --release --locked --package lumina-video-demo
 
-      - name: Upload binary artifact
+      - name: Assemble the bundle
+        run: |
+          set -euo pipefail
+          BUNDLE=lumina-video-demo-linux-x86_64
+          mkdir -p "$BUNDLE/lib"
+          cp target/release/lumina-video-demo "$BUNDLE/"
+          cp -a ffmpeg-prefix/lib/*.so* "$BUNDLE/lib/"
+          cp ffmpeg-prefix/CONFIGURE_LINE.txt ffmpeg-prefix/SOURCE_URL.txt ffmpeg-prefix/FFMPEG_VERSION.txt "$BUNDLE/"
+          cp LICENSE-MIT LICENSE-APACHE "$BUNDLE/"
+          bash scripts/write-third-party-licenses.sh ffmpeg-prefix "$BUNDLE" > "$BUNDLE/THIRD_PARTY_LICENSES"
+          bash scripts/check-ffmpeg-license.sh ffmpeg-prefix
+          if env -u LD_LIBRARY_PATH ldd "$BUNDLE/lumina-video-demo" | grep -E 'libav|libsw' | grep -v "$PWD/$BUNDLE/lib/"; then
+            echo "an FFmpeg library resolves outside the bundle"
+            exit 1
+          fi
+          tar czf "$BUNDLE.tar.gz" "$BUNDLE"
+
+      - name: Upload bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: lumina-video-demo-linux-x86_64
-          path: target/release/lumina-video-demo
+          path: lumina-video-demo-linux-x86_64.tar.gz
 
   package-deb:
     name: Build .deb Package
     needs: build-binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download binary
+      - name: Download bundle
         uses: actions/download-artifact@v4
         with:
           name: lumina-video-demo-linux-x86_64
-          path: ./binary
+          path: ./bundle
 
       - name: Build .deb package
+        env:
+          VERSION: ${{ needs.build-binary.outputs.version }}
         run: |
-          VERSION="${{ needs.build-binary.outputs.version }}"
+          set -euo pipefail
+          tar xzf bundle/lumina-video-demo-linux-x86_64.tar.gz
+          SRC=lumina-video-demo-linux-x86_64
           PKG_NAME="lumina-video-demo"
           PKG_DIR="${PKG_NAME}_${VERSION}_amd64"
 
-          # Create package structure
-          mkdir -p "${PKG_DIR}/DEBIAN"
-          mkdir -p "${PKG_DIR}/usr/bin"
+          mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt/lumina-video-demo/lib" "${PKG_DIR}/usr/bin" "${PKG_DIR}/usr/share/doc/${PKG_NAME}"
+          cp "$SRC/lumina-video-demo" "${PKG_DIR}/opt/lumina-video-demo/"
+          cp -a "$SRC"/lib/*.so* "${PKG_DIR}/opt/lumina-video-demo/lib/"
+          cp "$SRC/THIRD_PARTY_LICENSES" "$SRC/COPYING.LGPLv2.1" "$SRC/CONFIGURE_LINE.txt" "$SRC/SOURCE_URL.txt" "$SRC/LICENSE-MIT" "$SRC/LICENSE-APACHE" "${PKG_DIR}/usr/share/doc/${PKG_NAME}/"
+          chmod 755 "${PKG_DIR}/opt/lumina-video-demo/lumina-video-demo"
+          ln -s /opt/lumina-video-demo/lumina-video-demo "${PKG_DIR}/usr/bin/lumina-video-demo"
 
-          # Install binary
-          cp binary/lumina-video-demo "${PKG_DIR}/usr/bin/"
-          chmod 755 "${PKG_DIR}/usr/bin/lumina-video-demo"
-
-          # Create control file using printf to avoid YAML parsing issues
           printf '%s\n' \
             "Package: lumina-video-demo" \
             "Version: ${VERSION}" \
             "Section: video" \
             "Priority: optional" \
             "Architecture: amd64" \
-            "Depends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-vaapi, libvulkan1" \
+            "Depends: libvulkan1, libasound2t64 | libasound2, libgnutls30t64 | libgnutls30, libdav1d7 | libdav1d6, libxml2" \
             "Maintainer: alltheseas <alltheseas@users.noreply.github.com>" \
             "Description: Hardware-accelerated video player demo for egui" \
-            " lumina-video-demo demonstrates the lumina-video video player library" \
-            " with zero-copy GPU rendering via VA-API and Vulkan." \
+            " lumina-video-demo demonstrates the lumina-video video player library." \
+            " It ships its own LGPL build of FFmpeg in /opt/lumina-video-demo/lib." \
             > "${PKG_DIR}/DEBIAN/control"
 
-          # Build package (produces ${PKG_DIR}.deb)
           dpkg-deb --build "${PKG_DIR}"
+
+      - name: Check the package ships the licence files
+        run: |
+          set -euo pipefail
+          dpkg-deb -c ./*.deb | grep -q THIRD_PARTY_LICENSES
+          dpkg-deb -c ./*.deb | grep -q COPYING.LGPLv2.1
+          dpkg-deb -c ./*.deb | grep -q CONFIGURE_LINE.txt
+          dpkg-deb -c ./*.deb | grep -q 'libavcodec'
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
@@ -127,20 +162,22 @@ jobs:
       - name: Install build tools
         run: dnf install -y rpm-build rpmdevtools
 
-      - name: Download binary
+      - name: Download bundle
         uses: actions/download-artifact@v4
         with:
           name: lumina-video-demo-linux-x86_64
-          path: ./binary
+          path: ./bundle
 
       - name: Build .rpm package
+        env:
+          VERSION: ${{ needs.build-binary.outputs.version }}
         run: |
-          VERSION="${{ needs.build-binary.outputs.version }}"
-
-          # Setup RPM build tree
+          set -euo pipefail
+          tar xzf bundle/lumina-video-demo-linux-x86_64.tar.gz
           rpmdev-setuptree
+          mkdir -p ~/rpmbuild/SOURCES
+          cp -a lumina-video-demo-linux-x86_64 ~/rpmbuild/SOURCES/bundle
 
-          # Create simplified spec for binary packaging using printf
           printf '%s\n' \
             "Name:           lumina-video-demo" \
             "Version:        %{_version}" \
@@ -148,34 +185,40 @@ jobs:
             "Summary:        Hardware-accelerated video player demo for egui" \
             "License:        MIT OR Apache-2.0" \
             "URL:            https://github.com/lumina-video/lumina-video" \
-            "" \
-            "Requires:       gstreamer1-plugins-base" \
-            "Requires:       gstreamer1-plugins-good" \
-            "Requires:       gstreamer1-plugins-bad-free" \
+            "AutoReqProv:    no" \
             "Requires:       vulkan-loader" \
-            "Requires:       gstreamer1-plugin-libav" \
-            "Requires:       gstreamer1-vaapi" \
+            "Requires:       alsa-lib" \
+            "Requires:       gnutls" \
+            "Requires:       libdav1d" \
+            "Requires:       libxml2" \
             "" \
             "%description" \
-            "lumina-video-demo demonstrates the lumina-video video player library" \
-            "with zero-copy GPU rendering via VA-API and Vulkan." \
+            "lumina-video-demo demonstrates the lumina-video video player library." \
+            "It ships its own LGPL build of FFmpeg in /opt/lumina-video-demo/lib." \
             "" \
             "%install" \
-            "install -D -m 755 %{_sourcedir}/lumina-video-demo %{buildroot}%{_bindir}/lumina-video-demo" \
+            "install -d %{buildroot}/opt/lumina-video-demo/lib %{buildroot}%{_bindir} %{buildroot}%{_docdir}/lumina-video-demo" \
+            "install -m 755 %{_sourcedir}/bundle/lumina-video-demo %{buildroot}/opt/lumina-video-demo/lumina-video-demo" \
+            "cp -a %{_sourcedir}/bundle/lib/. %{buildroot}/opt/lumina-video-demo/lib/" \
+            "ln -s /opt/lumina-video-demo/lumina-video-demo %{buildroot}%{_bindir}/lumina-video-demo" \
+            "install -m 644 %{_sourcedir}/bundle/THIRD_PARTY_LICENSES %{_sourcedir}/bundle/COPYING.LGPLv2.1 %{_sourcedir}/bundle/CONFIGURE_LINE.txt %{_sourcedir}/bundle/SOURCE_URL.txt %{_sourcedir}/bundle/LICENSE-MIT %{_sourcedir}/bundle/LICENSE-APACHE %{buildroot}%{_docdir}/lumina-video-demo/" \
             "" \
             "%files" \
+            "/opt/lumina-video-demo" \
             "%{_bindir}/lumina-video-demo" \
+            "%{_docdir}/lumina-video-demo" \
             > ~/rpmbuild/SPECS/lumina-video-demo.spec
 
-          # Copy binary to SOURCES
-          cp binary/lumina-video-demo ~/rpmbuild/SOURCES/
-          chmod 755 ~/rpmbuild/SOURCES/lumina-video-demo
-
-          # Build RPM
           rpmbuild -bb --define "_version ${VERSION}" ~/rpmbuild/SPECS/lumina-video-demo.spec
-
-          # Copy to workspace
           cp ~/rpmbuild/RPMS/x86_64/*.rpm ./
+
+      - name: Check the package ships the licence files
+        run: |
+          set -euo pipefail
+          rpm -qlp ./*.rpm | grep -q THIRD_PARTY_LICENSES
+          rpm -qlp ./*.rpm | grep -q COPYING.LGPLv2.1
+          rpm -qlp ./*.rpm | grep -q CONFIGURE_LINE.txt
+          rpm -qlp ./*.rpm | grep -q libavcodec
 
       - name: Upload .rpm artifact
         uses: actions/upload-artifact@v4
@@ -186,7 +229,7 @@ jobs:
   package-flatpak:
     name: Build Flatpak Bundle
     needs: build-binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -197,17 +240,15 @@ jobs:
           sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           sudo flatpak install -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
 
-      - name: Download binary
+      - name: Download bundle
         uses: actions/download-artifact@v4
         with:
           name: lumina-video-demo-linux-x86_64
-          path: ./binary
+          path: ./bundle
 
-      - name: Create simplified Flatpak manifest
+      - name: Create Flatpak manifest
         run: |
-          VERSION="${{ needs.build-binary.outputs.version }}"
-
-          # Create manifest using printf to avoid YAML parsing issues
+          tar xzf bundle/lumina-video-demo-linux-x86_64.tar.gz
           printf '%s\n' \
             "app-id: io.github.lumina_video.Demo" \
             "runtime: org.freedesktop.Platform" \
@@ -232,15 +273,18 @@ jobs:
             "    buildsystem: simple" \
             "    build-commands:" \
             "      - install -Dm755 lumina-video-demo /app/bin/lumina-video-demo" \
+            "      - install -d /app/bin/lib /app/share/doc/lumina-video-demo" \
+            "      - cp -a lib/. /app/bin/lib/" \
+            "      - install -m644 THIRD_PARTY_LICENSES COPYING.LGPLv2.1 CONFIGURE_LINE.txt SOURCE_URL.txt /app/share/doc/lumina-video-demo/" \
             "    sources:" \
-            "      - type: file" \
-            "        path: binary/lumina-video-demo" \
+            "      - type: dir" \
+            "        path: lumina-video-demo-linux-x86_64" \
             > flatpak-binary.yml
 
       - name: Build Flatpak
+        env:
+          VERSION: ${{ needs.build-binary.outputs.version }}
         run: |
-          VERSION="${{ needs.build-binary.outputs.version }}"
-          chmod +x binary/lumina-video-demo
           flatpak-builder --force-clean --repo=repo build-dir flatpak-binary.yml
           flatpak build-bundle repo "lumina-video-demo-${VERSION}.flatpak" io.github.lumina_video.Demo
 
@@ -258,13 +302,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Prepare PKGBUILD
+        env:
+          VERSION: ${{ needs.build-binary.outputs.version }}
         run: |
-          VERSION="${{ needs.build-binary.outputs.version }}"
-
-          # Update version in PKGBUILD
           sed -i "s/pkgver=.*/pkgver=${VERSION}/" packaging/aur/PKGBUILD
-
-          # Copy to output
           cp packaging/aur/PKGBUILD ./PKGBUILD
 
       - name: Upload PKGBUILD artifact
@@ -290,7 +331,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/lumina-video-demo-linux-x86_64/lumina-video-demo
+            artifacts/lumina-video-demo-linux-x86_64/lumina-video-demo-linux-x86_64.tar.gz
             artifacts/deb-package/*.deb
             artifacts/rpm-package/*.rpm
             artifacts/flatpak-package/*.flatpak

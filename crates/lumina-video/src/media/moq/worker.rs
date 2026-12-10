@@ -199,7 +199,7 @@ impl FrameDumpHook {
 
 /// Shared async worker for MoQ connection, catalog fetch, and frame receipt.
 ///
-/// All three platform decoders (macOS, Android, Linux/GStreamer) delegate to
+/// All three platform decoders (macOS, Android, FFmpeg on Linux and Windows) delegate to
 /// this function. The `label` parameter is used for tracing prefixes.
 /// Why the worker is re-subscribing to the video track.
 ///
@@ -253,7 +253,7 @@ struct CatalogResult {
 /// before they reach the channel, so the decoder gate starves and cannot clear.
 #[allow(clippy::too_many_arguments)]
 async fn resubscribe_video_track(
-    _shared: &Arc<MoqSharedState>,
+    shared: &Arc<MoqSharedState>,
     moq_broadcast: &moq_lite::BroadcastConsumer,
     video_track: &moq_lite::Track,
     max_latency: Duration,
@@ -317,6 +317,9 @@ async fn resubscribe_video_track(
         moq_broadcast.subscribe_track(video_track),
         max_latency,
     );
+    shared
+        .video_subscription_epoch
+        .fetch_add(1, Ordering::AcqRel);
 
     // Audio runs in its own dedicated task and is not re-subscribed here.
 

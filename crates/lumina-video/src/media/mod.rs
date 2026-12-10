@@ -13,7 +13,7 @@
 //! | Platform | Decoder | Hardware Acceleration |
 //! |----------|---------|----------------------|
 //! | macOS | AVFoundation | VideoToolbox |
-//! | Linux | GStreamer | VA-API, NVDEC |
+//! | Linux | FFmpeg | Software decode |
 //! | Windows | Media Foundation | DXVA2, D3D11VA |
 //! | Android | MediaCodec | Hardware codecs |
 //!
@@ -36,6 +36,7 @@
 // These re-exports preserve super:: paths for MoQ and other local consumers.
 
 pub use lumina_video_core::audio;
+pub use lumina_video_core::decode_path;
 pub use lumina_video_core::subtitles;
 pub use lumina_video_core::video;
 
@@ -60,15 +61,13 @@ pub use lumina_video_core::triple_buffer;
 // Platform-specific re-exports
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use lumina_video_core::audio_decoder;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub use lumina_video_core::macos_video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use lumina_video_core::video_decoder;
 
 #[cfg(target_os = "linux")]
 pub use lumina_video_core::linux_video;
-#[cfg(target_os = "linux")]
-pub use lumina_video_core::linux_video_gst;
 
 #[cfg(target_os = "android")]
 pub use lumina_video_core::android_video;
@@ -111,6 +110,14 @@ pub mod moq;
 pub(crate) mod moq_audio;
 #[cfg(all(not(target_arch = "wasm32"), feature = "moq"))]
 pub mod moq_decoder;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    not(target_os = "android"),
+    not(target_os = "ios"),
+    feature = "moq"
+))]
+pub(crate) mod moq_live_decode;
 #[cfg(all(not(target_arch = "wasm32"), feature = "moq"))]
 pub mod nostr_discovery;
 
@@ -140,13 +147,11 @@ pub use video_player::{VideoPlayer, VideoPlayerExt, VideoPlayerResponse};
 #[cfg(target_os = "android")]
 pub use android_video::{AndroidVideoDecoder, AndroidZeroCopySnapshot, ZeroCopyStatus};
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub use macos_video::{MacOSVideoDecoder, MacOSZeroCopyStatsSnapshot};
 
 #[cfg(target_os = "linux")]
-pub use linux_video::{LinuxZeroCopyMetricsSnapshot, ZeroCopyGStreamerDecoder};
-#[cfg(target_os = "linux")]
-pub use linux_video_gst::GStreamerDecoder;
+pub use linux_video::LinuxZeroCopyMetricsSnapshot;
 
 #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
 pub use windows_video::WindowsVideoDecoder;

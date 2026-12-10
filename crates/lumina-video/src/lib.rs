@@ -1,17 +1,18 @@
 //! lumina-video: Cross-platform video playback for egui with hardware acceleration
 //!
 //! This crate provides hardware-accelerated video playback for egui applications
-//! using **native platform media frameworks** - no FFmpeg required by default.
+//! using the **native platform media stack where there is one**, with FFmpeg as the
+//! demuxer, the audio decoder and the software video fallback. FFmpeg is on by
+//! default on Linux, macOS and Windows, so build machines need its development
+//! libraries (see CONTRIBUTING.md).
 //!
-//! # Native Platform Support
+//! # Platform Support
 //!
-//! Each platform uses its native media stack for optimal performance:
-//!
-//! | Platform | Native Framework | Hardware Acceleration |
-//! |----------|------------------|----------------------|
-//! | macOS | AVFoundation + VideoToolbox | Apple Silicon / Intel QuickSync |
-//! | Linux | GStreamer | VA-API, NVDEC (varies by GPU/drivers) |
-//! | Windows | Media Foundation | DXVA2, D3D11VA |
+//! | Platform | Video decode | Hardware Acceleration |
+//! |----------|--------------|----------------------|
+//! | macOS | FFmpeg demuxer, VideoToolbox through hwmedia when enabled | Apple Silicon / Intel QuickSync |
+//! | Linux | FFmpeg, hwmedia (VA-API, NVDEC) when enabled | VA-API, NVDEC |
+//! | Windows | Media Foundation, FFmpeg fallback | DXVA2, D3D11VA |
 //! | Android | MediaCodec | Device hardware codecs |
 //!
 //! # Example
@@ -31,15 +32,11 @@
 //!
 //! # Feature Flags
 //!
-//! Native decoders (recommended - one per platform):
+//! Decoders:
 //! - `macos-native-video`: AVFoundation + VideoToolbox on macOS
-//! - `linux-gstreamer-video`: GStreamer + VA-API on Linux
-//!   - Requires runtime packages: `gstreamer1.0-plugins-good`, `gstreamer1.0-libav`,
-//!     `gstreamer1.0-vaapi`, and platform-specific VA-API drivers
+//! - `ffmpeg` (on by default on Linux, macOS and Windows): demuxer, audio decoder and software video
 //! - `windows-native-video`: Media Foundation + DXVA2 on Windows
-//!
-//! Optional fallback:
-//! - `ffmpeg`: FFmpeg decoder (cross-platform fallback, requires FFmpeg installation)
+//! - `hwmedia`: hardware decode through hwmedia (VA-API, NVDEC, VideoToolbox, D3D11)
 
 #![deny(clippy::disallowed_methods)]
 
@@ -47,10 +44,6 @@ pub mod media;
 
 #[cfg(any(target_os = "android", test))]
 pub mod android_wgpu;
-
-// Vendored runtime support for Linux (bundles GStreamer libraries)
-#[cfg(all(target_os = "linux", feature = "vendored-runtime"))]
-pub use lumina_video_core::vendored_runtime;
 
 // Re-export main video types for convenience
 pub use media::{

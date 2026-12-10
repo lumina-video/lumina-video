@@ -2,7 +2,7 @@
   description = "lumina-video - Hardware-accelerated video player for egui with zero-copy GPU rendering";
 
   inputs = {
-    # NixOS 24.11 stable - has GStreamer 1.24 for zero-copy DMABuf support
+    # NixOS 24.11 stable
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-24.11";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
@@ -19,22 +19,23 @@
           inherit system overlays;
         };
 
-        # GStreamer packages for zero-copy video decoding
-        # VA-API support is critical for hardware acceleration
-        gstDeps = with pkgs.gst_all_1; [
-          gstreamer
-          gst-plugins-base
-          gst-plugins-good
-          gst-plugins-bad
-          gst-plugins-ugly
-          gst-libav
-          gst-vaapi  # VA-API for zero-copy hardware decoding
-        ];
+        # FFmpeg built without GPL or nonfree parts (LGPL 2.1 or later), shared
+        ffmpegLgpl = (pkgs.ffmpeg-headless.override {
+          withGPL = false;
+          withGPLv3 = false;
+          withVersion3 = false;
+          withUnfree = false;
+          withXml2 = true;
+          withSmallBuild = true;
+        });
+        mediaDeps = [ ffmpegLgpl ];
 
         # Build-time only dependencies
         buildDeps = with pkgs; [
           pkg-config
           cmake
+          clang
+          rustPlatform.bindgenHook
           vulkan-headers  # Build-time only (not needed at runtime)
           wayland-protocols  # Build-time only
         ];
@@ -58,7 +59,7 @@
           # VA-API drivers for hardware decoding
           intel-media-driver  # Intel iHD driver
           libva  # VA-API runtime
-        ] ++ gstDeps;
+        ] ++ mediaDeps;
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "rust-analyzer" ];
@@ -92,11 +93,8 @@
             # Build only the demo package
             cargoBuildFlags = [ "--package" "lumina-video-demo" ];
 
-            # Set up GStreamer plugin path for zero-copy
-            # Note: libva auto-detects the VA-API driver. No need to set LIBVA_DRIVER_NAME.
             postInstall = ''
               wrapProgram $out/bin/lumina-video-demo \
-                --prefix GST_PLUGIN_PATH : "${pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstDeps}" \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeDeps}"
             '';
 
@@ -119,8 +117,6 @@
             pkgs.vulkan-tools  # vulkaninfo
           ];
 
-          # Environment variables for GStreamer zero-copy
-          GST_PLUGIN_PATH = pkgs.lib.makeSearchPath "lib/gstreamer-1.0" gstDeps;
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeDeps;
 
           # Note: libva auto-detects the VA-API driver based on your GPU.

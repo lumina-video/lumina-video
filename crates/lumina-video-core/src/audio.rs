@@ -86,13 +86,15 @@ struct AudioHandleInner {
     /// Video stream start time (stored as us+1, 0 = not set).
     /// Set by video player after video decoder init.
     video_start_time_us_plus1: AtomicU64,
-    /// Direct position override in microseconds (for native platforms like macOS/GStreamer).
+    /// Direct position override in microseconds (for native platforms like macOS).
     /// When non-zero, position() returns this value instead of calculating from samples.
-    /// This allows native players (AVPlayer, GStreamer) to directly report their position.
+    /// This allows native players (AVPlayer, ExoPlayer) to directly report their position.
     native_position_us: AtomicU64,
     /// True when cpal callback detects sustained ring buffer underrun.
     /// Set by cpal callback (audio thread), read by FrameScheduler (UI thread).
     audio_stalled: AtomicBool,
+    speed_bits: AtomicU32,
+    media_elapsed_q16: AtomicU64,
 }
 
 impl AudioHandle {
@@ -112,6 +114,8 @@ impl AudioHandle {
                 video_start_time_us_plus1: AtomicU64::new(0),
                 native_position_us: AtomicU64::new(0),
                 audio_stalled: AtomicBool::new(false),
+                speed_bits: AtomicU32::new(1.0f32.to_bits()),
+                media_elapsed_q16: AtomicU64::new(0),
             }),
         }
     }
@@ -153,7 +157,7 @@ impl AudioHandle {
 
     /// Returns the current playback position.
     ///
-    /// For native platforms (macOS AVPlayer, GStreamer), uses directly set position.
+    /// For native platforms (macOS AVPlayer), uses directly set position.
     /// For FFmpeg+cpal path, computes as: base_pts + samples_played_duration.
     /// Returns Duration::ZERO if playback epoch hasn't started (video not ready)
     /// or if base PTS hasn't been set yet.
@@ -176,10 +180,37 @@ impl AudioHandle {
         }
 
         let base = Duration::from_micros(base_plus1 - 1);
-        base + self.samples_played_duration()
+        base + self.media_elapsed()
     }
 
-    /// Returns true if position is coming from native player (AVPlayer, GStreamer).
+    fn media_elapsed(&self) -> Duration {
+        let sample_rate = self.inner.sample_rate.load(Ordering::Relaxed) as u128;
+        let channels = self.inner.channels.load(Ordering::Relaxed) as u128;
+        if sample_rate == 0 || channels == 0 {
+            return Duration::ZERO;
+        }
+        let q16 = self.inner.media_elapsed_q16.load(Ordering::Relaxed) as u128;
+        let us = q16 * 1_000_000 / ((sample_rate * channels) << 16);
+        Duration::from_micros(us.min(u64::MAX as u128) as u64)
+    }
+
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.inner.speed_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        if crate::media_info::validate_speed(speed).is_ok() {
+            self.inner
+                .speed_bits
+                .store(speed.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn reset_speed_anchor(&self) {
+        self.inner.media_elapsed_q16.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns true if position is coming from native player (AVPlayer, ExoPlayer).
     ///
     /// Native players set position directly via set_native_position().
     /// FFmpeg audio calculates position from samples_played.
@@ -187,7 +218,7 @@ impl AudioHandle {
         self.inner.native_position_us.load(Ordering::Relaxed) > 0
     }
 
-    /// Sets the audio position directly (for native platforms like macOS/GStreamer).
+    /// Sets the audio position directly (for native platforms like macOS).
     ///
     /// Native video players handle audio internally, so we can't track samples played.
     /// Instead, the video player updates this position based on its internal clock.
@@ -344,6 +375,7 @@ impl AudioHandle {
 
         // Reset sample counter - only count samples from epoch start
         self.inner.samples_played.store(0, Ordering::Release);
+        self.reset_speed_anchor();
 
         let now_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -413,6 +445,10 @@ impl AudioHandle {
         self.inner
             .samples_played
             .fetch_add(samples, Ordering::Relaxed);
+        let speed_q16 = (self.speed().max(0.0) as f64 * 65536.0) as u64;
+        self.inner
+            .media_elapsed_q16
+            .fetch_add(samples.saturating_mul(speed_q16), Ordering::Relaxed);
     }
 
     /// Returns the total samples played since start/seek.
@@ -423,11 +459,14 @@ impl AudioHandle {
     /// Resets the samples-played counter (for seek/stop).
     pub fn reset_samples_played(&self) {
         self.inner.samples_played.store(0, Ordering::Relaxed);
+        self.reset_speed_anchor();
     }
 
-    /// Returns playback duration based on samples played (more accurate than wall-clock).
     pub fn samples_played_duration(&self) -> Duration {
-        let samples = self.inner.samples_played.load(Ordering::Relaxed);
+        self.samples_duration(self.inner.samples_played.load(Ordering::Relaxed))
+    }
+
+    fn samples_duration(&self, samples: u64) -> Duration {
         let sample_rate = self.inner.sample_rate.load(Ordering::Relaxed) as u64;
         let channels = self.inner.channels.load(Ordering::Relaxed) as u64;
 
@@ -521,7 +560,12 @@ impl std::fmt::Debug for AudioSamples {
 // cpal-based audio player (macOS, Linux, Android)
 // ============================================================================
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 mod cpal_impl {
     use super::*;
     use crate::audio_ring_buffer::{
@@ -763,108 +807,20 @@ mod cpal_impl {
     fn build_cpal_stream_typed<T>(
         device: &cpal::Device,
         config: &cpal::StreamConfig,
-        mut consumer: RingBufferConsumer,
+        consumer: RingBufferConsumer,
         handle: AudioHandle,
         playing: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, String>
     where
         T: SizedSample + FromSample<f32>,
     {
-        let mut pending: u64 = 0;
-        let output_channels = config.channels as usize;
-        let mut empty_callback_count: u32 = 0;
+        let mut pump = OutputPump::new(consumer, handle, config.channels as usize);
 
         let stream = device
             .build_output_stream(
                 config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                    if !playing.load(Ordering::Acquire) {
-                        let zero = T::from_sample(0.0f32);
-                        data.fill(zero);
-                        return;
-                    }
-
-                    // Gate on playback epoch: don't consume ring buffer samples
-                    // until video is ready. For MoQ live, audio starts before video
-                    // is ready; without this gate, cpal plays 2+ seconds of audio
-                    // before the video clock rebase, creating a permanent A/V offset.
-                    if handle.playback_epoch().is_none() {
-                        let zero = T::from_sample(0.0f32);
-                        data.fill(zero);
-                        return;
-                    }
-
-                    let vol = handle.effective_volume();
-                    let source_channels = handle.channels().clamp(1, 2) as usize;
-                    let zero = T::from_sample(0.0f32);
-                    let mut any_valid_in_callback = false;
-
-                    for frame in data.chunks_mut(output_channels) {
-                        let (left, right, valid) = if source_channels == 1 {
-                            match read_source_sample(&mut consumer, &handle, &mut pending) {
-                                Some(mono) => (mono, mono, true),
-                                None => (0.0, 0.0, false),
-                            }
-                        } else {
-                            let left = read_source_sample(&mut consumer, &handle, &mut pending);
-                            let right = read_source_sample(&mut consumer, &handle, &mut pending);
-                            match (left, right) {
-                                (Some(l), Some(r)) => (l, r, true),
-                                _ => (0.0, 0.0, false),
-                            }
-                        };
-
-                        if valid {
-                            any_valid_in_callback = true;
-                        }
-
-                        if !valid {
-                            for sample in frame.iter_mut() {
-                                *sample = zero;
-                            }
-                        } else if output_channels == 1 {
-                            // Stereo->mono downmix or mono passthrough.
-                            let mono = if source_channels == 1 {
-                                left
-                            } else {
-                                (left + right) * 0.5
-                            };
-                            if let Some(s) = frame.get_mut(0) {
-                                *s = T::from_sample(mono * vol);
-                            }
-                        } else {
-                            // Mono->stereo upmix or stereo passthrough.
-                            if let Some(s) = frame.get_mut(0) {
-                                *s = T::from_sample(left * vol);
-                            }
-                            if let Some(s) = frame.get_mut(1) {
-                                *s = T::from_sample(right * vol);
-                            }
-                        }
-
-                        if pending >= FLUSH_SAMPLES {
-                            handle.add_samples_played(pending);
-                            pending = 0;
-                        }
-                    }
-                    // Flush residual so position stays accurate across callbacks
-                    if pending > 0 {
-                        handle.add_samples_played(pending);
-                        pending = 0;
-                    }
-
-                    // Stall detection: track consecutive empty callbacks
-                    if !any_valid_in_callback {
-                        empty_callback_count = empty_callback_count.saturating_add(1);
-                        if empty_callback_count >= STALL_CALLBACK_THRESHOLD {
-                            handle.set_audio_stalled(true);
-                        }
-                    } else {
-                        if empty_callback_count >= STALL_CALLBACK_THRESHOLD {
-                            handle.set_audio_stalled(false);
-                        }
-                        empty_callback_count = 0;
-                    }
+                    pump.fill(data, playing.load(Ordering::Acquire));
                 },
                 |err| tracing::error!("cpal audio error: {err}"),
                 None,
@@ -875,24 +831,146 @@ mod cpal_impl {
         Ok(stream)
     }
 
-    #[inline]
-    fn read_source_sample(
-        consumer: &mut RingBufferConsumer,
-        handle: &AudioHandle,
-        pending: &mut u64,
-    ) -> Option<f32> {
-        match consumer.read_sample() {
-            ReadSample::Sample(s) => {
-                *pending += 1;
-                Some(s)
+    pub(crate) struct OutputPump {
+        consumer: RingBufferConsumer,
+        handle: AudioHandle,
+        pending: u64,
+        output_channels: usize,
+        empty_callback_count: u32,
+    }
+
+    impl OutputPump {
+        pub(crate) fn new(
+            consumer: RingBufferConsumer,
+            handle: AudioHandle,
+            output_channels: usize,
+        ) -> Self {
+            Self {
+                consumer,
+                handle,
+                pending: 0,
+                output_channels: output_channels.max(1),
+                empty_callback_count: 0,
             }
-            ReadSample::Flushed => {
-                // Discard stale pending (don't add to samples_played) and reset counter.
-                *pending = 0;
-                handle.reset_samples_played();
-                None
+        }
+
+        fn flush_pending(&mut self) {
+            if self.pending > 0 {
+                self.handle.add_samples_played(self.pending);
+                self.pending = 0;
             }
-            ReadSample::Empty => None,
+        }
+
+        fn apply_due_rate_changes(&mut self) {
+            while let Some(speed) = self.consumer.take_due_rate() {
+                self.flush_pending();
+                self.handle.set_speed(speed);
+            }
+        }
+
+        pub(crate) fn fill<T>(&mut self, data: &mut [T], playing: bool)
+        where
+            T: SizedSample + FromSample<f32>,
+        {
+            let zero = T::from_sample(0.0f32);
+            if !playing {
+                data.fill(zero);
+                return;
+            }
+
+            // Gate on playback epoch: don't consume ring buffer samples
+            // until video is ready. For MoQ live, audio starts before video
+            // is ready; without this gate, cpal plays 2+ seconds of audio
+            // before the video clock rebase, creating a permanent A/V offset.
+            if self.handle.playback_epoch().is_none() {
+                data.fill(zero);
+                return;
+            }
+
+            let vol = self.handle.effective_volume();
+            let source_channels = self.handle.channels().clamp(1, 2) as usize;
+            let output_channels = self.output_channels;
+            let mut any_valid_in_callback = false;
+
+            for frame in data.chunks_mut(output_channels) {
+                self.apply_due_rate_changes();
+                let (left, right, valid) = if source_channels == 1 {
+                    match self.read_source_sample() {
+                        Some(mono) => (mono, mono, true),
+                        None => (0.0, 0.0, false),
+                    }
+                } else {
+                    let left = self.read_source_sample();
+                    let right = left.and_then(|_| self.read_source_sample());
+                    match (left, right) {
+                        (Some(l), Some(r)) => (l, r, true),
+                        _ => (0.0, 0.0, false),
+                    }
+                };
+
+                if valid {
+                    any_valid_in_callback = true;
+                }
+
+                if !valid {
+                    for sample in frame.iter_mut() {
+                        *sample = zero;
+                    }
+                } else if output_channels == 1 {
+                    // Stereo->mono downmix or mono passthrough.
+                    let mono = if source_channels == 1 {
+                        left
+                    } else {
+                        (left + right) * 0.5
+                    };
+                    if let Some(s) = frame.get_mut(0) {
+                        *s = T::from_sample(mono * vol);
+                    }
+                } else {
+                    // Mono->stereo upmix or stereo passthrough.
+                    if let Some(s) = frame.get_mut(0) {
+                        *s = T::from_sample(left * vol);
+                    }
+                    if let Some(s) = frame.get_mut(1) {
+                        *s = T::from_sample(right * vol);
+                    }
+                }
+
+                if self.pending >= FLUSH_SAMPLES {
+                    self.flush_pending();
+                }
+            }
+            // Flush residual so position stays accurate across callbacks
+            self.flush_pending();
+
+            // Stall detection: track consecutive empty callbacks
+            if !any_valid_in_callback {
+                self.empty_callback_count = self.empty_callback_count.saturating_add(1);
+                if self.empty_callback_count >= STALL_CALLBACK_THRESHOLD {
+                    self.handle.set_audio_stalled(true);
+                }
+            } else {
+                if self.empty_callback_count >= STALL_CALLBACK_THRESHOLD {
+                    self.handle.set_audio_stalled(false);
+                }
+                self.empty_callback_count = 0;
+            }
+        }
+
+        #[inline]
+        fn read_source_sample(&mut self) -> Option<f32> {
+            match self.consumer.read_sample() {
+                ReadSample::Sample(s) => {
+                    self.pending += 1;
+                    Some(s)
+                }
+                ReadSample::Flushed => {
+                    self.pending = 0;
+                    self.handle.reset_samples_played();
+                    None
+                }
+                ReadSample::Empty => None,
+            }
         }
     }
 
@@ -919,7 +997,12 @@ mod cpal_impl {
 // Placeholder implementation (platforms without cpal support)
 // ============================================================================
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 mod placeholder_impl {
     use super::*;
 
@@ -955,15 +1038,136 @@ mod placeholder_impl {
 }
 
 // Re-export the appropriate implementation
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub use cpal_impl::AudioPlayer;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+#[cfg(all(
+    test,
+    feature = "ffmpeg",
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    )
+))]
+pub(crate) use cpal_impl::OutputPump;
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 pub use placeholder_impl::AudioPlayer;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_scales_the_audio_clock() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(11));
+        h.set_speed(2.0);
+        assert_eq!(h.speed(), 2.0);
+        assert_eq!(h.position(), Duration::from_secs(11));
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(13));
+        h.set_speed(f32::NAN);
+        h.set_speed(0.0);
+        h.set_speed(-1.0);
+        assert_eq!(h.speed(), 2.0);
+    }
+
+    #[test]
+    fn the_audio_clock_stays_continuous_when_speed_changes() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2 * 60);
+        assert_eq!(h.position(), Duration::from_secs(70));
+        h.set_speed(2.0);
+        assert_eq!(h.position(), Duration::from_secs(70));
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(72));
+        h.set_speed(1.0);
+        assert_eq!(h.position(), Duration::from_secs(72));
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(73));
+        h.set_speed(0.5);
+        assert_eq!(h.position(), Duration::from_secs(73));
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_millis(73_500));
+    }
+
+    #[test]
+    fn a_seek_at_double_speed_keeps_the_clock_at_double_speed() {
+        let h = AudioHandle::new();
+        h.set_speed(2.0);
+        h.reset_samples_played();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn starting_the_playback_epoch_drops_the_speed_history() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2 * 5);
+        h.set_speed(2.0);
+        h.start_playback_epoch();
+        h.set_audio_base_pts(Duration::from_secs(100));
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(102));
+    }
+
+    #[test]
+    fn speeds_outside_the_supported_range_are_ignored() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::ZERO);
+        h.enable_playback_epoch();
+        h.set_speed(f32::MAX);
+        h.set_speed(4.5);
+        h.set_speed(0.2);
+        assert_eq!(h.speed(), 1.0);
+        h.add_samples_played(48_000 * 2 * 2);
+        assert_eq!(h.position(), Duration::from_secs(2));
+        h.set_speed(4.0);
+        h.set_speed(0.25);
+        assert_eq!(h.speed(), 0.25);
+    }
+
+    #[test]
+    fn a_reset_during_a_speed_change_cannot_leave_a_stale_clock() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2 * 60);
+        h.set_speed(2.0);
+        h.reset_samples_played();
+        h.set_speed(1.0);
+        assert_eq!(h.position(), Duration::from_secs(10));
+        h.add_samples_played(48_000 * 2);
+        assert_eq!(h.position(), Duration::from_secs(11));
+    }
 
     #[test]
     fn test_audio_handle_volume() {

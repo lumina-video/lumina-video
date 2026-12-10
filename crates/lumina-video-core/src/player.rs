@@ -17,18 +17,58 @@ use parking_lot::Mutex;
 use poll_promise::Promise;
 
 use crate::audio::AudioHandle;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
-#[cfg(target_os = "linux")]
-use crate::linux_video::ZeroCopyGStreamerDecoder;
-#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[cfg(target_os = "ios")]
 use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioSelectionRoute {
+    AudioWorker,
+    Dropped,
+    VideoDecoder,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn audio_selection_route(
+    has_audio_worker: bool,
+    audio_available: bool,
+) -> AudioSelectionRoute {
+    match (has_audio_worker, audio_available) {
+        (true, true) => AudioSelectionRoute::AudioWorker,
+        (true, false) => AudioSelectionRoute::Dropped,
+        (false, _) => AudioSelectionRoute::VideoDecoder,
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
+    to.set_volume(from.volume());
+    to.set_muted(from.is_muted());
+}
+
+pub(crate) fn ffmpeg_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("ffmpeg"))
+}
+
 /// Returns true if the URL points to a container format supported by AVFoundation.
-#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[cfg(target_os = "ios")]
 fn is_avfoundation_supported_container(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or(url);
     let ext = path
@@ -65,6 +105,8 @@ fn is_avfoundation_supported_container(url: &str) -> bool {
 /// ```
 pub struct CorePlayer {
     media_info: Option<crate::media_info::MediaInfoHandle>,
+    decode_path: Option<crate::decode_path::DecodePathInfo>,
+    decode_path_handle: Option<crate::decode_path::DecodePathHandle>,
     speed: f32,
     /// Current playback state
     state: VideoState,
@@ -79,7 +121,10 @@ pub struct CorePlayer {
     /// Audio handle for volume/mute control
     audio_handle: AudioHandle,
     /// Audio decode/playback thread (macOS FFmpeg audio)
-    #[cfg(target_os = "macos")]
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     audio_thread: Option<AudioThread>,
     /// Whether the player has completed initialization
     initialized: bool,
@@ -87,6 +132,7 @@ pub struct CorePlayer {
     url: String,
     /// Background thread for async initialization
     init_thread: Option<std::thread::JoinHandle<()>>,
+    init_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Promise for async initialization result
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     /// Android player ID for multi-player frame isolation
@@ -108,17 +154,23 @@ impl CorePlayer {
         Self {
             state: VideoState::Loading,
             media_info: None,
+            decode_path: None,
+            decode_path_handle: None,
             speed: 1.0,
             metadata: None,
             frame_queue: Arc::new(FrameQueue::with_default_capacity()),
             decode_thread: None,
             scheduler,
             audio_handle,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             audio_thread: None,
             initialized: false,
             url: url.into(),
             init_thread: None,
+            init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -139,6 +191,8 @@ impl CorePlayer {
         let scheduler = FrameScheduler::with_audio_handle(audio_handle.clone());
         let metadata = decoder.metadata().clone();
         let media_info = decoder.media_info();
+        let decode_path = Some(decoder.decode_path());
+        let decode_path_handle = decoder.decode_path_handle();
         let frame_queue = Arc::new(FrameQueue::with_default_capacity());
 
         let decode_thread = DecodeThread::new(decoder, Arc::clone(&frame_queue));
@@ -146,17 +200,23 @@ impl CorePlayer {
         Self {
             state: VideoState::Ready,
             media_info,
+            decode_path,
+            decode_path_handle,
             speed: 1.0,
             metadata: Some(metadata),
             frame_queue,
             decode_thread: Some(decode_thread),
             scheduler,
             audio_handle,
-            #[cfg(target_os = "macos")]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             audio_thread: None,
             initialized: true,
             url: url.into(),
             init_thread: None,
+            init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -178,28 +238,12 @@ impl CorePlayer {
         }
 
         let url = self.url.clone();
+        let init_cancel = Arc::clone(&self.init_cancel);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = &init_cancel;
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
-        #[cfg(target_os = "macos")]
-        let macos_decoder_result: Option<Result<MacOSVideoDecoder, VideoError>> = {
-            if is_avfoundation_supported_container(&url) {
-                tracing::info!("Initializing macOS VideoToolbox decoder on main thread");
-                Some(MacOSVideoDecoder::new(&url))
-            } else {
-                tracing::info!(
-                    "Skipping macOS decoder for unsupported container, using FFmpeg: {}",
-                    url
-                );
-                None
-            }
-        };
-
-        // iOS: dispatch decoder creation to main queue for any-thread safety.
-        // run_on_main: if already on main thread, runs inline (no dispatch).
-        // Otherwise dispatches synchronously to main queue and waits.
-        // MacOSVideoDecoder::new() internally calls MainThreadMarker::new()
-        // which succeeds because run_on_main guarantees main-thread execution.
         #[cfg(target_os = "ios")]
         let ios_decoder_result: Option<Result<MacOSVideoDecoder, VideoError>> = {
             if is_avfoundation_supported_container(&url) {
@@ -213,34 +257,7 @@ impl CorePlayer {
             }
         };
 
-        #[cfg(target_os = "linux")]
-        let linux_metrics_holder = Arc::clone(&self.linux_zero_copy_metrics);
-
         let handle = std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                use crate::video_decoder::FfmpegDecoder;
-                match macos_decoder_result {
-                    Some(Ok(d)) => {
-                        tracing::info!("Using macOS VideoToolbox hardware decoder");
-                        Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
-                    }
-                    Some(Err(e)) => {
-                        tracing::warn!(
-                            "macOS VideoToolbox decoder failed, falling back to FFmpeg: {:?}",
-                            e
-                        );
-                        FfmpegDecoder::new(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
-                    }
-                    None => {
-                        tracing::info!("Using FFmpeg for unsupported container format");
-                        FfmpegDecoder::new(&url)
-                            .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
-                    }
-                }
-            };
-
             #[cfg(target_os = "ios")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 match ios_decoder_result {
@@ -264,22 +281,59 @@ impl CorePlayer {
                     .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
             };
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                match ZeroCopyGStreamerDecoder::new(&url) {
-                    Ok(decoder) => {
-                        *linux_metrics_holder.lock() = Some(Arc::clone(decoder.metrics()));
-                        Ok(Box::new(decoder) as Box<dyn VideoDecoderBackend + Send>)
-                    }
-                    Err(e) => Err(e),
+                match crate::media_backend::default_providers() {
+                    Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with_cancel(
+                        &url,
+                        Arc::new(providers),
+                        ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
+                        Arc::clone(&init_cancel),
+                    )
+                    .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
+                    None => Err(VideoError::DecoderInit(
+                        "no media backend is built, enable the ffmpeg feature".to_string(),
+                    )),
                 }
             };
 
-            #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+            #[cfg(target_os = "windows")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                use crate::windows_video::WindowsVideoDecoder;
-                WindowsVideoDecoder::open(&url)
-                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                let force_ffmpeg =
+                    ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref());
+                let ffmpeg =
+                    |reason: &str| -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
+                        tracing::info!("Using FFmpeg on Windows: {reason}");
+                        #[cfg(feature = "ffmpeg")]
+                        {
+                            crate::video_decoder::FfmpegDecoder::new(&url).map(|d| {
+                                Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
+                            })
+                        }
+                        #[cfg(not(feature = "ffmpeg"))]
+                        {
+                            Err(VideoError::DecoderInit(format!(
+                                "no FFmpeg backend built: {reason}"
+                            )))
+                        }
+                    };
+                #[cfg(feature = "windows-native-video")]
+                {
+                    use crate::windows_video::WindowsVideoDecoder;
+                    if force_ffmpeg {
+                        ffmpeg("requested by LUMINA_VIDEO_BACKEND")
+                    } else {
+                        match WindowsVideoDecoder::open(&url) {
+                            Ok(d) => Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>),
+                            Err(e) => ffmpeg(&format!("Media Foundation failed: {e}")),
+                        }
+                    }
+                }
+                #[cfg(not(feature = "windows-native-video"))]
+                {
+                    let _ = force_ffmpeg;
+                    ffmpeg("windows-native-video is not enabled")
+                }
             };
 
             #[cfg(not(any(
@@ -287,7 +341,7 @@ impl CorePlayer {
                 target_os = "ios",
                 target_os = "linux",
                 target_os = "macos",
-                all(target_os = "windows", feature = "windows-native-video"),
+                target_os = "windows",
             )))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 let _ = &url;
@@ -333,6 +387,8 @@ impl CorePlayer {
             Ok(decoder) => {
                 let metadata = decoder.metadata().clone();
                 self.media_info = decoder.media_info();
+                self.decode_path = Some(decoder.decode_path());
+                self.decode_path_handle = decoder.decode_path_handle();
                 self.metadata = Some(metadata.clone());
 
                 let uses_native_audio = decoder.handles_audio_internally();
@@ -355,7 +411,7 @@ impl CorePlayer {
 
                 let frame_queue = Arc::clone(&self.frame_queue);
 
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
                 let decode_thread = if uses_native_audio {
                     DecodeThread::with_audio_handle(
                         decoder,
@@ -366,15 +422,21 @@ impl CorePlayer {
                     DecodeThread::new(decoder, frame_queue)
                 };
 
-                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
                 let decode_thread = DecodeThread::new(decoder, frame_queue);
 
                 self.decode_thread = Some(decode_thread);
 
                 // Start FFmpeg audio thread on macOS if decoder doesn't handle audio
-                #[cfg(target_os = "macos")]
+                #[cfg(all(
+                    feature = "ffmpeg",
+                    any(target_os = "linux", target_os = "macos", target_os = "windows")
+                ))]
                 if !uses_native_audio {
-                    if let Some(audio_thread) = AudioThread::new(&self.url, metadata.start_time) {
+                    if let Some(audio_thread) =
+                        AudioThread::new(&self.url, metadata.start_time, self.media_info.clone())
+                    {
+                        transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();
                         self.scheduler.set_audio_handle(self.audio_handle.clone());
                         tracing::info!("FFmpeg audio playback initialized for {}", self.url);
@@ -429,7 +491,10 @@ impl CorePlayer {
             self.state = VideoState::Playing {
                 position: self.scheduler.position(),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
             }
@@ -438,6 +503,7 @@ impl CorePlayer {
 
     /// Starts playback with a specific mute state.
     pub fn play_with_muted(&mut self, muted: bool) {
+        self.audio_handle.set_muted(muted);
         if let Some(ref thread) = self.decode_thread {
             #[cfg(any(
                 target_os = "android",
@@ -452,7 +518,10 @@ impl CorePlayer {
             self.state = VideoState::Playing {
                 position: self.scheduler.position(),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
             }
@@ -467,7 +536,10 @@ impl CorePlayer {
             self.state = VideoState::Paused {
                 position: self.scheduler.position(),
             };
-            #[cfg(target_os = "macos")]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.pause();
             }
@@ -484,7 +556,10 @@ impl CorePlayer {
             thread.seek(position);
             self.scheduler.seek(position);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.seek(position);
             }
@@ -609,10 +684,22 @@ impl CorePlayer {
     /// Gets the next frame to display from the scheduler.
     ///
     /// Returns `None` if no frame is ready. Updates internal position tracking.
-    pub fn poll_frame(&mut self) -> Option<VideoFrame> {
+    pub fn poll_frame(&mut self) -> Option<Arc<VideoFrame>> {
         self.sync_speed();
         let frame = self.scheduler.get_next_frame(&self.frame_queue);
-        if let Some(ref f) = frame {
+        self.track_position(frame.as_deref());
+        frame
+    }
+
+    pub fn poll_new_frame(&mut self) -> Option<Arc<VideoFrame>> {
+        self.sync_speed();
+        let frame = self.scheduler.next_new_frame(&self.frame_queue);
+        self.track_position(frame.as_deref());
+        frame
+    }
+
+    fn track_position(&mut self, frame: Option<&VideoFrame>) {
+        if let Some(f) = frame {
             match self.state {
                 VideoState::Playing { .. } => {
                     self.state = VideoState::Playing { position: f.pts };
@@ -623,11 +710,9 @@ impl CorePlayer {
                 VideoState::Ready | VideoState::Buffering { .. } | VideoState::Loading => {
                     self.state = VideoState::Playing { position: f.pts };
                 }
-                // Don't override Ended/Error — frame may be stale or spurious
                 VideoState::Ended | VideoState::Error(_) => {}
             }
         }
-        frame
     }
 
     /// Peeks at the next frame without removing it from the queue.
@@ -754,6 +839,13 @@ impl CorePlayer {
         }
     }
 
+    pub fn decode_path(&self) -> Option<crate::decode_path::DecodePathInfo> {
+        match &self.decode_path_handle {
+            Some(handle) => Some(handle.get()),
+            None => self.decode_path.clone(),
+        }
+    }
+
     pub fn media_info(&self) -> crate::media_info::MediaInfo {
         self.media_info
             .as_ref()
@@ -766,6 +858,18 @@ impl CorePlayer {
     }
 
     pub fn select_audio_track(&mut self, index: u32) {
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        if let Some(ref audio_thread) = self.audio_thread {
+            if audio_selection_route(true, self.audio_handle.is_available())
+                == AudioSelectionRoute::AudioWorker
+            {
+                audio_thread.select_audio(index);
+            }
+            return;
+        }
         if let Some(ref thread) = self.decode_thread {
             thread.select_audio(index);
         }
@@ -789,6 +893,13 @@ impl CorePlayer {
         }
         if let Some(ref thread) = self.decode_thread {
             thread.set_speed(speed);
+        }
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        if let Some(ref audio_thread) = self.audio_thread {
+            audio_thread.set_speed(speed);
         }
     }
 
@@ -826,12 +937,17 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.stop();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.stop();
         }
         // Join init thread if still running to avoid leaking the handle
         if let Some(handle) = self.init_thread.take() {
+            self.init_cancel
+                .store(true, std::sync::atomic::Ordering::Release);
             let _ = handle.join();
         }
     }
@@ -958,6 +1074,76 @@ mod tests {
         player.sync_speed();
         assert_eq!(player.speed(), 1.0);
         assert_eq!(player.scheduler().rate(), 1.0);
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn an_unavailable_audio_worker_owns_the_selection_and_drops_it() {
+        assert_eq!(
+            audio_selection_route(true, true),
+            AudioSelectionRoute::AudioWorker
+        );
+        assert_eq!(
+            audio_selection_route(true, false),
+            AudioSelectionRoute::Dropped
+        );
+        assert_eq!(
+            audio_selection_route(false, false),
+            AudioSelectionRoute::VideoDecoder
+        );
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn gain_set_before_the_audio_worker_starts_carries_over() {
+        let before = AudioHandle::new();
+        before.set_volume(35);
+        before.set_muted(true);
+        let worker = AudioHandle::new();
+        transfer_gain(&before, &worker);
+        assert_eq!(worker.volume(), 35);
+        assert!(worker.is_muted());
+    }
+
+    #[test]
+    fn stopping_a_player_cancels_an_init_that_is_still_opening() {
+        let mut player = CorePlayer::new("fake://stalled");
+        let flag = Arc::clone(&player.init_cancel);
+        player.init_thread = Some(std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        let started = Instant::now();
+        player.stop();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(player.init_thread.is_none());
+    }
+
+    #[test]
+    fn the_ffmpeg_backend_request_turns_hardware_off() {
+        assert!(ffmpeg_requested(Some("ffmpeg")));
+        assert!(ffmpeg_requested(Some("FFmpeg")));
+        assert!(!ffmpeg_requested(Some("native")));
+        assert!(!ffmpeg_requested(None));
+    }
+
+    #[test]
+    fn play_with_muted_mutes_the_player_audio_handle() {
+        let mut player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(None, None)));
+        let audio = player.audio_handle().clone();
+        player.play_with_muted(true);
+        assert!(audio.is_muted());
+        assert_eq!(audio.effective_volume(), 0.0);
+        player.play_with_muted(false);
+        assert!(!audio.is_muted());
     }
 
     #[test]

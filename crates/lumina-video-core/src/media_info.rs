@@ -14,6 +14,7 @@ pub struct AudioTrack {
     pub sample_rate: Option<u32>,
     pub bitrate: Option<u32>,
     pub default: bool,
+    pub unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub struct MediaInfo {
     pub selected_audio: Option<u32>,
     pub selected_subtitle: Option<u32>,
     pub selected_variant: Option<u32>,
+    pub active_variant: Option<u32>,
     pub speed: f32,
 }
 

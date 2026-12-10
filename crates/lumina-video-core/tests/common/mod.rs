@@ -9,15 +9,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn build_hls(dir: &Path) -> bool {
+    build_hls_for(dir, 6)
+}
+
+pub fn build_hls_for(dir: &Path, seconds: u32) -> bool {
+    let video_source = format!("testsrc=s=640x360:r=25:d={seconds}");
+    let audio_source = format!("sine=frequency=440:sample_rate=48000:duration={seconds}");
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc=s=640x360:r=25:d=6"])
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=6",
-        ])
+        .args(["-f", "lavfi", "-i", &video_source])
+        .args(["-f", "lavfi", "-i", &audio_source])
         .args([
             "-filter_complex",
             "[0:v]split=2[a][b];[b]scale=320:180[small]",
@@ -48,6 +49,37 @@ pub fn build_hls(dir: &Path) -> bool {
 }
 
 pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
+    serve_with_rate(root, stop, Arc::new(AtomicUsize::new(0)))
+}
+
+pub fn serve_logged(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = serve_inner(
+        root,
+        stop,
+        Arc::new(AtomicUsize::new(0)),
+        Some(Arc::clone(&log)),
+    );
+    (port, log)
+}
+
+pub fn serve_with_rate(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    bytes_per_second: Arc<AtomicUsize>,
+) -> u16 {
+    serve_inner(root, stop, bytes_per_second, None)
+}
+
+fn serve_inner(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    bytes_per_second: Arc<AtomicUsize>,
+    log: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -58,6 +90,8 @@ pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                 continue;
             };
             let root = root.clone();
+            let rate = Arc::clone(&bytes_per_second);
+            let log = log.clone();
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 2048];
@@ -72,6 +106,11 @@ pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                     .next()
                     .unwrap_or("")
                     .to_string();
+                if let Some(log) = &log {
+                    if let Ok(mut entries) = log.lock() {
+                        entries.push(path.clone());
+                    }
+                }
                 match std::fs::read(root.join(&path)) {
                     Ok(body) => {
                         let ctype = if path.ends_with(".m3u8") {
@@ -84,7 +123,18 @@ pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
                             body.len()
                         );
                         let _ = stream.write_all(head.as_bytes());
-                        let _ = stream.write_all(&body);
+                        let limit = rate.load(Ordering::Relaxed);
+                        if limit == 0 || path.ends_with(".m3u8") {
+                            let _ = stream.write_all(&body);
+                        } else {
+                            let chunk = (limit / 20).max(1);
+                            for part in body.chunks(chunk) {
+                                if stream.write_all(part).is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
                     }
                     Err(_) => {
                         let _ = stream.write_all(
@@ -99,11 +149,44 @@ pub fn serve(root: PathBuf, stop: Arc<AtomicBool>) -> u16 {
 }
 
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
+    let missing = missing_fixture_encoder();
+    if let Some(encoder) = &missing {
+        assert!(
+            !fixtures_required(),
+            "LUMINA_REQUIRE_FIXTURES is set but the `ffmpeg` program on PATH has no `{encoder}` encoder (or there is no such program), so the fixture tests would be skipped. Put a full FFmpeg build with libx264 and aac first on PATH for the tests; it is used only to make fixtures and is never linked or shipped."
+        );
+    }
+    missing.is_none()
+}
+
+pub fn fixtures_required() -> bool {
+    std::env::var("LUMINA_REQUIRE_FIXTURES").is_ok_and(|v| v == "1")
+}
+
+pub fn fixture_failed(what: &str) {
+    assert!(
+        !fixtures_required(),
+        "LUMINA_REQUIRE_FIXTURES is set and {what}, so the test would pass without running"
+    );
+    eprintln!("{what}, skipping");
+}
+
+fn missing_fixture_encoder() -> Option<&'static str> {
+    let Ok(output) = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    else {
+        return Some("libx264");
+    };
+    if !output.status.success() {
+        return Some("libx264");
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    ["libx264", "aac"].into_iter().find(|encoder| {
+        !listing
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(*encoder))
+    })
 }
 
 pub fn scratch_dir(name: &str) -> PathBuf {

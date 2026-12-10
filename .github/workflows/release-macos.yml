@@ -56,12 +56,21 @@ jobs:
         with:
           key: macos-release-${{ matrix.arch }}
 
-      - name: Install FFmpeg via Homebrew
-        run: brew install ffmpeg
+      - name: Build LGPL FFmpeg
+        env:
+          FFMPEG_TARGET_OS: macos
+        run: |
+          brew install nasm pkg-config dav1d libxml2
+          sudo mkdir -p /usr/local/lumina-ffmpeg
+          sudo chown "$(id -u)" /usr/local/lumina-ffmpeg
+          bash scripts/build-ffmpeg.sh /usr/local/lumina-ffmpeg
+          bash scripts/check-ffmpeg-license.sh /usr/local/lumina-ffmpeg
 
       - name: Build release binary
         env:
           SDKROOT: /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
+          PKG_CONFIG_PATH: /usr/local/lumina-ffmpeg/lib/pkgconfig
+          DYLD_LIBRARY_PATH: /usr/local/lumina-ffmpeg/lib
         run: cargo build --release --locked --package lumina-video-demo --target ${{ matrix.target }}
 
       - name: Create .app bundle
@@ -118,6 +127,11 @@ jobs:
               install_name_tool -change "$dep" "@executable_path/../Frameworks/$DEP_NAME" "$fw"
             done
           done
+
+          # Licence texts and the FFmpeg build line travel with the app
+          cp LICENSE-MIT LICENSE-APACHE "${APP_DIR}/Contents/Resources/"
+          cp /usr/local/lumina-ffmpeg/CONFIGURE_LINE.txt /usr/local/lumina-ffmpeg/SOURCE_URL.txt "${APP_DIR}/Contents/Resources/"
+          bash scripts/write-third-party-licenses.sh /usr/local/lumina-ffmpeg "${APP_DIR}/Contents/Resources" > "${APP_DIR}/Contents/Resources/THIRD_PARTY_LICENSES"
 
           # Create Info.plist
           cat > "${APP_DIR}/Contents/Info.plist" <<PLIST

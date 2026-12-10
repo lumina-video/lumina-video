@@ -1,0 +1,16 @@
+backend round load1 metrics
+native 1 3.39 first_frame_ms=257.6 init_ms=36.2 cpu_s_per_s=0.9967 peak_rss_mb=1379.5 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 1 4.29 first_frame_ms=21.2 init_ms=8.8 cpu_s_per_s=0.4213 peak_rss_mb=137.8 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.01
+native 1 4.27 first_frame_ms=262.0 init_ms=30.1 cpu_s_per_s=0.9979 peak_rss_mb=1383.3 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 2 3.79 first_frame_ms=19.5 init_ms=10.5 cpu_s_per_s=0.4277 peak_rss_mb=144.1 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+native 2 3.73 first_frame_ms=246.1 init_ms=29.3 cpu_s_per_s=0.9984 peak_rss_mb=1384.6 frames=351 pts_span_s=11.67 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 2 3.21 first_frame_ms=20.4 init_ms=9.1 cpu_s_per_s=0.4280 peak_rss_mb=141.2 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+native 3 2.87 first_frame_ms=261.9 init_ms=29.7 cpu_s_per_s=0.9946 peak_rss_mb=1316.2 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 3 2.53 first_frame_ms=36.0 init_ms=23.6 cpu_s_per_s=0.4288 peak_rss_mb=147.0 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.01
+native 3 2.22 first_frame_ms=260.0 init_ms=28.1 cpu_s_per_s=0.9977 peak_rss_mb=1382.1 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 4 2.17 first_frame_ms=23.9 init_ms=11.4 cpu_s_per_s=0.4276 peak_rss_mb=140.2 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+native 4 1.98 first_frame_ms=256.2 init_ms=32.7 cpu_s_per_s=0.9984 peak_rss_mb=1154.5 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 4 2.05 first_frame_ms=20.2 init_ms=9.2 cpu_s_per_s=0.4228 peak_rss_mb=138.0 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+native 5 1.96 first_frame_ms=263.4 init_ms=31.5 cpu_s_per_s=0.9973 peak_rss_mb=1378.2 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00
+ffmpeg 5 2.17 first_frame_ms=20.8 init_ms=9.1 cpu_s_per_s=0.4271 peak_rss_mb=138.9 frames=370 pts_span_s=12.30 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.01
+native 5 1.91 first_frame_ms=264.2 init_ms=29.9 cpu_s_per_s=0.9974 peak_rss_mb=1380.5 frames=350 pts_span_s=11.63 dropped=0 max_pts_gap_ms=33.3 fps=30.00 wall_s=12.00

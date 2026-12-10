@@ -23,7 +23,7 @@ pub struct LuminaPlayer {
 /// Immutable after creation -- no synchronization needed.
 /// Caller must free via `lumina_frame_release()`.
 pub struct LuminaFrame {
-    pub(crate) frame: VideoFrame,
+    pub(crate) frame: Arc<VideoFrame>,
 }
 
 impl LuminaPlayer {

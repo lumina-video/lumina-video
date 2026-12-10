@@ -79,6 +79,21 @@ struct RingBufferShared {
     alive: AtomicBool,
     /// Flush generation counter — incremented by producer on seek/flush.
     flush_generation: AtomicU64,
+    flush_pos: AtomicUsize,
+    rate_changes: [AtomicU64; RATE_QUEUE_LEN],
+    rate_head: AtomicUsize,
+    rate_tail: AtomicUsize,
+}
+
+const RATE_QUEUE_LEN: usize = 16;
+
+fn pack_rate_change(position: usize, speed: f32) -> u64 {
+    ((position as u32 as u64) << 32) | speed.to_bits() as u64
+}
+
+fn rate_change_is_due(entry: u64, read_pos: usize) -> bool {
+    let position = (entry >> 32) as u32;
+    (read_pos as u32).wrapping_sub(position) as i32 >= 0
 }
 
 /// Result of reading a sample from the ring buffer consumer.
@@ -154,6 +169,10 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
         underrun_count: AtomicU64::new(0),
         alive: AtomicBool::new(true),
         flush_generation: AtomicU64::new(0),
+        flush_pos: AtomicUsize::new(0),
+        rate_changes: std::array::from_fn(|_| AtomicU64::new(0)),
+        rate_head: AtomicUsize::new(0),
+        rate_tail: AtomicUsize::new(0),
     });
 
     (
@@ -175,8 +194,25 @@ impl RingBufferProducer {
     pub fn request_flush(&self) {
         let s = &self.shared;
         s.prefilled.store(false, Ordering::Relaxed);
+        s.flush_pos
+            .store(s.write_pos.load(Ordering::Relaxed), Ordering::Relaxed);
         // Generation increment is the Release point — consumer's Acquire sees prefilled=false
         s.flush_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn queue_rate(&self, speed: f32) -> bool {
+        let s = &self.shared;
+        let tail = s.rate_tail.load(Ordering::Relaxed);
+        let head = s.rate_head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= RATE_QUEUE_LEN {
+            return false;
+        }
+        let position = s.write_pos.load(Ordering::Relaxed);
+        if let Some(slot) = s.rate_changes.get(tail % RATE_QUEUE_LEN) {
+            slot.store(pack_rate_change(position, speed), Ordering::Relaxed);
+        }
+        s.rate_tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
     }
 
     /// Writes samples into the ring buffer.
@@ -288,9 +324,11 @@ impl RingBufferConsumer {
         let gen = s.flush_generation.load(Ordering::Acquire);
         if gen != self.consumer_generation {
             self.consumer_generation = gen;
-            // Snap read_pos to write_pos (discard all buffered data)
-            let wp = s.write_pos.load(Ordering::Acquire);
-            s.read_pos.store(wp, Ordering::Release);
+            let cutoff = s.flush_pos.load(Ordering::Relaxed);
+            let rp = s.read_pos.load(Ordering::Relaxed);
+            if (cutoff.wrapping_sub(rp) as isize) > 0 {
+                s.read_pos.store(cutoff, Ordering::Release);
+            }
             return ReadSample::Flushed;
         }
 
@@ -324,6 +362,24 @@ impl RingBufferConsumer {
         s.total_read.fetch_add(1, Ordering::Relaxed);
 
         ReadSample::Sample(sample)
+    }
+
+    pub fn take_due_rate(&mut self) -> Option<f32> {
+        let s = &self.shared;
+        let head = s.rate_head.load(Ordering::Relaxed);
+        let tail = s.rate_tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let entry = s
+            .rate_changes
+            .get(head % RATE_QUEUE_LEN)?
+            .load(Ordering::Relaxed);
+        if !rate_change_is_due(entry, s.read_pos.load(Ordering::Relaxed)) {
+            return None;
+        }
+        s.rate_head.store(head.wrapping_add(1), Ordering::Release);
+        Some(f32::from_bits(entry as u32))
     }
 
     /// Returns current metrics for observability.
@@ -629,6 +685,48 @@ mod tests {
         // Write enough to reach prefill
         producer.write(&[103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 109.0]);
         assert_eq!(consumer.read_sample(), ReadSample::Sample(100.0));
+    }
+
+    #[test]
+    fn a_flush_keeps_samples_written_after_the_request() {
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1024,
+            prefill_samples: 2,
+        });
+        producer.write(&[1.0, 2.0, 3.0, 4.0]);
+        producer.request_flush();
+        producer.write(&[10.0, 11.0, 12.0, 13.0]);
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        assert_eq!(consumer.read_sample(), ReadSample::Sample(10.0));
+        assert_eq!(consumer.read_sample(), ReadSample::Sample(11.0));
+    }
+
+    #[test]
+    fn a_rate_change_is_due_only_when_the_reader_reaches_its_position() {
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1024,
+            prefill_samples: 2,
+        });
+        producer.write(&[0.0; 6]);
+        assert!(producer.queue_rate(2.0));
+        producer.write(&[0.0; 6]);
+        assert_eq!(consumer.take_due_rate(), None);
+        for _ in 0..5 {
+            consumer.read_sample();
+        }
+        assert_eq!(consumer.take_due_rate(), None);
+        consumer.read_sample();
+        assert_eq!(consumer.take_due_rate(), Some(2.0));
+        assert_eq!(consumer.take_due_rate(), None);
+    }
+
+    #[test]
+    fn the_rate_queue_refuses_changes_when_full() {
+        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig::default());
+        for _ in 0..RATE_QUEUE_LEN {
+            assert!(producer.queue_rate(1.5));
+        }
+        assert!(!producer.queue_rate(1.5));
     }
 
     #[test]

@@ -12,7 +12,10 @@ use std::time::Duration;
 use parking_lot::{Condvar, Mutex};
 
 use crate::audio::AudioHandle;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 use crate::audio_decoder::AudioDecoder;
 use crate::sync_metrics::{StallType, SyncMetrics};
 use crate::video::{VideoDecoderBackend, VideoFrame};
@@ -290,6 +293,7 @@ pub struct DecodeThread {
     /// Shared buffering percentage (0-100, updated by decode thread)
     buffering_percent: Arc<std::sync::atomic::AtomicI32>,
     accepted_speed: Arc<AtomicU32>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl DecodeThread {
@@ -332,6 +336,7 @@ impl DecodeThread {
         let audio = audio_handle.clone();
         let accepted_speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let speed_ack = Arc::clone(&accepted_speed);
+        let cancel = decoder.cancel_handle();
 
         let handle = thread::spawn(move || {
             decode_loop(
@@ -349,6 +354,7 @@ impl DecodeThread {
             frame_rate,
             buffering_percent,
             accepted_speed,
+            cancel,
         }
     }
 
@@ -380,6 +386,9 @@ impl DecodeThread {
         // Stop the frame queue first to wake any blocked producers
         self.frame_queue.stop();
         self.stop_flag.store(true, Ordering::Release);
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
         let _ = self.command_tx.send(DecodeCommand::Stop);
     }
 
@@ -774,7 +783,10 @@ fn decode_loop<D: VideoDecoderBackend>(
 
 /// An audio decode thread that decodes audio and sends samples to a channel.
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub struct AudioThread {
     /// Handle to the audio thread
     handle: Option<JoinHandle<()>>,
@@ -786,14 +798,21 @@ pub struct AudioThread {
     audio_handle: crate::audio::AudioHandle,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 impl AudioThread {
     /// Creates and starts a new audio decode thread.
     ///
     /// # Arguments
     /// * `url` - The video URL or file path
     /// * `video_start_time` - The video stream's start time (for PTS offset calculation)
-    pub fn new(url: &str, video_start_time: Option<Duration>) -> Option<Self> {
+    pub fn new(
+        url: &str,
+        video_start_time: Option<Duration>,
+        media: Option<crate::media_info::MediaInfoHandle>,
+    ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_handle = crate::audio::AudioHandle::new();
@@ -807,7 +826,7 @@ impl AudioThread {
         let url_owned = url.to_string();
 
         let handle = thread::spawn(move || {
-            audio_thread_main(url_owned, handle_clone, command_rx, stop);
+            audio_thread_main(url_owned, handle_clone, command_rx, stop, media);
         });
 
         Some(Self {
@@ -838,6 +857,14 @@ impl AudioThread {
         let _ = self.command_tx.send(DecodeCommand::Seek(position));
     }
 
+    pub fn select_audio(&self, index: u32) {
+        let _ = self.command_tx.send(DecodeCommand::SelectAudio(index));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
+    }
+
     /// Stops the audio thread.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -845,7 +872,10 @@ impl AudioThread {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 impl Drop for AudioThread {
     fn drop(&mut self) {
         self.stop();
@@ -856,14 +886,169 @@ impl Drop for AudioThread {
 }
 
 /// Processes a single audio command. Returns the result to apply.
-#[cfg(target_os = "macos")]
-fn process_audio_command(
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+struct AudioCommandContext<'a> {
+    base_rate: u32,
+    media: &'a Option<crate::media_info::MediaInfoHandle>,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+trait AudioSource {
+    fn seek(&mut self, position: Duration) -> Result<(), String>;
+    fn select_track(&mut self, track: u32) -> Result<(), String>;
+    fn set_output_rate(&mut self, sample_rate: u32);
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+impl AudioSource for AudioDecoder {
+    fn seek(&mut self, position: Duration) -> Result<(), String> {
+        AudioDecoder::seek(self, position).map_err(|e| e.to_string())
+    }
+
+    fn select_track(&mut self, track: u32) -> Result<(), String> {
+        AudioDecoder::select_track(self, track).map_err(|e| e.to_string())
+    }
+
+    fn set_output_rate(&mut self, sample_rate: u32) {
+        AudioDecoder::set_output_rate(self, sample_rate)
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+trait AudioTransport {
+    fn play(&mut self);
+    fn pause(&mut self);
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+impl AudioTransport for crate::audio::AudioPlayer {
+    fn play(&mut self) {
+        crate::audio::AudioPlayer::play(self)
+    }
+
+    fn pause(&mut self) {
+        crate::audio::AudioPlayer::pause(self)
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+struct AudioWorkerState {
+    first_samples: bool,
+    resume_at: Option<Duration>,
+    playing: bool,
+    transport_playing: bool,
+    seeking: bool,
+    empty_decode_count: u32,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+impl AudioWorkerState {
+    fn new() -> Self {
+        Self {
+            first_samples: true,
+            resume_at: None,
+            playing: false,
+            transport_playing: false,
+            seeking: false,
+            empty_decode_count: 0,
+        }
+    }
+
+    fn on_empty_decode(&mut self, terminal: bool) {
+        self.empty_decode_count += 1;
+        let max_empty = if self.seeking {
+            MAX_EMPTY_DECODES_SEEKING
+        } else {
+            MAX_EMPTY_DECODES_NORMAL
+        };
+        if terminal || (!self.seeking && self.empty_decode_count >= max_empty) {
+            self.playing = false;
+            self.seeking = false;
+        } else if self.empty_decode_count == max_empty {
+            tracing::warn!(
+                "Audio: still no frames after {} empty decodes during seek",
+                self.empty_decode_count
+            );
+        }
+    }
+
+    fn apply(&mut self, result: CommandResult) -> bool {
+        match result {
+            CommandResult::Stop => return true,
+            CommandResult::Continue(Some(playing)) => {
+                self.playing = playing;
+                self.transport_playing = playing;
+            }
+            CommandResult::Continue(None) => {}
+            CommandResult::Seeking => {
+                self.playing = self.transport_playing;
+                self.seeking = true;
+                self.empty_decode_count = 0;
+            }
+        }
+        false
+    }
+
+    fn position(&mut self, handle: &crate::audio::AudioHandle) -> Duration {
+        let clock_valid = !self.first_samples
+            && handle.playback_epoch().is_some()
+            && handle.audio_base_pts().is_some();
+        if clock_valid {
+            self.resume_at = None;
+            handle.position_for_sync()
+        } else {
+            self.resume_at.unwrap_or(Duration::ZERO)
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn process_audio_command<P: AudioTransport, D: AudioSource>(
     cmd: DecodeCommand,
-    player: &mut crate::audio::AudioPlayer,
-    decoder: &mut AudioDecoder,
+    player: &mut P,
+    decoder: &mut D,
     producer: &crate::audio_ring_buffer::RingBufferProducer,
-    first_samples: &mut bool,
+    state: &mut AudioWorkerState,
+    handle: &crate::audio::AudioHandle,
+    context: &AudioCommandContext<'_>,
 ) -> CommandResult {
+    let base_rate = &context.base_rate;
+    let media = context.media;
     match cmd {
         DecodeCommand::Stop => CommandResult::Stop,
         DecodeCommand::Play => {
@@ -876,7 +1061,8 @@ fn process_audio_command(
         }
         DecodeCommand::Seek(position) => {
             producer.request_flush();
-            *first_samples = true; // Next decoded frame reseeds base PTS
+            state.first_samples = true;
+            state.resume_at = Some(position);
             if let Err(e) = decoder.seek(position) {
                 tracing::error!("Audio seek failed: {}", e);
             }
@@ -885,20 +1071,77 @@ fn process_audio_command(
         // SetMuted and SetVolume are handled by the video decoder thread
         DecodeCommand::SetMuted(_)
         | DecodeCommand::SetVolume(_)
-        | DecodeCommand::SelectAudio(_)
         | DecodeCommand::SelectSubtitle(_)
-        | DecodeCommand::SelectVariant(_)
-        | DecodeCommand::SetSpeed(_) => CommandResult::Continue(None),
+        | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
+        DecodeCommand::SelectAudio(track) => {
+            let resume = state.position(handle);
+            let selected = decoder.select_track(track);
+            if let Err(e) = &selected {
+                tracing::warn!("Audio track selection failed: {e}");
+            }
+            if !publish_accepted_audio_track(selected.is_ok(), media, track) {
+                return CommandResult::Continue(None);
+            }
+            producer.request_flush();
+            state.first_samples = true;
+            state.resume_at = Some(resume);
+            if let Err(e) = decoder.seek(resume) {
+                tracing::debug!("Audio reseek after track change: {e}");
+            }
+            CommandResult::Seeking
+        }
+        DecodeCommand::SetSpeed(speed) => {
+            let rate = (*base_rate as f32 / speed).round().max(1.0) as u32;
+            decoder.set_output_rate(rate);
+            if !producer.queue_rate(speed) {
+                handle.set_speed(speed);
+            }
+            CommandResult::Continue(None)
+        }
     }
 }
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn publish_accepted_audio_track(
+    accepted: bool,
+    media: &Option<crate::media_info::MediaInfoHandle>,
+    track: u32,
+) -> bool {
+    if accepted {
+        if let Some(media) = media {
+            media.update(|m| m.selected_audio = Some(track));
+        }
+    }
+    accepted
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn reseed_audio_clock(
+    handle: &crate::audio::AudioHandle,
+    device_rate: u32,
+    samples: &crate::audio::AudioSamples,
+) {
+    handle.set_audio_format(device_rate, samples.channels as u32);
+    handle.set_audio_base_pts(samples.pts);
+}
+
 /// The main audio thread function - creates player and runs decode loop.
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,
     command_rx: crossbeam_channel::Receiver<DecodeCommand>,
     stop_flag: Arc<AtomicBool>,
+    media: Option<crate::media_info::MediaInfoHandle>,
 ) {
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
@@ -924,7 +1167,11 @@ fn audio_thread_main(
                 return;
             }
         };
-    let mut decoder = match AudioDecoder::new(&url, device_sample_rate) {
+    let mut decoder = match AudioDecoder::new_on_video_timeline_cancellable(
+        &url,
+        device_sample_rate,
+        Arc::clone(&stop_flag),
+    ) {
         Ok(d) => d,
         Err(e) => {
             tracing::error!("Failed to create audio decoder: {}", e);
@@ -937,12 +1184,7 @@ fn audio_thread_main(
     // (video start time was set by video_player before audio thread started)
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
-    let mut playing = false;
-    let mut seeking = false; // True while seeking - tolerate empty decodes
-    let mut empty_decode_count = 0;
-    let mut first_samples = true;
-    const MAX_EMPTY_DECODES_SEEKING: u32 = 100; // Allow ~1s of empty decodes during seek
-    const MAX_EMPTY_DECODES_NORMAL: u32 = 10; // Only ~100ms for normal EOF detection
+    let mut state = AudioWorkerState::new();
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -951,46 +1193,43 @@ fn audio_thread_main(
 
         // Process commands (non-blocking)
         while let Ok(cmd) = command_rx.try_recv() {
-            match process_audio_command(
+            let result = process_audio_command(
                 cmd,
                 &mut player,
                 &mut decoder,
                 &producer,
-                &mut first_samples,
-            ) {
-                CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
-                CommandResult::Continue(None) => {}
-                CommandResult::Seeking => {
-                    // Seek keeps playing but enters seeking state
-                    seeking = true;
-                    empty_decode_count = 0;
-                    tracing::debug!("Audio: entering seeking state");
-                }
+                &mut state,
+                &handle,
+                &AudioCommandContext {
+                    base_rate: device_sample_rate,
+                    media: &media,
+                },
+            );
+            if state.apply(result) {
+                return;
             }
         }
 
         // When paused, wait for commands
-        if !playing {
+        if !state.playing {
             let cmd = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
                 Err(_) => continue,
             };
-            match process_audio_command(
+            let result = process_audio_command(
                 cmd,
                 &mut player,
                 &mut decoder,
                 &producer,
-                &mut first_samples,
-            ) {
-                CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
-                CommandResult::Continue(None) => {}
-                CommandResult::Seeking => {
-                    seeking = true;
-                    empty_decode_count = 0;
-                    tracing::debug!("Audio: entering seeking state (from paused)");
-                }
+                &mut state,
+                &handle,
+                &AudioCommandContext {
+                    base_rate: device_sample_rate,
+                    media: &media,
+                },
+            );
+            if state.apply(result) {
+                return;
             }
             continue;
         }
@@ -998,37 +1237,15 @@ fn audio_thread_main(
         // Decode the next audio samples
         let samples = match decoder.decode_next() {
             Ok(Some(samples)) => {
-                if seeking {
+                if state.seeking {
                     tracing::debug!("Audio: got frame after seek, exiting seeking state");
-                    seeking = false;
+                    state.seeking = false;
                 }
-                empty_decode_count = 0;
+                state.empty_decode_count = 0;
                 samples
             }
             Ok(None) => {
-                empty_decode_count += 1;
-                let max_empty = if seeking {
-                    MAX_EMPTY_DECODES_SEEKING
-                } else {
-                    MAX_EMPTY_DECODES_NORMAL
-                };
-
-                if empty_decode_count >= max_empty {
-                    if seeking {
-                        tracing::warn!(
-                            "Audio: still no frames after {} empty decodes during seek",
-                            empty_decode_count
-                        );
-                        // Don't stop - keep trying during seek
-                    } else {
-                        // True EOF - stop playing
-                        tracing::debug!(
-                            "Audio: EOF reached after {} empty decodes",
-                            empty_decode_count
-                        );
-                        playing = false;
-                    }
-                }
+                state.on_empty_decode(decoder.is_eof());
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -1040,10 +1257,9 @@ fn audio_thread_main(
         };
 
         // Write decoded samples to ring buffer
-        if first_samples {
-            first_samples = false;
-            handle.set_audio_format(samples.sample_rate, samples.channels as u32);
-            handle.set_audio_base_pts(samples.pts);
+        if state.first_samples {
+            state.first_samples = false;
+            reseed_audio_clock(&handle, device_sample_rate, &samples);
         }
         producer.write(&samples.data);
 
@@ -1136,7 +1352,9 @@ pub struct FrameScheduler {
     /// The current playback position (updated from frame PTS)
     current_position: Duration,
     /// The last frame that was displayed
-    current_frame: Option<VideoFrame>,
+    current_frame: Option<Arc<VideoFrame>>,
+    frame_serial: u64,
+    delivered_serial: u64,
     /// Time when playback started (or was resumed) - only set after first frame arrives
     playback_start_time: Option<std::time::Instant>,
     /// Position when playback started (synced to frame PTS)
@@ -1237,6 +1455,8 @@ impl FrameScheduler {
         Self {
             current_position: Duration::ZERO,
             current_frame: None,
+            frame_serial: 0,
+            delivered_serial: 0,
             playback_start_time: None,
             playback_start_position: Duration::ZERO,
             waiting_for_first_frame: false,
@@ -1294,6 +1514,9 @@ impl FrameScheduler {
             return false;
         }
         let rate = rate.clamp(0.25, 4.0);
+        if (rate - self.rate).abs() > f32::EPSILON {
+            self.audio_start_time = None;
+        }
         if let Some(start) = self.playback_start_time {
             self.playback_start_position += self.scaled(start.elapsed());
             self.playback_start_time = Some(std::time::Instant::now());
@@ -2027,7 +2250,7 @@ impl FrameScheduler {
     ///
     /// - If video behind audio → skip frames to catch up
     /// - If video ahead of audio → hold current frame (don't advance)
-    pub fn get_next_frame(&mut self, queue: &FrameQueue) -> Option<VideoFrame> {
+    pub fn get_next_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
         // If waiting for first frame, accept any frame to start the clock
         if self.waiting_for_first_frame {
             let queue_len = queue.len();
@@ -2044,7 +2267,9 @@ impl FrameScheduler {
                 queue_len
             );
             self.on_frame_received(frame.pts);
+            let frame = Arc::new(frame);
             self.current_frame = Some(frame.clone());
+            self.frame_serial += 1;
             self.stalled = false;
             self.advance_frame_pacing();
             // Record sync metrics for first frame
@@ -2319,7 +2544,9 @@ impl FrameScheduler {
                                 effective_bias_ms
                             );
                             self.current_position = frame.pts;
+                            let frame = Arc::new(frame);
                             self.current_frame = Some(frame.clone());
+                            self.frame_serial += 1;
                             self.playback_start_time = Some(std::time::Instant::now());
                             self.playback_start_position = frame.pts;
                             self.advance_frame_pacing();
@@ -2345,7 +2572,9 @@ impl FrameScheduler {
                         );
                         if let Some(frame) = queue.pop() {
                             self.current_position = frame.pts;
+                            let frame = Arc::new(frame);
                             self.current_frame = Some(frame.clone());
+                            self.frame_serial += 1;
                             self.playback_start_time = Some(std::time::Instant::now());
                             self.playback_start_position = frame.pts;
                             self.advance_frame_pacing();
@@ -2433,7 +2662,9 @@ impl FrameScheduler {
             }
 
             self.current_position = frame.pts;
+            let frame = Arc::new(frame);
             self.current_frame = Some(frame.clone());
+            self.frame_serial += 1;
             self.advance_frame_pacing();
 
             // Deferred epoch: enable audio once video reaches the live edge.
@@ -2459,7 +2690,7 @@ impl FrameScheduler {
             // be selected (next_pts > current_pos is always true).
             //
             // For native platforms where audio is handled internally (macOS AVPlayer,
-            // GStreamer), we should either:
+            // Android ExoPlayer), we should either:
             // 1. Query the native player's audio position (AVPlayer.currentTime), OR
             // 2. Fall back to wall-clock timing (current approach)
             //
@@ -2495,7 +2726,7 @@ impl FrameScheduler {
                 .unwrap_or(false);
 
             if uses_native_audio {
-                // Native audio (AVPlayer, GStreamer): A/V sync is handled internally
+                // Native audio (AVPlayer, ExoPlayer): A/V sync is handled internally
                 // by the native player. We can't meaningfully measure drift since
                 // our frame display may lag behind the native player's internal state.
                 // Mark sync as externally managed so UI shows appropriate message.
@@ -2583,7 +2814,7 @@ impl FrameScheduler {
                 // Cooldown: audio_start_time resets on each re-baseline, and we require
                 // 2s since last baseline before checking again.
                 if let Some(start) = self.audio_start_time {
-                    let since_start = start.elapsed();
+                    let since_start = self.scaled(start.elapsed());
                     if since_start >= Duration::from_secs(2) {
                         let audio_delta = audio_pos.saturating_sub(self.audio_start_pos);
                         let drift_abs = since_start.abs_diff(audio_delta);
@@ -2607,7 +2838,7 @@ impl FrameScheduler {
                 // so audio_delta=0, and we compare against elapsed=0 → drift=0
                 let elapsed = self
                     .audio_start_time
-                    .map(|t| t.elapsed())
+                    .map(|t| self.scaled(t.elapsed()))
                     .unwrap_or(Duration::ZERO);
                 let audio_delta = audio_pos.saturating_sub(self.audio_start_pos);
                 self.sync_metrics.record_frame(elapsed, audio_delta);
@@ -2760,7 +2991,16 @@ impl FrameScheduler {
 
     /// Returns the current frame without advancing.
     pub fn current_frame(&self) -> Option<&VideoFrame> {
-        self.current_frame.as_ref()
+        self.current_frame.as_deref()
+    }
+
+    pub fn next_new_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
+        let frame = self.get_next_frame(queue)?;
+        if self.frame_serial == self.delivered_serial {
+            return None;
+        }
+        self.delivered_serial = self.frame_serial;
+        Some(frame)
     }
 }
 
@@ -2772,6 +3012,294 @@ impl Default for FrameScheduler {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    mod audio_worker {
+        use super::super::*;
+        use crate::audio::{AudioHandle, OutputPump};
+        use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig, RingBufferProducer};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const RATE: u32 = 48_000;
+        const PER_SECOND: usize = RATE as usize * 2;
+
+        struct FakeTransport;
+
+        impl AudioTransport for FakeTransport {
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+        }
+
+        struct FakeSource {
+            seeks: Vec<Duration>,
+            rates: Vec<u32>,
+            reject_tracks: bool,
+            while_selecting: Option<Box<dyn FnMut()>>,
+        }
+
+        impl FakeSource {
+            fn new() -> Self {
+                Self {
+                    seeks: Vec::new(),
+                    rates: Vec::new(),
+                    reject_tracks: false,
+                    while_selecting: None,
+                }
+            }
+        }
+
+        impl AudioSource for FakeSource {
+            fn seek(&mut self, position: Duration) -> Result<(), String> {
+                self.seeks.push(position);
+                Ok(())
+            }
+
+            fn select_track(&mut self, _track: u32) -> Result<(), String> {
+                if let Some(hook) = self.while_selecting.as_mut() {
+                    hook();
+                }
+                if self.reject_tracks {
+                    Err("no such track".into())
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn set_output_rate(&mut self, sample_rate: u32) {
+                self.rates.push(sample_rate);
+            }
+        }
+
+        struct Rig {
+            handle: AudioHandle,
+            producer: RingBufferProducer,
+            pump: Rc<RefCell<OutputPump>>,
+            state: AudioWorkerState,
+            source: FakeSource,
+            media: Option<crate::media_info::MediaInfoHandle>,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                let handle = AudioHandle::new();
+                handle.set_audio_format(RATE, 2);
+                let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                    capacity_samples: 1 << 20,
+                    prefill_samples: 2,
+                });
+                let pump = Rc::new(RefCell::new(OutputPump::new(consumer, handle.clone(), 2)));
+                Self {
+                    handle,
+                    producer,
+                    pump,
+                    state: AudioWorkerState::new(),
+                    source: FakeSource::new(),
+                    media: Some(crate::media_info::MediaInfoHandle::new()),
+                }
+            }
+
+            fn start_at(&mut self, base: Duration) {
+                self.handle.set_audio_base_pts(base);
+                self.handle.start_playback_epoch();
+                self.state.first_samples = false;
+            }
+
+            fn write_seconds(&self, seconds: f32) {
+                let samples = (seconds * PER_SECOND as f32) as usize;
+                self.producer.write(&vec![0.5f32; samples]);
+            }
+
+            fn play_seconds(&self, seconds: f32) {
+                let samples = (seconds * PER_SECOND as f32) as usize;
+                self.pump
+                    .borrow_mut()
+                    .fill(&mut vec![0.0f32; samples], true);
+            }
+
+            fn send(&mut self, cmd: DecodeCommand) -> CommandResult {
+                process_audio_command(
+                    cmd,
+                    &mut FakeTransport,
+                    &mut self.source,
+                    &self.producer,
+                    &mut self.state,
+                    &self.handle,
+                    &AudioCommandContext {
+                        base_rate: RATE,
+                        media: &self.media,
+                    },
+                )
+            }
+        }
+
+        #[test]
+        fn a_track_switch_reseeks_at_the_position_before_the_flush_can_reset_it() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(3.0);
+            rig.play_seconds(3.0);
+            assert_eq!(rig.handle.position_for_sync(), Duration::from_secs(3));
+            let pump = Rc::clone(&rig.pump);
+            rig.source.while_selecting = Some(Box::new(move || {
+                pump.borrow_mut().fill(&mut [0.0f32; 64], true);
+            }));
+            rig.send(DecodeCommand::SelectAudio(1));
+            rig.play_seconds(0.001);
+            assert_eq!(rig.source.seeks, vec![Duration::from_secs(3)]);
+        }
+
+        #[test]
+        fn a_track_switch_while_paused_after_a_seek_keeps_the_seek_target() {
+            let mut rig = Rig::new();
+            rig.send(DecodeCommand::Seek(Duration::from_secs(60)));
+            rig.send(DecodeCommand::SelectAudio(1));
+            assert_eq!(
+                rig.source.seeks,
+                vec![Duration::from_secs(60), Duration::from_secs(60)]
+            );
+        }
+
+        #[test]
+        fn a_rejected_track_keeps_the_queued_audio_and_the_clock() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::from_secs(10));
+            rig.write_seconds(2.0);
+            rig.play_seconds(0.5);
+            rig.source.reject_tracks = true;
+            let queued = rig.producer.fill_level();
+            let result = rig.send(DecodeCommand::SelectAudio(9));
+            assert!(matches!(result, CommandResult::Continue(None)));
+            assert_eq!(rig.producer.fill_level(), queued);
+            assert!(rig.source.seeks.is_empty());
+            assert!(!rig.state.first_samples);
+            rig.play_seconds(0.5);
+            assert_eq!(rig.handle.position(), Duration::from_secs(11));
+            assert_eq!(
+                rig.media.as_ref().map(|m| m.snapshot().selected_audio),
+                Some(None)
+            );
+        }
+
+        #[test]
+        fn a_speed_change_moves_the_clock_at_the_pcm_boundary() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(0.25);
+            rig.send(DecodeCommand::SetSpeed(2.0));
+            assert_eq!(rig.source.rates, vec![RATE / 2]);
+            rig.write_seconds(0.25);
+            rig.play_seconds(0.25);
+            assert_eq!(rig.handle.speed(), 1.0);
+            assert_eq!(rig.handle.position(), Duration::from_millis(250));
+            rig.play_seconds(0.25);
+            assert_eq!(rig.handle.speed(), 2.0);
+            assert_eq!(rig.handle.position(), Duration::from_millis(750));
+        }
+
+        #[test]
+        fn a_speed_change_during_a_flush_is_neither_lost_nor_stale() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(1.0);
+            rig.play_seconds(0.5);
+            rig.send(DecodeCommand::Seek(Duration::from_secs(20)));
+            rig.send(DecodeCommand::SetSpeed(2.0));
+            rig.write_seconds(0.25);
+            rig.handle.set_audio_base_pts(Duration::from_secs(20));
+            rig.play_seconds(0.26);
+            assert_eq!(rig.handle.speed(), 2.0);
+            assert_eq!(rig.handle.position(), Duration::from_millis(20_500));
+        }
+
+        #[test]
+        fn a_terminal_eof_after_a_seek_stops_the_worker_until_the_next_command() {
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            state.seeking = true;
+            state.on_empty_decode(true);
+            assert!(!state.playing);
+            assert!(!state.seeking);
+        }
+
+        #[test]
+        fn temporary_emptiness_during_a_seek_keeps_the_worker_polling() {
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            state.seeking = true;
+            for _ in 0..(MAX_EMPTY_DECODES_SEEKING * 2) {
+                state.on_empty_decode(false);
+            }
+            assert!(state.playing);
+            assert!(state.seeking);
+            let mut plain = AudioWorkerState::new();
+            plain.playing = true;
+            for _ in 0..MAX_EMPTY_DECODES_NORMAL {
+                plain.on_empty_decode(false);
+            }
+            assert!(!plain.playing);
+        }
+
+        #[test]
+        fn a_track_switch_after_the_audio_ended_resumes_decoding_unless_paused() {
+            let mut rig = Rig::new();
+            let result = rig.send(DecodeCommand::Play);
+            rig.state.apply(result);
+            rig.state.playing = false;
+            let result = rig.send(DecodeCommand::SelectAudio(1));
+            assert!(!rig.state.apply(result));
+            assert!(rig.state.playing);
+            let result = rig.send(DecodeCommand::Pause);
+            rig.state.apply(result);
+            let result = rig.send(DecodeCommand::SelectAudio(1));
+            rig.state.apply(result);
+            assert!(!rig.state.playing);
+        }
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn an_audio_track_is_published_only_after_the_audio_worker_accepts_it() {
+        let media = crate::media_info::MediaInfoHandle::new();
+        media.update(|m| m.selected_audio = Some(0));
+        let handle = Some(media.clone());
+        assert!(!super::publish_accepted_audio_track(false, &handle, 5));
+        assert_eq!(media.snapshot().selected_audio, Some(0));
+        assert!(super::publish_accepted_audio_track(true, &handle, 1));
+        assert_eq!(media.snapshot().selected_audio, Some(1));
+        assert!(super::publish_accepted_audio_track(true, &None, 2));
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn the_audio_clock_after_a_seek_at_double_speed_follows_the_device_rate() {
+        let device_rate = 48_000u32;
+        let speed = 2.0f32;
+        let resampled_rate = (device_rate as f32 / speed).round() as u32;
+        let handle = crate::audio::AudioHandle::new();
+        handle.set_speed(speed);
+        handle.reset_samples_played();
+        let decoded = crate::audio::AudioSamples {
+            data: Vec::new(),
+            sample_rate: resampled_rate,
+            channels: 2,
+            pts: Duration::from_secs(10),
+        };
+        super::reseed_audio_clock(&handle, device_rate, &decoded);
+        handle.enable_playback_epoch();
+        handle.add_samples_played(u64::from(device_rate) * 2);
+        assert_ne!(resampled_rate, device_rate);
+        assert_eq!(handle.position(), Duration::from_secs(12));
+    }
+
     use super::*;
     use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
@@ -2782,6 +3310,25 @@ mod tests {
         };
         let cpu_frame = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
         VideoFrame::new(pts, DecodedFrame::Cpu(cpu_frame))
+    }
+
+    #[test]
+    fn a_rate_change_restarts_the_drift_baseline() {
+        let mut s = FrameScheduler::new();
+        s.audio_start_time = Some(std::time::Instant::now());
+        assert!(s.set_rate(2.0));
+        assert!(s.audio_start_time.is_none());
+        s.audio_start_time = Some(std::time::Instant::now());
+        assert!(s.set_rate(2.0));
+        assert!(s.audio_start_time.is_some());
+    }
+
+    #[test]
+    fn the_vod_drift_baseline_compares_media_time_at_the_playback_rate() {
+        let mut s = FrameScheduler::new();
+        assert!(s.set_rate(2.0));
+        let wall = Duration::from_secs(10);
+        assert_eq!(s.scaled(wall), Duration::from_secs(20));
     }
 
     #[test]

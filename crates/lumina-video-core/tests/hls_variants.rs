@@ -18,13 +18,11 @@ fn hls_master_variants_are_listed_and_selectable() {
     }
     let dir = common::scratch_dir("hls");
     if !build_hls(&dir) {
-        eprintln!("ffmpeg cannot build hls, skipping");
+        common::fixture_failed("ffmpeg cannot build hls");
         return;
     }
     let stop = Arc::new(AtomicBool::new(false));
     let port = serve(dir.clone(), Arc::clone(&stop));
-
-    std::env::set_var("EGUI_VID_FAKE_AUDIO", "1");
     let mut player = CorePlayer::new(format!("http://127.0.0.1:{port}/master.m3u8"));
     player.init_decoder();
     let deadline = Instant::now() + Duration::from_secs(40);

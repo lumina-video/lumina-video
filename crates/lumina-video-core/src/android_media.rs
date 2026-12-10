@@ -81,6 +81,7 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) -> Option<i64
                     sample_rate: fields.num(7),
                     bitrate: fields.num(8),
                     default: fields.flag(9),
+                    unavailable: None,
                 });
             }
             Some("S") => {
