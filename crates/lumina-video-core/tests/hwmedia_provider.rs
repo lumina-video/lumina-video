@@ -32,6 +32,24 @@ fn kind(frame: &DecodedFrame) -> &'static str {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+#[test]
+fn windows_frames_reach_the_player_as_cpu_nv12_until_a_native_renderer_exists() {
+    let providers = Arc::new(default_providers().expect("providers"));
+    let mut dec = MediaVideoDecoder::open(&fixture("counter_h264.mkv"), providers).expect("open");
+    if dec.decode_path().is_software() {
+        eprintln!("no hardware decoder here, skipping");
+        return;
+    }
+    let frame = dec.decode_next().expect("decode").expect("frame");
+    match &frame.frame {
+        DecodedFrame::Cpu(cpu) => {
+            assert_eq!(cpu.format, lumina_video_core::video::PixelFormat::Nv12)
+        }
+        other => panic!("expected a CPU frame, got {}", kind(other)),
+    }
+}
+
 #[test]
 fn provider_decodes_both_streams_in_order_and_names_its_path() {
     for name in ["counter_h264.mkv", "counter_hevc.mkv"] {
