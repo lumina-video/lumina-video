@@ -77,6 +77,10 @@ pub struct VideoTexture {
 }
 
 impl VideoTexture {
+    pub fn holds_surface_owner(&self) -> bool {
+        self.keepalive.is_some()
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -636,14 +640,16 @@ impl VideoRenderer {
                 return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
             }
         };
-        Ok(self.with_planes(
+        let mut texture = self.with_planes(
             device,
             planes,
             surface.width,
             surface.height,
             surface.format,
             true,
-        ))
+        );
+        texture.keepalive = Some(surface.owner());
+        Ok(texture)
     }
 
     pub fn draw_placed(

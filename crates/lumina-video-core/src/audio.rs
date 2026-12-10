@@ -1046,13 +1046,16 @@ mod placeholder_impl {
 ))]
 pub use cpal_impl::AudioPlayer;
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "windows"
+#[cfg(all(
+    test,
+    feature = "ffmpeg",
+    any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    )
 ))]
-#[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use cpal_impl::OutputPump;
 
 #[cfg(not(any(

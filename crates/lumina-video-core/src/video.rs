@@ -635,6 +635,10 @@ impl LinuxGpuSurface {
     ///
     /// For single-plane formats, this is the only fd.
     /// For multi-plane formats, this is the fd for the Y/luma plane.
+    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
+
     pub fn primary_fd(&self) -> std::os::fd::RawFd {
         self.planes.first().map(|p| p.fd).unwrap_or(-1)
     }
