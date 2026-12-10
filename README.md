@@ -315,7 +315,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 ## Features
 
-- **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation); Linux decodes with FFmpeg in software until the hwmedia path lands
+- **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation); Linux decodes with FFmpeg in software by default, and the `hwmedia` feature enables hardware decoding there (NVDEC tested)
 - **Zero-copy GPU rendering** where supported — frames go directly from decoder to GPU texture
 - **Minimal dependencies** — Linux/Android/Web need no FFmpeg; macOS uses FFmpeg for MKV/WebM containers
 - **Subtitles** — SRT and WebVTT with customizable styling
@@ -329,7 +329,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 |----------|---------|-----------|--------|
 | macOS | VideoToolbox + FFmpeg | Yes (IOSurface) | **Tested** |
 | iOS | VideoToolbox (AVPlayer) | Yes (IOSurface → Metal) | **Tested** |
-| Linux | FFmpeg (software) | No, CPU frames uploaded | **Tested** |
+| Linux | FFmpeg software by default, hwmedia hardware decode with the `hwmedia` feature | No, CPU frames uploaded | **Tested** |
 | Android | ExoPlayer | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement | GPU-to-GPU | **Tested** |
 | Windows | Media Foundation | Pending testing | WIP |
@@ -357,7 +357,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 |----------|-----------------|--------------|
 | macOS | VideoToolbox + FFmpeg (MKV/WebM) | None (always-on) |
 | iOS | VideoToolbox (AVPlayer) + Metal | None (always-on) |
-| Linux | FFmpeg (software decode) | None (always-on) |
+| Linux | FFmpeg software by default, hwmedia hardware decode with the `hwmedia` feature | None (always-on) |
 | Android | MediaCodec + Vulkan AHardwareBuffer | None (always-on) |
 | Web | HTMLVideoElement + WebGPU | None (always-on) |
 | Windows | Media Foundation + D3D12 | `windows-native-video` |

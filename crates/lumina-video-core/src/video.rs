@@ -120,7 +120,7 @@ impl MacOSGpuSurface {
         }
     }
 
-    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+    pub fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
         Arc::clone(&self._owner)
     }
 }

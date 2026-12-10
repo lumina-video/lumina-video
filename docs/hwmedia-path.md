@@ -43,13 +43,13 @@ NVIDIA zero copy is not implemented: NVDEC surfaces cannot be exported, so the f
 
 ## What each platform needs
 
-The platform decoders stay where they are on macOS, iOS, Android and Windows. On those targets `hwmedia` is also tried first through the same provider, so the call is the same everywhere, and the platform decoder or FFmpeg plays what hwmedia cannot. Zero copy frames need an import per platform, none is implemented here.
+The platform decoders stay where they are on macOS, iOS, Android and Windows. Android and iOS start their native decoders directly. On macOS and Linux with `hwmedia` enabled, hwmedia is tried first through the provider and FFmpeg plays what it cannot. On Windows, Media Foundation is tried first when `windows-native-video` is enabled, and FFmpeg is the fallback. Windows hwmedia returns CPU NV12 frames. Zero copy frames need an import per platform, and only the Apple one is mapped here.
 
 | Platform | Native frame | Import into wgpu | Missing |
 | --- | --- | --- | --- |
 | Linux NVIDIA | CUDA device memory | Vulkan external memory | hwmedia native NVDEC output and `import_to_wgpu` |
 | Linux VA-API | DMABuf | Done in `gpu_video.rs` (`import_dmabuf`) | hwmedia VA-API frames through this route |
-| macOS and iOS | IOSurface from VideoToolbox | Metal texture from the IOSurface | hwmedia import, lumina `MacOSGpuSurface` mapping |
+| macOS and iOS | IOSurface from VideoToolbox | Done: `hwmedia_video.rs` maps IOSurface frames to `MacOSGpuSurface` and `gpu_video.rs` imports them into wgpu | Provider selection on iOS, where the native decoder starts directly |
 | Windows | D3D11 shared handle | D3D12 open of the shared handle | hwmedia import, lumina `WindowsGpuSurface` mapping |
 | Android | AHardwareBuffer | `VK_ANDROID_external_memory_android_hardware_buffer` | hwmedia import, lumina `AndroidGpuSurface` mapping |
 | webOS | None, the TV draws on its own plane | No texture | A presented output player |

@@ -442,6 +442,8 @@ pub struct VideoTexture {
     /// so we must prevent AHardwareBuffer_release until the texture is dropped.
     #[cfg(target_os = "android")]
     _android_owner: Option<super::android_video::AndroidVideoFrame>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    _surface_owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl VideoTexture {
@@ -549,6 +551,8 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _surface_owner: None,
         }
     }
 
@@ -626,6 +630,8 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _surface_owner: None,
         }
     }
 
@@ -758,6 +764,8 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _surface_owner: None,
         })
     }
 
@@ -1151,7 +1159,8 @@ mod native_render_callback {
                         })
                     };
                     match imported {
-                        Ok(video_texture) => {
+                        Ok(mut video_texture) => {
+                            video_texture._surface_owner = Some(surface.owner());
                             *texture_guard = Some(video_texture);
                             imported_ok = true;
                             tracing::trace!(
