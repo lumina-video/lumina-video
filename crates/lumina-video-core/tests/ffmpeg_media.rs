@@ -142,6 +142,31 @@ fn audio_decoder_resamples_to_stereo_f32_on_mkv_and_mp4() {
 }
 
 #[test]
+fn audio_metadata_follows_the_selected_track() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-audio-meta");
+    let mp4 = common::two_audio_formats_mp4(&dir, ["en", "fr"]);
+    let mut a = AudioDecoder::new(mp4.to_str().unwrap(), 48_000).expect("audio open");
+    a.select_track(0).expect("select first");
+    assert_eq!(
+        (a.metadata().sample_rate, a.metadata().channels),
+        (44_100, 2)
+    );
+    a.select_track(1).expect("select second");
+    assert_eq!(
+        (a.metadata().sample_rate, a.metadata().channels),
+        (48_000, 1)
+    );
+    assert!(a.select_track(9).is_err());
+    assert_eq!(
+        (a.metadata().sample_rate, a.metadata().channels),
+        (48_000, 1)
+    );
+}
+
+#[test]
 fn the_ffmpeg_build_has_the_https_protocol_compiled_in() {
     let p = providers();
     let err = p

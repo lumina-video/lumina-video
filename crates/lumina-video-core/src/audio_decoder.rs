@@ -100,14 +100,7 @@ mod imp {
                 MediaError::Decode(s) => AudioError::DecodeFailed(s),
                 MediaError::Seek(s) => AudioError::SeekFailed(s),
             })?;
-            let stream = inner.stream();
-            let metadata = AudioMetadata {
-                sample_rate: stream.sample_rate,
-                channels: stream.channels as u16,
-                codec: stream.codec.clone(),
-                duration: inner.duration(),
-                start_time: stream.start_time,
-            };
+            let metadata = Self::metadata_of(&inner);
             tracing::info!(
                 "Audio: {}Hz -> {}Hz, {} channels, codec: {}",
                 metadata.sample_rate,
@@ -141,7 +134,20 @@ mod imp {
         pub fn select_track(&mut self, track: u32) -> Result<(), AudioError> {
             self.inner
                 .select_track(track)
-                .map_err(|e| AudioError::DecoderInit(e.to_string()))
+                .map_err(|e| AudioError::DecoderInit(e.to_string()))?;
+            self.metadata = Self::metadata_of(&self.inner);
+            Ok(())
+        }
+
+        fn metadata_of(inner: &MediaAudioDecoder) -> AudioMetadata {
+            let stream = inner.stream();
+            AudioMetadata {
+                sample_rate: stream.sample_rate,
+                channels: stream.channels as u16,
+                codec: stream.codec.clone(),
+                duration: inner.duration(),
+                start_time: stream.start_time,
+            }
         }
     }
 }
