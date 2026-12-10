@@ -1514,6 +1514,9 @@ impl FrameScheduler {
             return false;
         }
         let rate = rate.clamp(0.25, 4.0);
+        if (rate - self.rate).abs() > f32::EPSILON {
+            self.audio_start_time = None;
+        }
         if let Some(start) = self.playback_start_time {
             self.playback_start_position += self.scaled(start.elapsed());
             self.playback_start_time = Some(std::time::Instant::now());
@@ -2811,7 +2814,7 @@ impl FrameScheduler {
                 // Cooldown: audio_start_time resets on each re-baseline, and we require
                 // 2s since last baseline before checking again.
                 if let Some(start) = self.audio_start_time {
-                    let since_start = start.elapsed();
+                    let since_start = self.scaled(start.elapsed());
                     if since_start >= Duration::from_secs(2) {
                         let audio_delta = audio_pos.saturating_sub(self.audio_start_pos);
                         let drift_abs = since_start.abs_diff(audio_delta);
@@ -2835,7 +2838,7 @@ impl FrameScheduler {
                 // so audio_delta=0, and we compare against elapsed=0 → drift=0
                 let elapsed = self
                     .audio_start_time
-                    .map(|t| t.elapsed())
+                    .map(|t| self.scaled(t.elapsed()))
                     .unwrap_or(Duration::ZERO);
                 let audio_delta = audio_pos.saturating_sub(self.audio_start_pos);
                 self.sync_metrics.record_frame(elapsed, audio_delta);
@@ -3307,6 +3310,25 @@ mod tests {
         };
         let cpu_frame = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
         VideoFrame::new(pts, DecodedFrame::Cpu(cpu_frame))
+    }
+
+    #[test]
+    fn a_rate_change_restarts_the_drift_baseline() {
+        let mut s = FrameScheduler::new();
+        s.audio_start_time = Some(std::time::Instant::now());
+        assert!(s.set_rate(2.0));
+        assert!(s.audio_start_time.is_none());
+        s.audio_start_time = Some(std::time::Instant::now());
+        assert!(s.set_rate(2.0));
+        assert!(s.audio_start_time.is_some());
+    }
+
+    #[test]
+    fn the_vod_drift_baseline_compares_media_time_at_the_playback_rate() {
+        let mut s = FrameScheduler::new();
+        assert!(s.set_rate(2.0));
+        let wall = Duration::from_secs(10);
+        assert_eq!(s.scaled(wall), Duration::from_secs(20));
     }
 
     #[test]
