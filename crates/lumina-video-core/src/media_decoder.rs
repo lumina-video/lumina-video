@@ -1986,6 +1986,18 @@ mod tests {
     }
 
     #[test]
+    fn markup_is_stripped_once_so_an_escaped_heart_survives() {
+        let raw = "I &lt;3 you <i>so</i> much";
+        let once = strip_markup(raw);
+        assert_eq!(once, "I <3 you so much");
+        let twice = strip_markup(&once);
+        assert_ne!(
+            twice, once,
+            "a second pass eats the text, so the pipeline must strip once"
+        );
+    }
+
+    #[test]
     fn pacing_waits_until_the_frame_is_nearly_due() {
         let t0 = Instant::now();
         let anchor = Some((t0, Duration::from_secs(10)));

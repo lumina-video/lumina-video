@@ -12,8 +12,10 @@ use lumina_video_core::audio_decoder::AudioDecoder;
 use lumina_video_core::decode_path::{
     DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
 };
-use lumina_video_core::media_backend::{default_providers, MediaProviders};
-use lumina_video_core::media_decoder::MediaVideoDecoder;
+use lumina_video_core::media_backend::{
+    default_providers, AudioOutput, MediaError, MediaProviders,
+};
+use lumina_video_core::media_decoder::{MediaAudioDecoder, MediaVideoDecoder};
 use lumina_video_core::media_info::SubtitleKind;
 use lumina_video_core::video::{PixelFormat, VideoDecoderBackend, VideoError};
 
@@ -77,6 +79,103 @@ fn tracks_chapters_and_subtitles_come_from_the_container() {
     assert_eq!(info.chapters[0].title.as_deref(), Some("Opening"));
     assert_eq!(info.chapters[1].start, Duration::from_secs(4));
     assert_eq!(info.speed, 1.0);
+}
+
+#[test]
+fn an_audio_layout_the_decoder_cannot_produce_is_refused_at_open() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let result = MediaAudioDecoder::open(
+        mkv.to_str().unwrap(),
+        providers(),
+        AudioOutput {
+            sample_rate: 48_000,
+            channels: 6,
+        },
+        true,
+    );
+    assert!(
+        matches!(result, Err(MediaError::Unsupported(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn full_range_video_is_not_decoded_as_limited_range() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-fullrange");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let mkv = dir.join("full.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=c=white:s=64x64:r=10:d=1"])
+        .args([
+            "-vf",
+            "format=yuvj420p",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuvj420p",
+        ])
+        .args(["-color_range", "pc"])
+        .arg(&mkv)
+        .status()
+        .expect("run ffmpeg");
+    assert!(
+        status.success(),
+        "ffmpeg could not make the full range fixture"
+    );
+    let mut d = open(&mkv);
+    let frame = d.decode_next().unwrap().unwrap();
+    let cpu = frame.frame.as_cpu().unwrap();
+    match cpu.format {
+        PixelFormat::Rgba => {
+            let p = &cpu.planes[0].data;
+            assert!(p[0] >= 254 && p[1] >= 254 && p[2] >= 254, "{:?}", &p[..4]);
+        }
+        PixelFormat::Yuv420p => panic!(
+            "full range video was handed over as limited range Yuv420p, so white would render as 235 and shadows would clip"
+        ),
+        other => panic!("unexpected format {other:?}"),
+    }
+}
+
+#[test]
+fn an_escaped_less_than_in_a_subtitle_is_not_stripped_as_a_tag() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-sub-heart");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let srt = dir.join("heart.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:03,500\nI &lt;3 you\n").expect("srt");
+    let mkv = dir.join("heart.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=s=320x240:r=25:d=4"])
+        .arg("-i")
+        .arg(&srt)
+        .args([
+            "-map", "0:v", "-map", "1:s", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ])
+        .args(["-c:s", "srt"])
+        .arg(&mkv)
+        .status()
+        .expect("run ffmpeg");
+    assert!(
+        status.success(),
+        "ffmpeg could not make the subtitle fixture"
+    );
+    let mut d = open(&mkv);
+    d.select_subtitle_track(Some(0)).unwrap();
+    while d.decode_next().unwrap().is_some() {}
+    let media = d.media_info().unwrap();
+    assert_eq!(
+        media.cue_at(Duration::from_secs(1)).as_deref(),
+        Some("I <3 you")
+    );
 }
 
 #[test]

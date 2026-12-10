@@ -508,9 +508,7 @@ unsafe impl Send for FfmpegVideoDecode {}
 impl FfmpegVideoDecode {
     fn convert(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, MediaError> {
         match frame.format() {
-            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
-                Ok(copy_planes(frame, PixelFormat::Yuv420p, 3))
-            }
+            ffmpeg::format::Pixel::YUV420P => Ok(copy_planes(frame, PixelFormat::Yuv420p, 3)),
             ffmpeg::format::Pixel::NV12 => Ok(copy_planes(frame, PixelFormat::Nv12, 2)),
             src => {
                 let (width, height) = (frame.width(), frame.height());
@@ -628,6 +626,12 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
         output: AudioOutput,
     ) -> Result<Box<dyn AudioDecode>, MediaError> {
         init()?;
+        if !matches!(output.channels, 1 | 2) {
+            return Err(MediaError::Unsupported(format!(
+                "the FFmpeg audio decoder outputs mono or stereo, not {} channels",
+                output.channels
+            )));
+        }
         let context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
             .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
         let decoder = context
@@ -873,8 +877,7 @@ impl SubtitleDecode for FfmpegSubtitleDecode {
                 ffmpeg::codec::subtitle::Rect::Ass(a) => ass_text(a.get()),
                 _ => continue,
             };
-            let text = crate::media_info::strip_markup(&text);
-            if !text.trim().is_empty() {
+            if !crate::media_info::strip_markup(&text).is_empty() {
                 cues.push(SubtitleCue { start, end, text });
             }
         }
