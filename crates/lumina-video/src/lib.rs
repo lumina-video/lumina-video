@@ -1,17 +1,18 @@
 //! lumina-video: Cross-platform video playback for egui with hardware acceleration
 //!
 //! This crate provides hardware-accelerated video playback for egui applications
-//! using **native platform media frameworks** - no FFmpeg required by default.
+//! using the **native platform media stack where there is one**, with FFmpeg as the
+//! demuxer, the audio decoder and the software video fallback. FFmpeg is on by
+//! default on Linux, macOS and Windows, so build machines need its development
+//! libraries (see CONTRIBUTING.md).
 //!
-//! # Native Platform Support
+//! # Platform Support
 //!
-//! Each platform uses its native media stack for optimal performance:
-//!
-//! | Platform | Native Framework | Hardware Acceleration |
-//! |----------|------------------|----------------------|
-//! | macOS | AVFoundation + VideoToolbox | Apple Silicon / Intel QuickSync |
-//! | Linux | FFmpeg | Software decode (hardware decode is the hwmedia work) |
-//! | Windows | Media Foundation | DXVA2, D3D11VA |
+//! | Platform | Video decode | Hardware Acceleration |
+//! |----------|--------------|----------------------|
+//! | macOS | FFmpeg demuxer, VideoToolbox through hwmedia when enabled | Apple Silicon / Intel QuickSync |
+//! | Linux | FFmpeg, hwmedia (VA-API, NVDEC) when enabled | VA-API, NVDEC |
+//! | Windows | Media Foundation, FFmpeg fallback | DXVA2, D3D11VA |
 //! | Android | MediaCodec | Device hardware codecs |
 //!
 //! # Example
@@ -31,13 +32,11 @@
 //!
 //! # Feature Flags
 //!
-//! Native decoders (recommended - one per platform):
+//! Decoders:
 //! - `macos-native-video`: AVFoundation + VideoToolbox on macOS
-//! - Linux: FFmpeg software decode (the `ffmpeg` feature, on by default)
+//! - `ffmpeg` (on by default on Linux, macOS and Windows): demuxer, audio decoder and software video
 //! - `windows-native-video`: Media Foundation + DXVA2 on Windows
-//!
-//! Optional fallback:
-//! - `ffmpeg`: FFmpeg decoder (cross-platform fallback, requires FFmpeg installation)
+//! - `hwmedia`: hardware decode through hwmedia (VA-API, NVDEC, VideoToolbox, D3D11)
 
 #![deny(clippy::disallowed_methods)]
 

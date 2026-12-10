@@ -141,4 +141,4 @@ wasm-bindgen = "0.2"
 
 [[example]]
 name = "hwmedia_bench"
-required-features = ["hwmedia"]
+required-features = ["hwmedia", "ffmpeg"]

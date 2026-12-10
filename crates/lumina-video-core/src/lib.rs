@@ -4,7 +4,7 @@
 //! playback. It contains:
 //!
 //! - Core types: [`video`], [`audio`], [`subtitles`]
-//! - Platform decoders: macOS (AVFoundation), Linux (FFmpeg), Android (ExoPlayer), Windows (Media Foundation)
+//! - Platform decoders: FFmpeg on Linux, macOS and Windows (hardware decode through hwmedia when enabled), Media Foundation on Windows, ExoPlayer on Android, AVFoundation on iOS
 //! - Zero-copy GPU import: `zero_copy`
 //! - Threading primitives: [`frame_queue`], [`triple_buffer`], [`sync_metrics`]
 //! - Network utilities: [`network`]

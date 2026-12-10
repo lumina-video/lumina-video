@@ -373,6 +373,10 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 FFmpeg is the demuxer, the audio decoder and the software video fallback on Linux, macOS and Windows. Release archives ship FFmpeg as shared libraries built from the unmodified FFmpeg sources as **LGPL 2.1 or later only** (`--disable-gpl --disable-nonfree --disable-version3`, no x264, x265 or fdk-aac). The libraries are loaded dynamically, so you can replace them with your own build of the same major versions without rebuilding the application. Each archive carries `THIRD_PARTY_LICENSES`, the exact configure line and the source URL. See `vendor/README.md` for the full plan, how to build the libraries with `scripts/build-ffmpeg.sh`, and the note on codec patents for software H.264, HEVC and AAC decode. If you link FFmpeg statically into your own binary, the LGPL duties for that combined work are yours.
 
+### Migrating from the GStreamer decoders
+
+The GStreamer backends are removed. `lumina_video::media::moq_decoder::MoqGStreamerDecoder` no longer exists: use `MoqDecoder`, which decodes raw MoQ video through FFmpeg (software for now, so it does not keep the old hardware path). The `vendored-runtime` feature and the GStreamer bundle download are gone as well; Linux builds need the FFmpeg development libraries instead.
+
 ## API Overview
 
 ```rust

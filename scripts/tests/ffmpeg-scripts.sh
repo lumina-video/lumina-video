@@ -142,6 +142,16 @@ bench_script_refuses_a_backend_comparison_on_linux() {
     [ "$status" -ne 0 ] && printf '%s' "$out" | grep -qi 'same decoder'
 }
 
+bench_script_stops_when_the_benchmark_fails() {
+    local fake status=0 out
+    fake=$(mktemp)
+    printf '#!/bin/bash\necho "open failed" >&2\nexit 3\n' > "$fake"
+    chmod +x "$fake"
+    out=$(FFMPEG_BENCH_OS=Darwin bash "$root/scripts/bench-playback.sh" "$fake" /dev/null 1 1 2>&1) || status=$?
+    rm -f "$fake"
+    [ "$status" -ne 0 ] && printf '%s' "$out" | grep -q 'open failed' && ! printf '%s' "$out" | grep -q '^native 1'
+}
+
 bench_script_still_runs_on_macos() {
     local fake status=0
     fake=$(mktemp)
@@ -244,6 +254,7 @@ check ci_marks_the_prebuilt_windows_ffmpeg_as_tests_only ci_marks_the_prebuilt_w
 check windows_build_leaves_the_import_libraries_where_linkers_look windows_build_leaves_the_import_libraries_where_linkers_look
 check bench_script_refuses_a_backend_comparison_on_linux bench_script_refuses_a_backend_comparison_on_linux
 check bench_script_still_runs_on_macos bench_script_still_runs_on_macos
+check bench_script_stops_when_the_benchmark_fails bench_script_stops_when_the_benchmark_fails
 check build_script_always_verifies_the_source_hash build_script_always_verifies_the_source_hash
 check build_script_rejects_a_tarball_with_the_wrong_hash build_script_rejects_a_tarball_with_the_wrong_hash
 check build_script_installs_the_licence_text_into_the_prefix build_script_installs_the_licence_text_into_the_prefix

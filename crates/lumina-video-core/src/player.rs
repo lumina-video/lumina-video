@@ -28,6 +28,10 @@ use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
+pub(crate) fn ffmpeg_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("ffmpeg"))
+}
+
 /// Returns true if the URL points to a container format supported by AVFoundation.
 #[cfg(target_os = "ios")]
 fn is_avfoundation_supported_container(url: &str) -> bool {
@@ -235,10 +239,12 @@ impl CorePlayer {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 match crate::media_backend::default_providers() {
-                    Some(providers) => {
-                        crate::media_decoder::MediaVideoDecoder::open(&url, Arc::new(providers))
-                            .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>)
-                    }
+                    Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with(
+                        &url,
+                        Arc::new(providers),
+                        ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
+                    )
+                    .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
                     None => Err(VideoError::DecoderInit(
                         "no media backend is built, enable the ffmpeg feature".to_string(),
                     )),
@@ -247,8 +253,8 @@ impl CorePlayer {
 
             #[cfg(target_os = "windows")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                let force_ffmpeg = std::env::var("LUMINA_VIDEO_BACKEND")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("ffmpeg"));
+                let force_ffmpeg =
+                    ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref());
                 let ffmpeg =
                     |reason: &str| -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
                         tracing::info!("Using FFmpeg on Windows: {reason}");
@@ -1021,6 +1027,14 @@ mod tests {
         player.sync_speed();
         assert_eq!(player.speed(), 1.0);
         assert_eq!(player.scheduler().rate(), 1.0);
+    }
+
+    #[test]
+    fn the_ffmpeg_backend_request_turns_hardware_off() {
+        assert!(ffmpeg_requested(Some("ffmpeg")));
+        assert!(ffmpeg_requested(Some("FFmpeg")));
+        assert!(!ffmpeg_requested(Some("native")));
+        assert!(!ffmpeg_requested(None));
     }
 
     #[test]
