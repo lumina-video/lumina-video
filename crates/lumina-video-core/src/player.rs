@@ -449,6 +449,7 @@ impl CorePlayer {
 
     /// Starts playback with a specific mute state.
     pub fn play_with_muted(&mut self, muted: bool) {
+        self.audio_handle.set_muted(muted);
         if let Some(ref thread) = self.decode_thread {
             #[cfg(any(
                 target_os = "android",
@@ -1020,6 +1021,18 @@ mod tests {
         player.sync_speed();
         assert_eq!(player.speed(), 1.0);
         assert_eq!(player.scheduler().rate(), 1.0);
+    }
+
+    #[test]
+    fn play_with_muted_mutes_the_player_audio_handle() {
+        let mut player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(None, None)));
+        let audio = player.audio_handle().clone();
+        player.play_with_muted(true);
+        assert!(audio.is_muted());
+        assert_eq!(audio.effective_volume(), 0.0);
+        player.play_with_muted(false);
+        assert!(!audio.is_muted());
     }
 
     #[test]
