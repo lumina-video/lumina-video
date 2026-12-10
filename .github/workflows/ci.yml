@@ -108,6 +108,7 @@ jobs:
   test-macos:
     name: Test (macOS)
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -272,21 +273,35 @@ jobs:
   check-macos-extra:
     name: Check (iOS and MoQ, macOS)
     runs-on: macos-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
-      - name: Install FFmpeg and pkg-config
-        run: brew install ffmpeg pkg-config
+      - name: Install build tools
+        run: brew install nasm pkg-config dav1d libxml2
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-extra
-      - name: Set FFmpeg library paths
+      - name: Restore LGPL FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-lgpl
+          key: ffmpeg-lgpl-macos-${{ env.FFMPEG_VERSION }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: Build LGPL FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        env:
+          FFMPEG_TARGET_OS: macos
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-lgpl"
+      - name: Point the build at it
         run: |
-          FFMPEG_PREFIX=$(brew --prefix ffmpeg)
-          echo "PKG_CONFIG_PATH=${FFMPEG_PREFIX}/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=${FFMPEG_PREFIX}/lib:$LIBRARY_PATH" >> $GITHUB_ENV
+          {
+            echo "PKG_CONFIG_PATH=$PWD/ffmpeg-lgpl/lib/pkgconfig"
+            echo "LIBRARY_PATH=$PWD/ffmpeg-lgpl/lib"
+            echo "DYLD_LIBRARY_PATH=$PWD/ffmpeg-lgpl/lib"
+          } >> "$GITHUB_ENV"
       - run: cargo check -p lumina-video-ios --target aarch64-apple-ios-sim
       - run: cargo check -p lumina-video --features moq
 
