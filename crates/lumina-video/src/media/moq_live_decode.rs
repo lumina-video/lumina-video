@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use lumina_video_core::decode_path::DecodePathInfo;
 use lumina_video_core::media_backend::{
-    default_providers, MediaError, MediaProviders, Packet, PacketFactory, RawCodec, RawVideoSpec,
-    Receive, VideoDecode,
+    default_providers, MediaError, MediaProviders, PacketFactory, RawCodec, RawVideoSpec, Receive,
+    VideoDecode,
 };
 use lumina_video_core::media_decoder::open_raw_decoder;
 
@@ -151,12 +151,16 @@ impl LiveVideoDecoder {
             self.wait.recovering = false;
             self.wait.frames_waiting = 0;
         }
-        let packet: Packet = self.packets.packet(data, timestamp_us, keyframe);
-        self.decoder.send(&packet).map_err(media_error)?;
+        let packet = self.packets.fill(data, timestamp_us, keyframe);
+        self.decoder.send(packet).map_err(media_error)?;
         match self.decoder.receive().map_err(media_error)? {
             Receive::Item(frame) => Ok(Some(VideoFrame::new(frame.pts, frame.frame))),
             Receive::NeedInput | Receive::Finished => Ok(None),
         }
+    }
+
+    pub(crate) fn buffer_allocations(&self) -> u64 {
+        self.packets.buffer_allocations()
     }
 
     pub(crate) fn drain(&mut self) -> Vec<VideoFrame> {
@@ -294,6 +298,26 @@ pub(crate) mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn the_packet_buffer_is_reused_across_access_units() {
+        let Some((extradata, units)) = h264_access_units() else {
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut live =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
+        for (i, (data, key)) in units.iter().enumerate() {
+            live.decode(data, i as u64 * 40_000, *key, true).unwrap();
+        }
+        assert!(
+            live.buffer_allocations() <= 2,
+            "{} buffer allocations for {} access units",
+            live.buffer_allocations(),
+            units.len()
+        );
     }
 
     #[test]

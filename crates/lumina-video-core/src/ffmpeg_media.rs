@@ -225,6 +225,10 @@ impl PacketPayload for FfPacket {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
@@ -416,7 +420,7 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
                 scaler: None,
                 time_base: (1, 1_000_000),
             }),
-            packets: Box::new(FfPacketFactory),
+            packets: Box::new(FfPacketFactory::new()),
         })
     }
 
@@ -452,10 +456,20 @@ fn raw_codec_id(codec: RawCodec) -> ffmpeg::codec::Id {
     }
 }
 
-struct FfPacketFactory;
+struct FfPacketFactory {
+    reusable: Option<Packet>,
+    allocations: Arc<std::sync::atomic::AtomicU64>,
+}
 
-impl PacketFactory for FfPacketFactory {
-    fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet {
+impl FfPacketFactory {
+    fn new() -> Self {
+        Self {
+            reusable: None,
+            allocations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn fresh(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet {
         let mut packet = ffmpeg::Packet::copy(data);
         let ts = i64::try_from(pts_us).ok();
         packet.set_pts(ts);
@@ -471,6 +485,70 @@ impl PacketFactory for FfPacketFactory {
             keyframe,
             payload: Box::new(FfPacket(packet)),
         }
+    }
+
+    fn overwrite_in_place(packet: &mut ffmpeg::Packet, data: &[u8]) -> bool {
+        let padding = ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+        // SAFETY: the packet owns its AVBufferRef, so buf, its data and its size are valid; the buffer is rewritten only when this packet holds the sole reference, so the decoder cannot still read it, and the copy plus zeroed padding stay inside the buffer size that was just checked.
+        unsafe {
+            let raw = ffmpeg::packet::Mut::as_mut_ptr(packet);
+            let buf = (*raw).buf;
+            if buf.is_null() || ffi::av_buffer_get_ref_count(buf) != 1 {
+                return false;
+            }
+            if (*buf).size < data.len() + padding || (*raw).data.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (*raw).data, data.len());
+            std::ptr::write_bytes((*raw).data.add(data.len()), 0, padding);
+            (*raw).size = data.len() as i32;
+        }
+        true
+    }
+}
+
+impl PacketFactory for FfPacketFactory {
+    fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet {
+        self.fresh(data, pts_us, keyframe)
+    }
+
+    fn fill(&mut self, data: &[u8], pts_us: u64, keyframe: bool) -> &Packet {
+        let ts = i64::try_from(pts_us).ok();
+        let reused = match self.reusable.as_mut() {
+            Some(existing) => match existing.payload.as_any_mut().downcast_mut::<FfPacket>() {
+                Some(ff) => {
+                    if Self::overwrite_in_place(&mut ff.0, data) {
+                        ff.0.set_pts(ts);
+                        ff.0.set_dts(ts);
+                        ff.0.set_flags(if keyframe {
+                            ffmpeg::codec::packet::Flags::KEY
+                        } else {
+                            ffmpeg::codec::packet::Flags::empty()
+                        });
+                        existing.pts = ts;
+                        existing.dts = ts;
+                        existing.keyframe = keyframe;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !reused {
+            self.allocations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.reusable = Some(self.fresh(data, pts_us, keyframe));
+        }
+        self.reusable
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("a packet was just stored"))
+    }
+
+    fn buffer_allocations(&self) -> u64 {
+        self.allocations.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

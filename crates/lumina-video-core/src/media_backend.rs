@@ -161,6 +161,7 @@ impl ContainerInfo {
 pub trait PacketPayload: Send {
     fn bytes(&self) -> &[u8];
     fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
 pub struct Packet {
@@ -291,6 +292,8 @@ pub struct RawVideoSpec {
 
 pub trait PacketFactory: Send {
     fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet;
+    fn fill(&mut self, data: &[u8], pts_us: u64, keyframe: bool) -> &Packet;
+    fn buffer_allocations(&self) -> u64;
 }
 
 pub struct RawVideoDecoder {
