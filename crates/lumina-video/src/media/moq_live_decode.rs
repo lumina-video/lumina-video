@@ -159,6 +159,7 @@ impl LiveVideoDecoder {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn buffer_allocations(&self) -> u64 {
         self.packets.buffer_allocations()
     }
@@ -223,10 +224,6 @@ pub(crate) mod tests {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::env::temp_dir().join(format!("lumina-moq-live-{}-{tag}-{n}", std::process::id()))
-    }
-
-    fn build_access_units(dir: &std::path::Path) -> Result<(Bytes, Vec<AccessUnit>), String> {
-        build_access_units_with(dir, 0)
     }
 
     fn build_access_units_with(
