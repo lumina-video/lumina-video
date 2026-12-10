@@ -107,15 +107,20 @@ impl SinkCaps {
         self.passthrough.contains(&codec)
     }
 
+    fn limit(&self) -> u32 {
+        self.max_channels.max(1)
+    }
+
     pub fn output_channels(&self, source_channels: u32) -> u32 {
-        source_channels.clamp(1, self.max_channels)
+        source_channels.clamp(1, self.limit())
     }
 
     pub fn channel_mask_candidates(&self) -> Vec<u32> {
+        let limit = self.limit();
         let mut out = vec![1, 2, 6, 8];
-        out.retain(|c| *c <= self.max_channels);
-        if !out.contains(&self.max_channels) && self.max_channels > 1 {
-            out.push(self.max_channels);
+        out.retain(|c| *c <= limit);
+        if !out.contains(&limit) && limit > 1 {
+            out.push(limit);
         }
         out
     }
@@ -147,18 +152,19 @@ pub fn playability(
     sink: &SinkCaps,
     has_decoder: &dyn Fn(AudioCodec) -> bool,
 ) -> Playability {
-    if track.codec == AudioCodec::Other {
-        return Playability::Unavailable("The format is not recognised".into());
-    }
-    if !has_decoder(track.codec) && !sink.accepts_bitstream(track.codec) {
+    let downmix = track.channels > sink.limit();
+    let decodable = has_decoder(track.codec);
+    let as_is = !downmix && sink.accepts_bitstream(track.codec);
+    if !decodable && !as_is {
+        if track.codec == AudioCodec::Other {
+            return Playability::Unavailable("The format is not recognised".into());
+        }
         return Playability::Unavailable(format!(
             "No decoder for {} and the output does not take it as is",
             track.codec.display()
         ));
     }
-    Playability::Playable {
-        downmix: track.channels > sink.max_channels,
-    }
+    Playability::Playable { downmix }
 }
 
 fn language_matches(track: &TrackDesc, preferred: Option<&str>) -> bool {
@@ -179,9 +185,9 @@ fn score(track: &TrackDesc, sink: &SinkCaps, preferred: Option<&str>, downmix: b
     }
     if !downmix {
         s += 2_000;
-        s += i64::from(track.channels.min(sink.max_channels)) * 20;
+        s += i64::from(track.channels.min(sink.limit())) * 20;
     } else {
-        s -= i64::from(track.channels - sink.max_channels) * 20;
+        s -= i64::from(track.channels.saturating_sub(sink.limit())) * 20;
     }
     if matches!(track.codec, AudioCodec::TrueHd | AudioCodec::DtsHd)
         && !sink.accepts_bitstream(track.codec)
@@ -330,6 +336,48 @@ mod tests {
             choose_track(&only, &SinkCaps::pcm(2), None, &no_truehd),
             None
         );
+    }
+
+    #[test]
+    fn a_sink_with_zero_channels_never_panics_or_asks_for_zero() {
+        let sink = SinkCaps {
+            max_channels: 0,
+            passthrough: Vec::new(),
+        };
+        assert_eq!(sink.output_channels(6), 1);
+        assert_eq!(sink_channel_choices(&sink, 6), vec![1]);
+        assert!(sink.channel_mask_candidates().iter().all(|c| *c >= 1));
+        let track = t(0, AudioCodec::Aac, 6, "eng", true);
+        assert_eq!(
+            playability(&track, &sink, &all_decoders),
+            Playability::Playable { downmix: true }
+        );
+    }
+
+    #[test]
+    fn a_downmixed_track_that_the_sink_takes_as_a_bitstream_still_needs_a_decoder() {
+        let sink = SinkCaps {
+            max_channels: 2,
+            passthrough: vec![AudioCodec::TrueHd],
+        };
+        let track = t(0, AudioCodec::TrueHd, 8, "eng", true);
+        let none = |_: AudioCodec| false;
+        assert!(matches!(
+            playability(&track, &sink, &none),
+            Playability::Unavailable(_)
+        ));
+        let stereo = t(1, AudioCodec::TrueHd, 2, "eng", true);
+        assert!(playability(&stereo, &sink, &none).is_playable());
+    }
+
+    #[test]
+    fn a_track_with_no_display_category_plays_when_a_decoder_takes_it() {
+        let track = t(0, AudioCodec::Other, 2, "eng", true);
+        let sink = SinkCaps::pcm(2);
+        let takes_other = |c: AudioCodec| c == AudioCodec::Other;
+        assert!(playability(&track, &sink, &takes_other).is_playable());
+        let none = |_: AudioCodec| false;
+        assert!(!playability(&track, &sink, &none).is_playable());
     }
 
     #[test]
