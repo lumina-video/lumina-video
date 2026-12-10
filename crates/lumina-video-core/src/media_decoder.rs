@@ -1095,6 +1095,10 @@ impl MediaAudioDecoder {
         }
     }
 
+    pub fn is_eof(&self) -> bool {
+        self.eof
+    }
+
     pub fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
         let target = if self.relative {
             position.saturating_add(self.origin)

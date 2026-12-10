@@ -950,6 +950,17 @@ impl AudioTransport for crate::audio::AudioPlayer {
     feature = "ffmpeg",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
+const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 struct AudioWorkerState {
     first_samples: bool,
     resume_at: Option<Duration>,
@@ -972,6 +983,24 @@ impl AudioWorkerState {
             transport_playing: false,
             seeking: false,
             empty_decode_count: 0,
+        }
+    }
+
+    fn on_empty_decode(&mut self, terminal: bool) {
+        self.empty_decode_count += 1;
+        let max_empty = if self.seeking {
+            MAX_EMPTY_DECODES_SEEKING
+        } else {
+            MAX_EMPTY_DECODES_NORMAL
+        };
+        if terminal || (!self.seeking && self.empty_decode_count >= max_empty) {
+            self.playing = false;
+            self.seeking = false;
+        } else if self.empty_decode_count == max_empty {
+            tracing::warn!(
+                "Audio: still no frames after {} empty decodes during seek",
+                self.empty_decode_count
+            );
         }
     }
 
@@ -1156,8 +1185,6 @@ fn audio_thread_main(
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
     let mut state = AudioWorkerState::new();
-    const MAX_EMPTY_DECODES_SEEKING: u32 = 100; // Allow ~1s of empty decodes during seek
-    const MAX_EMPTY_DECODES_NORMAL: u32 = 10; // Only ~100ms for normal EOF detection
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -1218,29 +1245,7 @@ fn audio_thread_main(
                 samples
             }
             Ok(None) => {
-                state.empty_decode_count += 1;
-                let max_empty = if state.seeking {
-                    MAX_EMPTY_DECODES_SEEKING
-                } else {
-                    MAX_EMPTY_DECODES_NORMAL
-                };
-
-                if state.empty_decode_count >= max_empty {
-                    if state.seeking {
-                        tracing::warn!(
-                            "Audio: still no frames after {} empty decodes during seek",
-                            state.empty_decode_count
-                        );
-                        // Don't stop - keep trying during seek
-                    } else {
-                        // True EOF - stop playing
-                        tracing::debug!(
-                            "Audio: EOF reached after {} empty decodes",
-                            state.empty_decode_count
-                        );
-                        state.playing = false;
-                    }
-                }
+                state.on_empty_decode(decoder.is_eof());
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -3204,6 +3209,34 @@ mod tests {
             rig.play_seconds(0.26);
             assert_eq!(rig.handle.speed(), 2.0);
             assert_eq!(rig.handle.position(), Duration::from_millis(20_500));
+        }
+
+        #[test]
+        fn a_terminal_eof_after_a_seek_stops_the_worker_until_the_next_command() {
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            state.seeking = true;
+            state.on_empty_decode(true);
+            assert!(!state.playing);
+            assert!(!state.seeking);
+        }
+
+        #[test]
+        fn temporary_emptiness_during_a_seek_keeps_the_worker_polling() {
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            state.seeking = true;
+            for _ in 0..(MAX_EMPTY_DECODES_SEEKING * 2) {
+                state.on_empty_decode(false);
+            }
+            assert!(state.playing);
+            assert!(state.seeking);
+            let mut plain = AudioWorkerState::new();
+            plain.playing = true;
+            for _ in 0..MAX_EMPTY_DECODES_NORMAL {
+                plain.on_empty_decode(false);
+            }
+            assert!(!plain.playing);
         }
 
         #[test]

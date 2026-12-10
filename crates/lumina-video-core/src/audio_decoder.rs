@@ -121,6 +121,10 @@ mod imp {
                 .map_err(|e| AudioError::DecodeFailed(e.to_string()))
         }
 
+        pub fn is_eof(&self) -> bool {
+            self.inner.is_eof()
+        }
+
         pub fn seek(&mut self, position: Duration) -> Result<(), AudioError> {
             self.inner
                 .seek(position)
