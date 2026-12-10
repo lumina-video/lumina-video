@@ -24,7 +24,9 @@ file or http url
 
 ## Audio track choice
 
-`audio_policy` picks the default audio track by what can be played, not by the container's default flag. Its decoder query is now FFmpeg's: a track is playable when `AudioDecoderProvider::supports` accepts the stream (`decoder_query` in `media_decoder.rs`), and the sink is the stereo PCM output of the FFmpeg audio thread. `tracks_from_info` sets `AudioTrack::unavailable` with the reason for tracks nothing decodes, `MediaInfo::selected_audio` is the ranked pick, and `MediaAudioDecoder::open` opens the same track, so the track reported as selected is the track that plays. The old GStreamer element name query and the recorded sink caps are gone.
+`audio_policy` picks the default audio track by what can be played, not by the container's default flag. Its decoder query is now FFmpeg's: a track is playable when `AudioDecoderProvider::supports` accepts the stream (`decoder_query` in `media_decoder.rs`), and the sink is the stereo PCM output of the FFmpeg audio thread. `tracks_from_info` sets `AudioTrack::unavailable` with the reason for tracks nothing decodes, `MediaInfo::selected_audio` is the ranked pick, and `MediaAudioDecoder::open` opens the same track, so the track reported as selected is the track that plays. The old GStreamer element name query and the recorded sink caps are gone. Support is judged per stream, so two tracks of one codec can differ.
+
+`AudioTrack::unavailable` is `None` when the provider accepted the stream. Android and iOS also leave it `None` when they report no rejection reason, so `None` does not promise the track plays there. `MediaInfo::active_variant` is the variant the adaptive controller is playing now, and `MediaInfo::selected_variant` is the variant the user pinned, or `None` for automatic.
 
 ## Copies per frame on Linux
 
