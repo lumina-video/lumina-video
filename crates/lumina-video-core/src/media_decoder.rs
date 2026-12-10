@@ -313,6 +313,8 @@ pub struct MediaVideoDecoder {
     eof: bool,
     hardware_disabled: bool,
     path: DecodePathInfo,
+    hardware_errors: u32,
+    hardware_silent_packets: u32,
     adaptive: Option<Adaptive>,
     pending: Option<VideoFrame>,
     anchor: Option<(Instant, Duration)>,
@@ -322,6 +324,9 @@ pub struct MediaVideoDecoder {
 
 const PACING_LEAD: Duration = Duration::from_millis(300);
 const PACING_SLICE: Duration = Duration::from_millis(10);
+const HARDWARE_MAX_CONSECUTIVE_ERRORS: u32 = 3;
+const H264_MAX_DPB_FRAMES: u32 = 16;
+const HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT: u32 = 3 * H264_MAX_DPB_FRAMES;
 
 fn pacing_wait(
     anchor: Option<(Instant, Duration)>,
@@ -422,6 +427,8 @@ impl MediaVideoDecoder {
             eof: false,
             hardware_disabled,
             path,
+            hardware_errors: 0,
+            hardware_silent_packets: 0,
             adaptive,
             pending: None,
             anchor: None,
@@ -653,6 +660,8 @@ impl MediaVideoDecoder {
             .seek(position.saturating_add(self.origin))
             .map_err(video_error)?;
         self.decoder.flush();
+        self.hardware_errors = 0;
+        self.hardware_silent_packets = 0;
         self.eof = false;
         self.eof_sent = false;
         self.discard_until = Some(position);
@@ -661,13 +670,80 @@ impl MediaVideoDecoder {
         Ok(())
     }
 
+    fn hand_over_to_software(&mut self, why: String) -> Result<(), VideoError> {
+        tracing::warn!("hardware decoder failed, switching to software: {why}");
+        let options = DecoderOptions {
+            threads: std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(2),
+        };
+        let decoder = self
+            .providers
+            .software_video
+            .open(&self.video, options)
+            .map_err(video_error)?;
+        let resume = self.last_pts;
+        self.demuxer
+            .seek(resume.unwrap_or(Duration::ZERO).saturating_add(self.origin))
+            .map_err(video_error)?;
+        self.decoder = decoder;
+        self.discard_until = resume;
+        self.pending = None;
+        self.anchor = None;
+        self.eof = false;
+        self.eof_sent = false;
+        self.hardware_disabled = true;
+        self.hardware_errors = 0;
+        self.hardware_silent_packets = 0;
+        self.path = DecodePathInfo {
+            path: crate::decode_path::DecodePath::Software,
+            reason: DecodePathReason::HardwareFailedDuringPlayback(why),
+            switched_at: resume,
+        };
+        Ok(())
+    }
+
+    fn on_decoder_error(&mut self, e: MediaError) -> Result<(), VideoError> {
+        if self.path.is_software() {
+            return Err(video_error(e));
+        }
+        self.hardware_errors += 1;
+        if self.hardware_errors >= HARDWARE_MAX_CONSECUTIVE_ERRORS {
+            return self.hand_over_to_software(e.to_string());
+        }
+        Ok(())
+    }
+
+    fn note_packet_sent(&mut self) -> Result<(), VideoError> {
+        if self.path.is_software() {
+            return Ok(());
+        }
+        self.hardware_silent_packets += 1;
+        if self.hardware_silent_packets >= HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT {
+            return self.hand_over_to_software(format!(
+                "no frame after {} packets",
+                self.hardware_silent_packets
+            ));
+        }
+        Ok(())
+    }
+
     fn decode_raw(&mut self) -> Result<Option<VideoFrame>, VideoError> {
         if self.eof {
             return Ok(None);
         }
         loop {
-            match self.decoder.receive().map_err(video_error)? {
+            let received = match self.decoder.receive() {
+                Ok(received) => received,
+                Err(e) => {
+                    self.on_decoder_error(e)?;
+                    continue;
+                }
+            };
+            match received {
                 Receive::Item(frame) => {
+                    self.hardware_errors = 0;
+                    self.hardware_silent_packets = 0;
                     let pts = frame.pts.saturating_sub(self.origin);
                     if let Some(target) = self.discard_until {
                         if pts < target || (pts <= target && self.last_pts.is_some()) {
@@ -692,6 +768,7 @@ impl MediaVideoDecoder {
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
                             }
+                            self.note_packet_sent()?;
                         }
                         Some(p) => self.subtitle_packet(&p),
                         None => {
@@ -1539,6 +1616,163 @@ mod tests {
         for _ in 0..n {
             decoder.decode_next().expect("decode").expect("frame");
         }
+    }
+
+    struct FlakyHardwareDecoder {
+        queued: Option<Duration>,
+        frames_before_failure: Option<u32>,
+        stall_after: Option<u32>,
+        delivered: u32,
+        sent: u32,
+        height: u32,
+    }
+
+    impl VideoDecode for FlakyHardwareDecoder {
+        fn send(&mut self, packet: &Packet) -> Result<(), crate::media_backend::MediaError> {
+            self.sent += 1;
+            self.queued = Some(Duration::from_millis(packet.pts.unwrap_or(0) as u64));
+            Ok(())
+        }
+        fn drain(&mut self) {}
+        fn receive(
+            &mut self,
+        ) -> Result<Receive<crate::media_backend::DecodedVideo>, crate::media_backend::MediaError>
+        {
+            if let Some(limit) = self.frames_before_failure {
+                if self.delivered >= limit {
+                    return Err(crate::media_backend::MediaError::Decode(
+                        "device lost".into(),
+                    ));
+                }
+            }
+            if let Some(limit) = self.stall_after {
+                if self.delivered >= limit {
+                    self.queued = None;
+                    return Ok(Receive::NeedInput);
+                }
+            }
+            match self.queued.take() {
+                Some(pts) => {
+                    self.delivered += 1;
+                    Ok(Receive::Item(crate::media_backend::DecodedVideo {
+                        pts,
+                        frame: crate::video::DecodedFrame::Cpu(crate::video::CpuFrame {
+                            format: crate::video::PixelFormat::Yuv420p,
+                            width: self.height * 16 / 9,
+                            height: self.height,
+                            planes: Vec::new(),
+                        }),
+                    }))
+                }
+                None => Ok(Receive::NeedInput),
+            }
+        }
+        fn flush(&mut self) {
+            self.queued = None;
+        }
+    }
+
+    struct FlakyHardwareProvider {
+        frames_before_failure: Option<u32>,
+        stall_after: Option<u32>,
+    }
+
+    impl crate::media_backend::VideoDecoderProvider for FlakyHardwareProvider {
+        fn name(&self) -> &str {
+            "flaky-hw"
+        }
+        fn supports(&self, _: &StreamInfo) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_raw(&self, _: crate::media_backend::RawCodec) -> Result<(), String> {
+            Err("raw not supported".into())
+        }
+        fn open_raw(
+            &self,
+            _: &crate::media_backend::RawVideoSpec,
+        ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
+        {
+            Err(crate::media_backend::MediaError::Unsupported("raw".into()))
+        }
+        fn open(
+            &self,
+            stream: &StreamInfo,
+            _: crate::media_backend::DecoderOptions,
+        ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
+            Ok(Box::new(FlakyHardwareDecoder {
+                queued: None,
+                frames_before_failure: self.frames_before_failure,
+                stall_after: self.stall_after,
+                delivered: 0,
+                sent: 0,
+                height: stream.height,
+            }))
+        }
+    }
+
+    fn flaky_providers(
+        frames_before_failure: Option<u32>,
+        stall_after: Option<u32>,
+    ) -> Arc<MediaProviders> {
+        Arc::new(MediaProviders {
+            demuxer: Arc::new(FakeDemuxerProvider {
+                info: two_variant_info(),
+                seek_works: true,
+            }),
+            hardware_video: vec![Arc::new(FlakyHardwareProvider {
+                frames_before_failure,
+                stall_after,
+            })],
+            software_video: Arc::new(FakeVideoProvider),
+            audio: Arc::new(FakeAudioProvider),
+            subtitle: Arc::new(FakeSubtitleProvider),
+        })
+    }
+
+    fn pull_pts(decoder: &mut MediaVideoDecoder, n: usize) -> Vec<Duration> {
+        (0..n)
+            .map(|_| decoder.decode_next().expect("decode").expect("frame").pts)
+            .collect()
+    }
+
+    #[test]
+    fn a_hardware_decoder_that_fails_after_open_hands_over_to_software() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", flaky_providers(Some(5), None)).expect("open");
+        assert!(!decoder.decode_path().is_software());
+        let pts = pull_pts(&mut decoder, 12);
+        assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
+        let info = decoder.decode_path();
+        assert!(info.is_software());
+        assert!(matches!(
+            info.reason,
+            DecodePathReason::HardwareFailedDuringPlayback(ref why) if why.contains("device lost")
+        ));
+        assert_eq!(info.switched_at, Some(pts[4]));
+        assert_eq!(decoder.hw_accel_type(), HwAccelType::None);
+    }
+
+    #[test]
+    fn a_hardware_decoder_that_stops_producing_frames_hands_over_to_software() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", flaky_providers(None, Some(3))).expect("open");
+        let pts = pull_pts(&mut decoder, 10);
+        assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
+        let info = decoder.decode_path();
+        assert!(info.is_software());
+        assert!(matches!(
+            info.reason,
+            DecodePathReason::HardwareFailedDuringPlayback(ref why) if why.contains("no frame")
+        ));
+    }
+
+    #[test]
+    fn a_software_decoder_error_is_still_reported() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", fake_providers(two_variant_info(), true))
+                .expect("open");
+        assert!(decoder.decode_next().is_ok());
+        assert!(decoder.decode_path().is_software());
     }
 
     #[test]
