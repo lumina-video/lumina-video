@@ -355,7 +355,20 @@ impl MediaVideoDecoder {
         providers: Arc<MediaProviders>,
         hardware_disabled: bool,
     ) -> Result<Self, VideoError> {
-        let cancel = Arc::new(AtomicBool::new(false));
+        Self::open_with_cancel(
+            url,
+            providers,
+            hardware_disabled,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn open_with_cancel(
+        url: &str,
+        providers: Arc<MediaProviders>,
+        hardware_disabled: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, VideoError> {
         let mut demuxer = providers
             .demuxer
             .open_cancellable(url, Arc::clone(&cancel))
@@ -1889,6 +1902,22 @@ mod tests {
         decoder.select_variant(Some(0)).expect("switch");
         assert_eq!(decoder.hardware_silent_packets, 0);
         assert_eq!(decoder.hardware_errors, 0);
+    }
+
+    #[test]
+    fn the_caller_supplied_cancel_flag_is_the_one_the_decoder_exposes() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let decoder = MediaVideoDecoder::open_with_cancel(
+            "fake://vod",
+            flaky_providers(None, None),
+            false,
+            Arc::clone(&cancel),
+        )
+        .expect("open");
+        assert!(Arc::ptr_eq(
+            &decoder.cancel_handle().expect("flag"),
+            &cancel
+        ));
     }
 
     #[test]

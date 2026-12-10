@@ -132,6 +132,7 @@ pub struct CorePlayer {
     url: String,
     /// Background thread for async initialization
     init_thread: Option<std::thread::JoinHandle<()>>,
+    init_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Promise for async initialization result
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     /// Android player ID for multi-player frame isolation
@@ -169,6 +170,7 @@ impl CorePlayer {
             initialized: false,
             url: url.into(),
             init_thread: None,
+            init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -214,6 +216,7 @@ impl CorePlayer {
             initialized: true,
             url: url.into(),
             init_thread: None,
+            init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -235,6 +238,9 @@ impl CorePlayer {
         }
 
         let url = self.url.clone();
+        let init_cancel = Arc::clone(&self.init_cancel);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = &init_cancel;
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
@@ -278,10 +284,11 @@ impl CorePlayer {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 match crate::media_backend::default_providers() {
-                    Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with(
+                    Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with_cancel(
                         &url,
                         Arc::new(providers),
                         ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
+                        Arc::clone(&init_cancel),
                     )
                     .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
                     None => Err(VideoError::DecoderInit(
@@ -939,6 +946,8 @@ impl CorePlayer {
         }
         // Join init thread if still running to avoid leaking the handle
         if let Some(handle) = self.init_thread.take() {
+            self.init_cancel
+                .store(true, std::sync::atomic::Ordering::Release);
             let _ = handle.join();
         }
     }
@@ -1100,6 +1109,21 @@ mod tests {
         transfer_gain(&before, &worker);
         assert_eq!(worker.volume(), 35);
         assert!(worker.is_muted());
+    }
+
+    #[test]
+    fn stopping_a_player_cancels_an_init_that_is_still_opening() {
+        let mut player = CorePlayer::new("fake://stalled");
+        let flag = Arc::clone(&player.init_cancel);
+        player.init_thread = Some(std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        let started = Instant::now();
+        player.stop();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(player.init_thread.is_none());
     }
 
     #[test]
