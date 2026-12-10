@@ -311,6 +311,11 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         init()?;
         let location = input_location(url);
         let location = location.as_ref();
+        if location.contains('\0') {
+            return Err(MediaError::Open(format!(
+                "Failed to open {url}: embedded NUL"
+            )));
+        }
         let mut options = ffmpeg::Dictionary::new();
         if is_network_location(location) {
             options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
@@ -1092,6 +1097,13 @@ mod tests {
         assert_eq!(checked_pixel_format(yuv420p14).map(bit_depth_of), Some(14));
         assert_eq!(checked_pixel_format(yuv444p16).map(bit_depth_of), Some(16));
         assert_eq!(checked_pixel_format(yuv420p9).map(bit_depth_of), Some(9));
+    }
+
+    #[test]
+    fn an_escaped_nul_in_a_file_url_is_an_open_error_not_a_panic() {
+        let result = FfmpegDemuxerProvider
+            .open_cancellable("file:///tmp/a%00b.mp4", Arc::new(AtomicBool::new(false)));
+        assert!(matches!(result, Err(MediaError::Open(_))));
     }
 
     #[test]

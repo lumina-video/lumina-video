@@ -584,6 +584,8 @@ impl MediaVideoDecoder {
             a.active = variant;
         }
         self.path_handle.set(self.path.clone());
+        self.hardware_errors = 0;
+        self.hardware_silent_packets = 0;
         self.media
             .update(|m| m.active_variant = Some(variant as u32));
         Ok(())
@@ -694,11 +696,12 @@ impl MediaVideoDecoder {
             .open(&self.video, options)
             .map_err(video_error)?;
         let resume = self.last_pts;
+        let seek_to = resume.or(self.discard_until).unwrap_or(Duration::ZERO);
         self.demuxer
-            .seek(resume.unwrap_or(Duration::ZERO).saturating_add(self.origin))
+            .seek(seek_to.saturating_add(self.origin))
             .map_err(video_error)?;
         self.decoder = decoder;
-        self.discard_until = resume;
+        self.discard_until = resume.or(self.discard_until);
         self.pending = None;
         self.anchor = None;
         self.eof = false;
@@ -1843,6 +1846,31 @@ mod tests {
             DecodePathReason::HardwareFailedDuringPlayback(_)
         ));
         assert_eq!(published, decoder.decode_path());
+    }
+
+    #[test]
+    fn a_handover_before_the_first_frame_after_a_seek_keeps_the_seek_target() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", flaky_providers(None, None)).expect("open");
+        decoder.seek(Duration::from_secs(30)).expect("seek");
+        assert_eq!(decoder.last_pts, None);
+        decoder
+            .hand_over_to_software("lost".into())
+            .expect("handover");
+        assert_eq!(decoder.discard_until, Some(Duration::from_secs(30)));
+        assert_eq!(decoder.last_pts, None);
+    }
+
+    #[test]
+    fn a_new_decoder_from_a_variant_switch_starts_with_a_clean_watchdog() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", flaky_providers(None, None)).expect("open");
+        pull_pts(&mut decoder, 2);
+        decoder.hardware_silent_packets = HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT - 1;
+        decoder.hardware_errors = HARDWARE_MAX_CONSECUTIVE_ERRORS - 1;
+        decoder.select_variant(Some(0)).expect("switch");
+        assert_eq!(decoder.hardware_silent_packets, 0);
+        assert_eq!(decoder.hardware_errors, 0);
     }
 
     #[test]
