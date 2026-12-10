@@ -28,6 +28,32 @@ use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioSelectionRoute {
+    AudioWorker,
+    Dropped,
+    VideoDecoder,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn audio_selection_route(
+    has_audio_worker: bool,
+    audio_available: bool,
+) -> AudioSelectionRoute {
+    match (has_audio_worker, audio_available) {
+        (true, true) => AudioSelectionRoute::AudioWorker,
+        (true, false) => AudioSelectionRoute::Dropped,
+        (false, _) => AudioSelectionRoute::VideoDecoder,
+    }
+}
+
 pub(crate) fn ffmpeg_requested(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.eq_ignore_ascii_case("ffmpeg"))
 }
@@ -811,8 +837,10 @@ impl CorePlayer {
             feature = "ffmpeg",
             any(target_os = "linux", target_os = "macos", target_os = "windows")
         ))]
-        if self.audio_thread_alive() {
-            if let Some(ref audio_thread) = self.audio_thread {
+        if let Some(ref audio_thread) = self.audio_thread {
+            if audio_selection_route(true, self.audio_handle.is_available())
+                == AudioSelectionRoute::AudioWorker
+            {
                 audio_thread.select_audio(index);
             }
             return;
@@ -820,14 +848,6 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.select_audio(index);
         }
-    }
-
-    #[cfg(all(
-        feature = "ffmpeg",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
-    ))]
-    fn audio_thread_alive(&self) -> bool {
-        self.audio_thread.is_some() && self.audio_handle.is_available()
     }
 
     pub fn select_subtitle_track(&mut self, index: Option<u32>) {
@@ -1027,6 +1047,26 @@ mod tests {
         player.sync_speed();
         assert_eq!(player.speed(), 1.0);
         assert_eq!(player.scheduler().rate(), 1.0);
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn an_unavailable_audio_worker_owns_the_selection_and_drops_it() {
+        assert_eq!(
+            audio_selection_route(true, true),
+            AudioSelectionRoute::AudioWorker
+        );
+        assert_eq!(
+            audio_selection_route(true, false),
+            AudioSelectionRoute::Dropped
+        );
+        assert_eq!(
+            audio_selection_route(false, false),
+            AudioSelectionRoute::VideoDecoder
+        );
     }
 
     #[test]
