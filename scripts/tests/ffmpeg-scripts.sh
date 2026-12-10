@@ -194,6 +194,12 @@ packaging_workflow_takes_a_checksum_for_a_version_override() {
         grep -q 'FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}' "$root/.github/workflows/package-ffmpeg.yml"
 }
 
+ci_builds_the_macos_ffmpeg_once_before_both_macos_jobs() {
+    local wf="$root/.github/workflows/ci.yml"
+    grep -q '^  ffmpeg-macos:' "$wf" &&
+        [ "$(grep -c 'needs: ffmpeg-macos' "$wf")" -eq 2 ]
+}
+
 build_script_installs_the_licence_text_into_the_prefix() {
     grep -q 'COPYING.LGPLv2.1' "$root/scripts/build-ffmpeg.sh"
 }
@@ -271,6 +277,7 @@ check bench_script_still_runs_on_macos bench_script_still_runs_on_macos
 check bench_script_stops_when_the_benchmark_fails bench_script_stops_when_the_benchmark_fails
 check build_script_always_verifies_the_source_hash build_script_always_verifies_the_source_hash
 check build_script_rejects_a_tarball_with_the_wrong_hash build_script_rejects_a_tarball_with_the_wrong_hash
+check ci_builds_the_macos_ffmpeg_once_before_both_macos_jobs ci_builds_the_macos_ffmpeg_once_before_both_macos_jobs
 check build_script_installs_the_licence_text_into_the_prefix build_script_installs_the_licence_text_into_the_prefix
 check build_script_resolves_a_relative_prefix_before_changing_directory build_script_resolves_a_relative_prefix_before_changing_directory
 check packaging_workflow_takes_a_checksum_for_a_version_override packaging_workflow_takes_a_checksum_for_a_version_override

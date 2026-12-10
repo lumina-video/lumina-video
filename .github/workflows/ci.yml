@@ -105,9 +105,31 @@ jobs:
       - name: Run lumina-video tests
         run: cargo test --package lumina-video --package lumina-video-demo --verbose
 
+  ffmpeg-macos:
+    name: LGPL FFmpeg (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore LGPL FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-lgpl
+          key: ffmpeg-lgpl-macos-${{ env.FFMPEG_VERSION }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: Install build tools
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: brew install nasm pkg-config dav1d libxml2
+      - name: Build LGPL FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        env:
+          FFMPEG_TARGET_OS: macos
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-lgpl"
+
   test-macos:
     name: Test (macOS)
     runs-on: macos-latest
+    needs: ffmpeg-macos
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -273,6 +295,7 @@ jobs:
   check-macos-extra:
     name: Check (iOS and MoQ, macOS)
     runs-on: macos-latest
+    needs: ffmpeg-macos
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -307,7 +330,7 @@ jobs:
 
   ci-success:
     name: CI Success
-    needs: [fmt, licence-guard, clippy, test-linux, test-macos, test-windows, check-android, moq-linux, check-web, check-macos-extra]
+    needs: [fmt, licence-guard, clippy, test-linux, ffmpeg-macos, test-macos, test-windows, check-android, moq-linux, check-web, check-macos-extra]
     runs-on: ubuntu-latest
     if: always()
     steps:
