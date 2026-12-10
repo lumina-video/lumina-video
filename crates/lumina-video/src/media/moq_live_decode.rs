@@ -33,6 +33,42 @@ pub(crate) struct LiveVideoDecoder {
     path: DecodePathInfo,
     codec: RawCodec,
     awaiting_keyframe: bool,
+    wait: KeyframeWait,
+}
+
+const KEYFRAME_INTERVALS_BEFORE_RESUBSCRIBE: u32 = 2;
+
+#[derive(Default)]
+struct KeyframeWait {
+    seen_keyframe: bool,
+    frames_since_keyframe: u32,
+    interval: Option<u32>,
+    recovering: bool,
+    frames_waiting: u32,
+}
+
+impl KeyframeWait {
+    fn observe(&mut self, keyframe: bool) {
+        if keyframe {
+            if self.seen_keyframe {
+                self.interval = Some(self.frames_since_keyframe);
+            }
+            self.seen_keyframe = true;
+            self.frames_since_keyframe = 1;
+        } else {
+            self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
+        }
+    }
+
+    fn budget(&self) -> u32 {
+        self.interval.map_or(1, |i| {
+            i.saturating_mul(KEYFRAME_INTERVALS_BEFORE_RESUBSCRIBE)
+        })
+    }
+
+    fn overdue(&self) -> bool {
+        self.recovering && self.frames_waiting >= self.budget()
+    }
 }
 
 impl LiveVideoDecoder {
@@ -69,11 +105,24 @@ impl LiveVideoDecoder {
             path,
             codec,
             awaiting_keyframe: true,
+            wait: KeyframeWait::default(),
         })
     }
 
     pub(crate) fn path(&self) -> &DecodePathInfo {
         &self.path
+    }
+
+    pub(crate) fn keyframe_interval(&self) -> Option<u32> {
+        self.wait.interval
+    }
+
+    pub(crate) fn recovery_overdue(&self) -> bool {
+        self.wait.overdue()
+    }
+
+    pub(crate) fn note_recovery_requested(&mut self) {
+        self.wait.frames_waiting = 0;
     }
 
     pub(crate) fn decode(
@@ -83,8 +132,12 @@ impl LiveVideoDecoder {
         keyframe: bool,
         has_extradata: bool,
     ) -> Result<Option<VideoFrame>, VideoError> {
+        self.wait.observe(keyframe);
         if self.awaiting_keyframe {
             if !keyframe {
+                if self.wait.recovering {
+                    self.wait.frames_waiting = self.wait.frames_waiting.saturating_add(1);
+                }
                 return Err(VideoError::DecodeFailed(
                     "Waiting for keyframe before decoding".into(),
                 ));
@@ -95,6 +148,8 @@ impl LiveVideoDecoder {
                 ));
             }
             self.awaiting_keyframe = false;
+            self.wait.recovering = false;
+            self.wait.frames_waiting = 0;
         }
         let packet: Packet = self.packets.packet(data, timestamp_us, keyframe);
         self.decoder.send(&packet).map_err(media_error)?;
@@ -107,6 +162,8 @@ impl LiveVideoDecoder {
     pub(crate) fn resync(&mut self) {
         self.decoder.flush();
         self.awaiting_keyframe = true;
+        self.wait.recovering = true;
+        self.wait.frames_waiting = 0;
     }
 }
 
@@ -120,7 +177,7 @@ fn media_error(e: MediaError) -> VideoError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -143,13 +200,22 @@ mod tests {
         assert!(!annex_b_start(&[0, 0, 0, 5, 0x65]));
     }
 
-    type AccessUnit = (Vec<u8>, bool);
+    pub(crate) type AccessUnit = (Vec<u8>, bool);
 
-    fn h264_access_units() -> Option<(Bytes, Vec<AccessUnit>)> {
-        let dir = std::env::temp_dir().join(format!("lumina-moq-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
+    fn fixture_required() -> bool {
+        std::env::var("LUMINA_REQUIRE_FIXTURES").is_ok_and(|v| v != "0" && !v.is_empty())
+    }
+
+    fn fixture_scratch(tag: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::env::temp_dir().join(format!("lumina-moq-live-{}-{tag}-{n}", std::process::id()))
+    }
+
+    fn build_access_units(dir: &std::path::Path) -> Result<(Bytes, Vec<AccessUnit>), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("scratch dir: {e}"))?;
         let mp4 = dir.join("live.mp4");
-        let ok = std::process::Command::new("ffmpeg")
+        let status = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2"])
             .args([
@@ -163,26 +229,134 @@ mod tests {
             .args(["-g", "25", "-bf", "0"])
             .arg(&mp4)
             .status()
-            .ok()?
-            .success();
-        if !ok {
-            return None;
+            .map_err(|e| format!("run ffmpeg: {e}"))?;
+        if !status.success() {
+            return Err("ffmpeg could not encode the fixture".into());
         }
-        let providers = default_providers()?;
-        let mut demux = providers.demuxer.open(mp4.to_str()?).ok()?;
+        let providers = default_providers().ok_or("no providers")?;
+        let mut demux = providers
+            .demuxer
+            .open(mp4.to_str().ok_or("path")?)
+            .map_err(|e| format!("open fixture: {e}"))?;
         let video = demux
             .info()
-            .best(lumina_video_core::media_backend::StreamKind::Video)?
+            .best(lumina_video_core::media_backend::StreamKind::Video)
+            .ok_or("no video stream")?
             .clone();
         let extradata = Bytes::from(video.extradata.clone());
         let mut units = Vec::new();
-        while let Ok(Some(p)) = demux.read() {
-            if p.stream == video.index {
-                units.push((p.bytes().to_vec(), p.keyframe));
+        loop {
+            match demux.read() {
+                Ok(Some(p)) => {
+                    if p.stream == video.index {
+                        units.push((p.bytes().to_vec(), p.keyframe));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(format!("read fixture: {e}")),
             }
         }
-        std::fs::remove_dir_all(dir).ok();
-        Some((extradata, units))
+        if units.len() != 50 {
+            return Err(format!("fixture has {} access units, want 50", units.len()));
+        }
+        Ok((extradata, units))
+    }
+
+    pub(crate) fn h264_access_units() -> Option<(Bytes, Vec<AccessUnit>)> {
+        let dir = fixture_scratch("au");
+        let built = build_access_units(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        match built {
+            Ok(fixture) => Some(fixture),
+            Err(why) if fixture_required() => panic!("required MoQ fixture failed: {why}"),
+            Err(why) => {
+                eprintln!("skipping, {why}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_of_delta_frames_after_an_error_asks_for_a_resubscribe_within_the_group_size() {
+        let Some((extradata, units)) = h264_access_units() else {
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut live =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
+        for (i, (data, key)) in units.iter().take(30).enumerate() {
+            live.decode(data, i as u64 * 40_000, *key, true).unwrap();
+        }
+        assert_eq!(live.keyframe_interval(), Some(25));
+        live.resync();
+        let delta: Vec<_> = units.iter().filter(|(_, key)| !key).collect();
+        let mut asked_after = None;
+        for (n, (data, _)) in delta.iter().cycle().take(200).enumerate() {
+            assert!(live.decode(data, n as u64 * 40_000, false, true).is_err());
+            if live.recovery_overdue() {
+                asked_after = Some(n + 1);
+                break;
+            }
+        }
+        assert_eq!(asked_after, Some(50));
+        live.note_recovery_requested();
+        assert!(!live.recovery_overdue());
+        let (key_data, _) = &units[0];
+        assert!(live.decode(key_data, 0, true, true).unwrap().is_some());
+        assert!(!live.recovery_overdue());
+    }
+
+    #[test]
+    fn a_short_wait_for_a_keyframe_after_an_error_does_not_ask_for_a_resubscribe() {
+        let Some((extradata, units)) = h264_access_units() else {
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut live =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
+        for (i, (data, key)) in units.iter().take(30).enumerate() {
+            live.decode(data, i as u64 * 40_000, *key, true).unwrap();
+        }
+        live.resync();
+        for (i, (data, key)) in units.iter().skip(30).enumerate() {
+            let _ = live.decode(data, 1_200_000 + i as u64 * 40_000, *key, true);
+            assert!(!live.recovery_overdue());
+        }
+    }
+
+    #[test]
+    fn the_first_wait_for_a_keyframe_at_startup_is_not_a_recovery() {
+        let Some((extradata, units)) = h264_access_units() else {
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut live =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
+        let (delta, _) = units.iter().find(|(_, key)| !key).cloned().unwrap();
+        for n in 0..200 {
+            assert!(live.decode(&delta, n * 40_000, false, true).is_err());
+            assert!(!live.recovery_overdue());
+        }
+    }
+
+    #[test]
+    fn a_waiting_decoder_with_no_known_group_size_asks_at_once() {
+        let Some((extradata, units)) = h264_access_units() else {
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut live =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
+        assert!(live.decode(&units[0].0, 0, true, true).unwrap().is_some());
+        assert_eq!(live.keyframe_interval(), None);
+        live.resync();
+        let (delta, _) = units.iter().find(|(_, key)| !key).cloned().unwrap();
+        assert!(live.decode(&delta, 40_000, false, true).is_err());
+        assert!(live.recovery_overdue());
     }
 
     #[test]
