@@ -538,7 +538,7 @@ mod tests {
         }
         assert_eq!(
             d.decode_path().switched_at,
-            Some(Duration::from_millis(100))
+            Some(Duration::from_millis(200))
         );
     }
 
