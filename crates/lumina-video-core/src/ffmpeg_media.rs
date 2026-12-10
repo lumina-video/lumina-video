@@ -64,16 +64,12 @@ fn checked_pixel_format(raw: i32) -> Option<ffmpeg::format::Pixel> {
 }
 
 fn bit_depth_of(format: ffmpeg::format::Pixel) -> u8 {
-    let name = format.descriptor().map(|d| d.name()).unwrap_or("");
-    if name.contains("16") {
-        16
-    } else if name.contains("12") {
-        12
-    } else if name.contains("10") {
-        10
-    } else {
-        8
-    }
+    let Some(descriptor) = format.descriptor() else {
+        return 8;
+    };
+    // SAFETY: the descriptor wraps a non null pointer to a static AVPixFmtDescriptor owned by libavutil.
+    let depth = unsafe { (*descriptor.as_ptr()).comp[0].depth };
+    u8::try_from(depth).ok().filter(|d| *d > 0).unwrap_or(8)
 }
 
 fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
@@ -242,15 +238,48 @@ fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
 
 pub struct FfmpegDemuxerProvider;
 
-pub fn input_location(url: &str) -> &str {
+pub fn input_location(url: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     match url.strip_prefix("file://") {
-        Some(path) if cfg!(windows) => path
-            .strip_prefix('/')
-            .filter(|p| p.get(1..2) == Some(":"))
-            .unwrap_or(path),
-        Some(path) => path,
-        None => url,
+        Some(path) => {
+            let path = if cfg!(windows) {
+                path.strip_prefix('/')
+                    .filter(|p| p.get(1..2) == Some(":"))
+                    .unwrap_or(path)
+            } else {
+                path
+            };
+            Cow::Owned(percent_decode(path))
+        }
+        None => Cow::Borrowed(url),
     }
+}
+
+fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        let escaped = (b == b'%')
+            .then(|| {
+                let hi = bytes.get(i + 1).copied().and_then(hex)?;
+                let lo = bytes.get(i + 2).copied().and_then(hex)?;
+                Some(hi * 16 + lo)
+            })
+            .flatten();
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| path.to_string())
 }
 
 const NETWORK_READ_TIMEOUT_US: &str = "15000000";
@@ -277,13 +306,14 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
     ) -> Result<Box<dyn Demuxer>, MediaError> {
         init()?;
         let location = input_location(url);
+        let location = location.as_ref();
         let mut options = ffmpeg::Dictionary::new();
         if is_network_location(location) {
             options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
             options.set("timeout", NETWORK_READ_TIMEOUT_US);
         }
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
-            &location,
+            location,
             move || cancel.load(Ordering::Acquire),
             options,
         )
@@ -911,6 +941,25 @@ mod tests {
         assert_eq!(checked_pixel_format(yuv420p).map(bit_depth_of), Some(8));
         assert_eq!(checked_pixel_format(yuv420p10).map(bit_depth_of), Some(10));
         assert_eq!(checked_pixel_format(yuv420p12).map(bit_depth_of), Some(12));
+        let yuv420p14 = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P14LE as i32;
+        let yuv444p16 = ffi::AVPixelFormat::AV_PIX_FMT_YUV444P16LE as i32;
+        let yuv420p9 = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P9LE as i32;
+        assert_eq!(checked_pixel_format(yuv420p14).map(bit_depth_of), Some(14));
+        assert_eq!(checked_pixel_format(yuv444p16).map(bit_depth_of), Some(16));
+        assert_eq!(checked_pixel_format(yuv420p9).map(bit_depth_of), Some(9));
+    }
+
+    #[test]
+    fn file_urls_are_decoded_into_paths() {
+        assert_eq!(
+            input_location("file:///tmp/my%20clip.mp4"),
+            "/tmp/my clip.mp4"
+        );
+        assert_eq!(input_location("/tmp/my%20clip.mp4"), "/tmp/my%20clip.mp4");
+        assert_eq!(
+            input_location("https://host/a%20b.mp4"),
+            "https://host/a%20b.mp4"
+        );
     }
 
     #[test]
