@@ -150,10 +150,10 @@ impl Playability {
 pub fn playability(
     track: &TrackDesc,
     sink: &SinkCaps,
-    has_decoder: &dyn Fn(AudioCodec) -> bool,
+    has_decoder: &dyn Fn(&TrackDesc) -> bool,
 ) -> Playability {
     let downmix = track.channels > sink.limit();
-    let decodable = has_decoder(track.codec);
+    let decodable = has_decoder(track);
     let as_is = !downmix && sink.accepts_bitstream(track.codec);
     if !decodable && !as_is {
         if track.codec == AudioCodec::Other {
@@ -204,7 +204,7 @@ pub fn rank_tracks(
     tracks: &[TrackDesc],
     sink: &SinkCaps,
     preferred_language: Option<&str>,
-    has_decoder: &dyn Fn(AudioCodec) -> bool,
+    has_decoder: &dyn Fn(&TrackDesc) -> bool,
 ) -> Vec<(u32, Playability)> {
     let mut rows: Vec<(i64, u32, Playability)> = tracks
         .iter()
@@ -227,7 +227,7 @@ pub fn choose_track(
     tracks: &[TrackDesc],
     sink: &SinkCaps,
     preferred_language: Option<&str>,
-    has_decoder: &dyn Fn(AudioCodec) -> bool,
+    has_decoder: &dyn Fn(&TrackDesc) -> bool,
 ) -> Option<u32> {
     rank_tracks(tracks, sink, preferred_language, has_decoder)
         .into_iter()
@@ -265,7 +265,7 @@ mod tests {
         }
     }
 
-    fn all_decoders(_: AudioCodec) -> bool {
+    fn all_decoders(_: &TrackDesc) -> bool {
         true
     }
 
@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn tracks_without_a_decoder_or_passthrough_are_unavailable_and_never_chosen() {
-        let no_truehd = |c: AudioCodec| c != AudioCodec::TrueHd;
+        let no_truehd = |t: &TrackDesc| t.codec != AudioCodec::TrueHd;
         let tracks = vec![
             t(0, AudioCodec::TrueHd, 8, "eng", true),
             t(1, AudioCodec::Aac, 2, "eng", false),
@@ -361,7 +361,7 @@ mod tests {
             passthrough: vec![AudioCodec::TrueHd],
         };
         let track = t(0, AudioCodec::TrueHd, 8, "eng", true);
-        let none = |_: AudioCodec| false;
+        let none = |_: &TrackDesc| false;
         assert!(matches!(
             playability(&track, &sink, &none),
             Playability::Unavailable(_)
@@ -374,9 +374,9 @@ mod tests {
     fn a_track_with_no_display_category_plays_when_a_decoder_takes_it() {
         let track = t(0, AudioCodec::Other, 2, "eng", true);
         let sink = SinkCaps::pcm(2);
-        let takes_other = |c: AudioCodec| c == AudioCodec::Other;
+        let takes_other = |t: &TrackDesc| t.codec == AudioCodec::Other;
         assert!(playability(&track, &sink, &takes_other).is_playable());
-        let none = |_: AudioCodec| false;
+        let none = |_: &TrackDesc| false;
         assert!(!playability(&track, &sink, &none).is_playable());
     }
 

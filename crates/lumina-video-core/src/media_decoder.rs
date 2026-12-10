@@ -139,11 +139,11 @@ fn track_descs(candidates: &[&StreamInfo]) -> Vec<TrackDesc> {
 fn decoder_query<'a>(
     candidates: &'a [&'a StreamInfo],
     provider: &'a dyn AudioDecoderProvider,
-) -> impl Fn(AudioCodec) -> bool + 'a {
-    move |codec| {
+) -> impl Fn(&TrackDesc) -> bool + 'a {
+    move |track| {
         candidates
-            .iter()
-            .any(|s| AudioCodec::classify(&s.codec) == codec && provider.supports(s).is_ok())
+            .get(track.index as usize)
+            .is_some_and(|s| provider.supports(s).is_ok())
     }
 }
 
@@ -511,6 +511,12 @@ impl MediaVideoDecoder {
         self.adaptive.as_ref().map(|a| a.abr.current())
     }
 
+    fn resync_abr_to_active(&mut self) {
+        if let Some(a) = self.adaptive.as_mut() {
+            a.abr.pin(a.active);
+        }
+    }
+
     fn switch_variant(&mut self, variant: usize) -> Result<(), VideoError> {
         let Some(adaptive) = self.adaptive.as_ref() else {
             return Ok(());
@@ -526,7 +532,8 @@ impl MediaVideoDecoder {
             .and_then(|i| self.info.streams.get(i))
             .cloned()
             .ok_or_else(|| VideoError::Generic(format!("no variant {variant}")))?;
-        let (decoder, path) = Self::pick_decoder(&self.providers, &stream, self.hardware_disabled)?;
+        let (decoder, path) = Self::pick_decoder(&self.providers, &stream, self.hardware_disabled)
+            .inspect_err(|_| self.resync_abr_to_active())?;
         tracing::info!(
             "variant switch {:?} -> {variant} ({}x{})",
             self.adaptive.as_ref().map(|a| a.active),
@@ -888,10 +895,14 @@ impl VideoDecoderBackend for MediaVideoDecoder {
     }
 
     fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
-        let Some(adaptive) = self.adaptive.as_mut() else {
+        let Some(adaptive) = self.adaptive.as_ref() else {
             return Err(VideoError::UnsupportedFormat(
                 "stream is not adaptive".to_string(),
             ));
+        };
+        let previous = (adaptive.pinned, self.media.snapshot().selected_variant);
+        let Some(adaptive) = self.adaptive.as_mut() else {
+            return Ok(());
         };
         match index {
             None => adaptive.pinned = None,
@@ -905,7 +916,13 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         }
         self.media.update(|m| m.selected_variant = index);
         if let Some(i) = index {
-            self.switch_variant(i as usize)?;
+            if let Err(e) = self.switch_variant(i as usize) {
+                if let Some(a) = self.adaptive.as_mut() {
+                    a.pinned = previous.0;
+                }
+                self.media.update(|m| m.selected_variant = previous.1);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1405,6 +1422,31 @@ mod tests {
 
     struct CodecAudioProvider(&'static [&'static str]);
 
+    struct RejectsStreamsProvider(&'static [usize]);
+
+    impl crate::media_backend::AudioDecoderProvider for RejectsStreamsProvider {
+        fn name(&self) -> &str {
+            "rejects-streams"
+        }
+        fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
+            if self.0.contains(&stream.index) {
+                Err(format!("stream {} is not supported", stream.index))
+            } else {
+                Ok(())
+            }
+        }
+        fn open(
+            &self,
+            _: &StreamInfo,
+            _: AudioOutput,
+        ) -> Result<Box<dyn crate::media_backend::AudioDecode>, crate::media_backend::MediaError>
+        {
+            Err(crate::media_backend::MediaError::Unsupported(
+                "audio".into(),
+            ))
+        }
+    }
+
     impl crate::media_backend::AudioDecoderProvider for CodecAudioProvider {
         fn name(&self) -> &str {
             "codecs"
@@ -1444,6 +1486,25 @@ mod tests {
             ..Default::default()
         };
         let provider = CodecAudioProvider(&["aac"]);
+        assert_eq!(preferred_audio_stream(&info, &provider), Some(2));
+        let media = MediaInfoHandle::new();
+        tracks_from_info(&info, &media, &provider);
+        let snap = media.snapshot();
+        assert!(snap.audio_tracks[0].unavailable.is_some());
+        assert!(snap.audio_tracks[1].unavailable.is_none());
+        assert_eq!(snap.selected_audio, Some(1));
+    }
+
+    #[test]
+    fn support_is_judged_per_stream_not_per_codec() {
+        let mut first = audio_codec(1, "dts");
+        first.default = true;
+        let second = audio_codec(2, "dts");
+        let info = ContainerInfo {
+            streams: vec![video(0, 360), first, second],
+            ..Default::default()
+        };
+        let provider = RejectsStreamsProvider(&[1]);
         assert_eq!(preferred_audio_stream(&info, &provider), Some(2));
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, &provider);
@@ -1773,6 +1834,89 @@ mod tests {
                 .expect("open");
         assert!(decoder.decode_next().is_ok());
         assert!(decoder.decode_path().is_software());
+    }
+
+    #[test]
+    fn a_refused_manual_switch_does_not_leave_the_stream_pinned() {
+        let providers = fake_providers(two_variant_info(), false);
+        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
+        pull_frames(&mut decoder, 2);
+        assert!(decoder.select_variant(Some(0)).is_err());
+        let snap = decoder.media_info().expect("media").snapshot();
+        assert_eq!(snap.selected_variant, None);
+        assert_eq!(snap.active_variant, Some(1));
+        assert!(decoder
+            .adaptive
+            .as_ref()
+            .is_some_and(|a| a.pinned.is_none()));
+    }
+
+    #[test]
+    fn pinning_the_active_variant_still_establishes_the_pin() {
+        let providers = fake_providers(two_variant_info(), true);
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        pull_frames(&mut decoder, 2);
+        decoder.select_variant(Some(1)).expect("pin");
+        let snap = decoder.media_info().expect("media").snapshot();
+        assert_eq!(snap.selected_variant, Some(1));
+        assert!(decoder
+            .adaptive
+            .as_ref()
+            .is_some_and(|a| a.pinned == Some(1)));
+    }
+
+    #[test]
+    fn the_abr_follows_the_active_variant_when_no_decoder_can_open_the_target() {
+        let mut providers = fake_providers(two_variant_info(), true);
+        if let Some(p) = Arc::get_mut(&mut providers) {
+            p.software_video = Arc::new(OpensOnlyHeight(180));
+        }
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        pull_frames(&mut decoder, 2);
+        assert_eq!(decoder.abr_current(), Some(1));
+        if let Some(a) = decoder.adaptive.as_mut() {
+            a.abr.pin(0);
+        }
+        assert_eq!(decoder.abr_current(), Some(0));
+        assert!(decoder.switch_variant(0).is_err());
+        assert_eq!(decoder.active_variant(), Some(1));
+        assert_eq!(decoder.abr_current(), Some(1));
+    }
+
+    struct OpensOnlyHeight(u32);
+
+    impl crate::media_backend::VideoDecoderProvider for OpensOnlyHeight {
+        fn name(&self) -> &str {
+            "one-height"
+        }
+        fn supports(&self, _: &StreamInfo) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_raw(&self, _: crate::media_backend::RawCodec) -> Result<(), String> {
+            Err("raw not supported".into())
+        }
+        fn open_raw(
+            &self,
+            _: &crate::media_backend::RawVideoSpec,
+        ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
+        {
+            Err(crate::media_backend::MediaError::Unsupported("raw".into()))
+        }
+        fn open(
+            &self,
+            stream: &StreamInfo,
+            _: crate::media_backend::DecoderOptions,
+        ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
+            if stream.height != self.0 {
+                return Err(crate::media_backend::MediaError::Unsupported(
+                    "height".into(),
+                ));
+            }
+            Ok(Box::new(FakeDecoder {
+                queued: None,
+                height: stream.height,
+            }))
+        }
     }
 
     #[test]
