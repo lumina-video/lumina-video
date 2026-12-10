@@ -149,12 +149,14 @@ fn serve_inner(
 }
 
 pub fn ffmpeg_available() -> bool {
-    let present = fixture_encoder_present();
-    assert!(
-        present || !fixtures_required(),
-        "LUMINA_REQUIRE_FIXTURES is set but no `ffmpeg` program is on PATH, so the fixture tests would be skipped"
-    );
-    present
+    let missing = missing_fixture_encoder();
+    if let Some(encoder) = &missing {
+        assert!(
+            !fixtures_required(),
+            "LUMINA_REQUIRE_FIXTURES is set but the `ffmpeg` program on PATH has no `{encoder}` encoder (or there is no such program), so the fixture tests would be skipped. Put a full FFmpeg build with libx264 and aac first on PATH for the tests; it is used only to make fixtures and is never linked or shipped."
+        );
+    }
+    missing.is_none()
 }
 
 pub fn fixtures_required() -> bool {
@@ -169,29 +171,22 @@ pub fn fixture_failed(what: &str) {
     eprintln!("{what}, skipping");
 }
 
-fn fixture_encoder_present() -> bool {
+fn missing_fixture_encoder() -> Option<&'static str> {
     let Ok(output) = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .output()
     else {
-        return false;
+        return Some("libx264");
     };
     if !output.status.success() {
-        return false;
+        return Some("libx264");
     }
     let listing = String::from_utf8_lossy(&output.stdout);
-    for encoder in ["libx264", "aac"] {
-        let present = listing
+    ["libx264", "aac"].into_iter().find(|encoder| {
+        !listing
             .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some(encoder));
-        assert!(
-            present,
-            "the `ffmpeg` program on PATH has no `{encoder}` encoder, so the test fixtures cannot be made. \
-             Put a full FFmpeg build with libx264 and aac first on PATH for the tests; \
-             it is used only to make fixtures and is never linked or shipped."
-        );
-    }
-    true
+            .any(|line| line.split_whitespace().nth(1) == Some(*encoder))
+    })
 }
 
 pub fn scratch_dir(name: &str) -> PathBuf {
