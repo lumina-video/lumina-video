@@ -23,7 +23,9 @@
         ffmpegLgpl = (pkgs.ffmpeg-headless.override {
           withGPL = false;
           withGPLv3 = false;
+          withVersion3 = false;
           withUnfree = false;
+          withXml2 = true;
           withSmallBuild = true;
         });
         mediaDeps = [ ffmpegLgpl ];

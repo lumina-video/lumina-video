@@ -14,7 +14,9 @@ if [ -n "$out" ]; then
         exit 1
     fi
     mkdir -p "$out"
-    cp "$prefix/COPYING.LGPLv2.1" "$out/COPYING.LGPLv2.1"
+    if [ ! "$prefix/COPYING.LGPLv2.1" -ef "$out/COPYING.LGPLv2.1" ]; then
+        cp "$prefix/COPYING.LGPLv2.1" "$out/COPYING.LGPLv2.1"
+    fi
 fi
 
 cat <<EOF

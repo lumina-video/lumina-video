@@ -174,6 +174,48 @@ build_script_installs_the_licence_text_into_the_prefix() {
     grep -q 'COPYING.LGPLv2.1' "$root/scripts/build-ffmpeg.sh"
 }
 
+licence_script_accepts_the_prefix_as_the_output_directory() {
+    local work
+    work=$(mktemp -d)
+    fake_prefix "$work/prefix"
+    echo 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1' > "$work/prefix/COPYING.LGPLv2.1"
+    local status=0
+    bash "$root/scripts/write-third-party-licenses.sh" "$work/prefix" "$work/prefix" > "$work/out.txt" 2>/dev/null || status=1
+    grep -q 'COPYING.LGPLv2.1' "$work/out.txt" || status=1
+    [ -f "$work/prefix/COPYING.LGPLv2.1" ] || status=1
+    rm -rf "$work"
+    return $status
+}
+
+guard_rejects_an_enabled_version3_in_a_nix_file() {
+    local copy
+    copy=$(mktemp -d)
+    mkdir -p "$copy/scripts"
+    cp "$root/scripts/check-no-gpl-ffmpeg.sh" "$root/scripts/build-ffmpeg.sh" "$copy/scripts/"
+    printf '{ ffmpeg = pkgs.ffmpeg-headless.override { withVersion3 = true; }; }\n' > "$copy/flake.nix"
+    local status=0
+    bash "$copy/scripts/check-no-gpl-ffmpeg.sh" >/dev/null 2>&1 && status=1
+    rm -rf "$copy"
+    [ "$status" -eq 0 ]
+}
+
+guard_requires_the_flake_to_turn_version3_off() {
+    local copy
+    copy=$(mktemp -d)
+    mkdir -p "$copy/scripts"
+    cp "$root/scripts/check-no-gpl-ffmpeg.sh" "$root/scripts/build-ffmpeg.sh" "$copy/scripts/"
+    printf '{ ffmpeg = pkgs.ffmpeg-headless.override { withGPL = false; }; }\n' > "$copy/flake.nix"
+    local status=0
+    bash "$copy/scripts/check-no-gpl-ffmpeg.sh" >/dev/null 2>&1 && status=1
+    rm -rf "$copy"
+    [ "$status" -eq 0 ]
+}
+
+every_package_install_list_carries_the_licence_text() {
+    local wf="$root/.github/workflows/release-linux.yml"
+    [ "$(grep -c 'COPYING.LGPLv2.1' "$wf")" -ge 5 ]
+}
+
 every_workflow_that_writes_the_notice_also_writes_the_licence_text() {
     local bad=0 line
     while IFS= read -r line; do
@@ -206,6 +248,10 @@ check build_script_always_verifies_the_source_hash build_script_always_verifies_
 check build_script_rejects_a_tarball_with_the_wrong_hash build_script_rejects_a_tarball_with_the_wrong_hash
 check build_script_installs_the_licence_text_into_the_prefix build_script_installs_the_licence_text_into_the_prefix
 check every_workflow_that_writes_the_notice_also_writes_the_licence_text every_workflow_that_writes_the_notice_also_writes_the_licence_text
+check licence_script_accepts_the_prefix_as_the_output_directory licence_script_accepts_the_prefix_as_the_output_directory
+check guard_rejects_an_enabled_version3_in_a_nix_file guard_rejects_an_enabled_version3_in_a_nix_file
+check guard_requires_the_flake_to_turn_version3_off guard_requires_the_flake_to_turn_version3_off
+check every_package_install_list_carries_the_licence_text every_package_install_list_carries_the_licence_text
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures script checks failed"
