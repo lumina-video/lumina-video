@@ -23,6 +23,18 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 
 Android details are in the Android section below.
 
+### Audio output: multichannel PCM and passthrough
+
+| Platform | Multichannel PCM (5.1, 7.1) | Compressed passthrough (AC-3, E-AC-3, DTS, DTS-HD, TrueHD) |
+|----------|-----------------------------|-----------------------------------------------------------|
+| Linux | Yes, FFmpeg path, checked through ALSA | ALSA `hdmi:` and `iec958:` sink; bursts checked on the ALSA `file` device, no receiver tested |
+| Windows | FFmpeg path only, untested on a device | WASAPI exclusive sink built and its capability query run; no receiver tested |
+| macOS | FFmpeg path, decode tests pass; not played to a device | Packing only; no CoreAudio sink |
+| Android, iOS, Web | No | No (iOS cannot pass a bitstream at all) |
+| webOS | Not through lumina | The TV decodes or forwards audio itself through hwmedia; not wired |
+
+The app passes the output capabilities and, for passthrough, a sink. Design, decision tables and what is not possible: [audio-passthrough.md](audio-passthrough.md).
+
 ## macOS
 
 - **OS**: macOS 10.13 (High Sierra) or later
