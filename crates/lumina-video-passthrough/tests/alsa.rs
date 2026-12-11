@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "alsa"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -276,5 +276,21 @@ fn pcm_plan(source: &AudioSource, caps: &AudioOutputCaps) -> AudioPlan {
     }
 }
 
+pub fn pcm_output_channels(
+    source: &AudioSource,
+    caps: &AudioOutputCaps,
+    device_channels: u16,
+) -> u16 {
+    let pcm_caps = AudioOutputCaps {
+        passthrough: Vec::new(),
+        ..caps.clone()
+    };
+    let wanted = match plan_audio(source, &pcm_caps) {
+        AudioPlan::Pcm { layout, .. } => layout.channels(),
+        AudioPlan::Passthrough { .. } => ChannelLayout::Stereo.channels(),
+    };
+    ChannelLayout::largest_within(wanted.min(device_channels.max(1))).channels()
+}
+
 #[cfg(test)]
 mod tests;

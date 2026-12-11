@@ -813,6 +813,20 @@ impl AudioThread {
         video_start_time: Option<Duration>,
         media: Option<crate::media_info::MediaInfoHandle>,
     ) -> Option<Self> {
+        Self::with_output(
+            url,
+            video_start_time,
+            media,
+            crate::audio_passthrough::AudioOutputCaps::default(),
+        )
+    }
+
+    pub fn with_output(
+        url: &str,
+        video_start_time: Option<Duration>,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+    ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_handle = crate::audio::AudioHandle::new();
@@ -826,7 +840,7 @@ impl AudioThread {
         let url_owned = url.to_string();
 
         let handle = thread::spawn(move || {
-            audio_thread_main(url_owned, handle_clone, command_rx, stop, media);
+            audio_thread_main(url_owned, handle_clone, command_rx, stop, media, caps);
         });
 
         Some(Self {
@@ -893,6 +907,7 @@ impl Drop for AudioThread {
 struct AudioCommandContext<'a> {
     base_rate: u32,
     media: &'a Option<crate::media_info::MediaInfoHandle>,
+    player_channels: u16,
 }
 
 #[cfg(all(
@@ -903,6 +918,7 @@ trait AudioSource {
     fn seek(&mut self, position: Duration) -> Result<(), String>;
     fn select_track(&mut self, track: u32) -> Result<(), String>;
     fn set_output_rate(&mut self, sample_rate: u32);
+    fn set_output_channels(&mut self, channels: u16);
 }
 
 #[cfg(all(
@@ -920,6 +936,10 @@ impl AudioSource for AudioDecoder {
 
     fn set_output_rate(&mut self, sample_rate: u32) {
         AudioDecoder::set_output_rate(self, sample_rate)
+    }
+
+    fn set_output_channels(&mut self, channels: u16) {
+        AudioDecoder::set_output_channels(self, channels)
     }
 }
 
@@ -1082,6 +1102,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             if !publish_accepted_audio_track(selected.is_ok(), media, track) {
                 return CommandResult::Continue(None);
             }
+            decoder.set_output_channels(context.player_channels);
             producer.request_flush();
             state.first_samples = true;
             state.resume_at = Some(resume);
@@ -1142,6 +1163,7 @@ fn audio_thread_main(
     command_rx: crossbeam_channel::Receiver<DecodeCommand>,
     stop_flag: Arc<AtomicBool>,
     media: Option<crate::media_info::MediaInfoHandle>,
+    caps: crate::audio_passthrough::AudioOutputCaps,
 ) {
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
@@ -1156,17 +1178,6 @@ fn audio_thread_main(
         }
     };
 
-    // Create audio player backed by ring buffer sized for the actual device rate
-    let ring_config = RingBufferConfig::for_vod(device_sample_rate, 2);
-    let (mut player, producer) =
-        match AudioPlayer::new_ring_buffer(ring_config, Some(handle.clone()), None) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::error!("Failed to create audio player: {}", e);
-                handle.set_available(false);
-                return;
-            }
-        };
     let mut decoder = match AudioDecoder::new_on_video_timeline_cancellable(
         &url,
         device_sample_rate,
@@ -1179,6 +1190,30 @@ fn audio_thread_main(
             return;
         }
     };
+
+    let device_channels = AudioPlayer::device_max_channels().unwrap_or(2);
+    let channels =
+        crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
+    AudioDecoder::set_output_channels(&mut decoder, channels);
+
+    let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
+    let (mut player, producer) = match AudioPlayer::new_ring_buffer_with_channels(
+        ring_config,
+        Some(handle.clone()),
+        None,
+        channels,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!("Failed to create audio player: {}", e);
+            handle.set_available(false);
+            return;
+        }
+    };
+    let player_channels = player.channels();
+    if player_channels != channels {
+        AudioDecoder::set_output_channels(&mut decoder, player_channels);
+    }
 
     // Finalize stream PTS offset now that we have audio metadata
     // (video start time was set by video_player before audio thread started)
@@ -1203,6 +1238,7 @@ fn audio_thread_main(
                 &AudioCommandContext {
                     base_rate: device_sample_rate,
                     media: &media,
+                    player_channels,
                 },
             );
             if state.apply(result) {
@@ -1226,6 +1262,7 @@ fn audio_thread_main(
                 &AudioCommandContext {
                     base_rate: device_sample_rate,
                     media: &media,
+                    player_channels,
                 },
             );
             if state.apply(result) {
@@ -3036,6 +3073,7 @@ mod tests {
         struct FakeSource {
             seeks: Vec<Duration>,
             rates: Vec<u32>,
+            channels: Vec<u16>,
             reject_tracks: bool,
             while_selecting: Option<Box<dyn FnMut()>>,
         }
@@ -3045,6 +3083,7 @@ mod tests {
                 Self {
                     seeks: Vec::new(),
                     rates: Vec::new(),
+                    channels: Vec::new(),
                     reject_tracks: false,
                     while_selecting: None,
                 }
@@ -3070,6 +3109,10 @@ mod tests {
 
             fn set_output_rate(&mut self, sample_rate: u32) {
                 self.rates.push(sample_rate);
+            }
+
+            fn set_output_channels(&mut self, channels: u16) {
+                self.channels.push(channels);
             }
         }
 
@@ -3130,9 +3173,39 @@ mod tests {
                     &AudioCommandContext {
                         base_rate: RATE,
                         media: &self.media,
+                        player_channels: 6,
                     },
                 )
             }
+        }
+
+        #[test]
+        fn an_accepted_track_switch_keeps_the_player_channel_count() {
+            let mut rig = Rig::new();
+            rig.source.reject_tracks = true;
+            rig.send(DecodeCommand::SelectAudio(1));
+            assert!(rig.source.channels.is_empty());
+            rig.source.reject_tracks = false;
+            rig.send(DecodeCommand::SelectAudio(1));
+            assert_eq!(rig.source.channels, vec![6]);
+        }
+
+        #[test]
+        fn the_output_pump_copies_six_channel_frames_unchanged() {
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 6);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 12,
+                prefill_samples: 6,
+            });
+            let mut pump = OutputPump::new(consumer, handle.clone(), 6);
+            handle.start_playback_epoch();
+            let frames: Vec<f32> = (0..24).map(|i| i as f32 / 100.0).collect();
+            producer.write(&frames);
+            let mut out = vec![0.0f32; 24];
+            pump.fill(&mut out, true);
+            assert_eq!(out, frames);
+            assert_eq!(handle.samples_played(), 24);
         }
 
         #[test]

@@ -93,6 +93,7 @@ struct AudioHandleInner {
     /// True when cpal callback detects sustained ring buffer underrun.
     /// Set by cpal callback (audio thread), read by FrameScheduler (UI thread).
     audio_stalled: AtomicBool,
+    bitstream: AtomicBool,
     speed_bits: AtomicU32,
     media_elapsed_q16: AtomicU64,
 }
@@ -114,6 +115,7 @@ impl AudioHandle {
                 video_start_time_us_plus1: AtomicU64::new(0),
                 native_position_us: AtomicU64::new(0),
                 audio_stalled: AtomicBool::new(false),
+                bitstream: AtomicBool::new(false),
                 speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 media_elapsed_q16: AtomicU64::new(0),
             }),
@@ -147,6 +149,14 @@ impl AudioHandle {
     }
 
     /// Returns the effective volume (0.0-1.0) accounting for mute.
+    pub fn volume_applies(&self) -> bool {
+        !self.inner.bitstream.load(Ordering::Relaxed)
+    }
+
+    pub fn set_bitstream(&self, bitstream: bool) {
+        self.inner.bitstream.store(bitstream, Ordering::Relaxed);
+    }
+
     pub fn effective_volume(&self) -> f32 {
         if self.is_muted() {
             0.0
@@ -590,6 +600,7 @@ mod cpal_impl {
         _stream: cpal::Stream,
         /// Device output sample rate in Hz.
         device_sample_rate: u32,
+        channels: u16,
         /// Current playback state.
         state: AudioState,
         /// Shared flag: true while playback is active (read by cpal callback).
@@ -616,6 +627,36 @@ mod cpal_impl {
             external_handle: Option<AudioHandle>,
             output_sample_rate: Option<u32>,
         ) -> Result<(Self, RingBufferProducer), String> {
+            Self::new_ring_buffer_with_channels(ring_config, external_handle, output_sample_rate, 2)
+        }
+
+        pub fn device_max_channels() -> Result<u16, String> {
+            let host = cpal::default_host();
+            let device = host
+                .default_output_device()
+                .ok_or_else(|| "No audio output device available".to_string())?;
+            let default = device
+                .default_output_config()
+                .map_err(|e| format!("Failed to get default output config: {e}"))?;
+            let max = device
+                .supported_output_configs()
+                .map(|configs| {
+                    configs
+                        .filter(|c| c.sample_format() == default.sample_format())
+                        .map(|c| c.channels())
+                        .max()
+                        .unwrap_or(default.channels())
+                })
+                .unwrap_or(default.channels());
+            Ok(max.max(default.channels()))
+        }
+
+        pub fn new_ring_buffer_with_channels(
+            ring_config: RingBufferConfig,
+            external_handle: Option<AudioHandle>,
+            output_sample_rate: Option<u32>,
+            wanted_channels: u16,
+        ) -> Result<(Self, RingBufferProducer), String> {
             let host = cpal::default_host();
             let device = host
                 .default_output_device()
@@ -627,7 +668,17 @@ mod cpal_impl {
 
             let device_sample_rate = supported_config.sample_rate().0;
             let sample_format = supported_config.sample_format();
-            let device_channels = supported_config.channels().clamp(1, 2);
+            let device_channels = if wanted_channels > 2
+                && is_sample_rate_supported(
+                    &device,
+                    wanted_channels,
+                    sample_format,
+                    output_sample_rate.unwrap_or(device_sample_rate),
+                ) {
+                wanted_channels
+            } else {
+                supported_config.channels().clamp(1, 2)
+            };
             let mut stream_sample_rate = output_sample_rate.unwrap_or(device_sample_rate);
 
             if stream_sample_rate != device_sample_rate
@@ -705,6 +756,7 @@ mod cpal_impl {
                 handle,
                 _stream: stream,
                 device_sample_rate: stream_sample_rate,
+                channels: device_channels,
                 state: AudioState::Paused,
                 playing,
             };
@@ -727,6 +779,10 @@ mod cpal_impl {
         /// Returns the device sample rate.
         pub fn device_sample_rate(&self) -> u32 {
             self.device_sample_rate
+        }
+
+        pub fn channels(&self) -> u16 {
+            self.channels
         }
 
         /// Returns the audio handle for control.
@@ -888,6 +944,20 @@ mod cpal_impl {
             }
 
             let vol = self.handle.effective_volume();
+            let source_wide = self.handle.channels() as usize;
+            if source_wide > 2 && source_wide == self.output_channels {
+                self.apply_due_rate_changes();
+                let channels = self.output_channels;
+                let any_valid = fill_interleaved(
+                    data,
+                    channels,
+                    |s| T::from_sample(s * vol),
+                    || self.read_source_sample(),
+                );
+                self.flush_pending();
+                self.track_stall(any_valid);
+                return;
+            }
             let source_channels = self.handle.channels().clamp(1, 2) as usize;
             let output_channels = self.output_channels;
             let mut any_valid_in_callback = false;
@@ -942,7 +1012,10 @@ mod cpal_impl {
             }
             // Flush residual so position stays accurate across callbacks
             self.flush_pending();
+            self.track_stall(any_valid_in_callback);
+        }
 
+        fn track_stall(&mut self, any_valid_in_callback: bool) {
             // Stall detection: track consecutive empty callbacks
             if !any_valid_in_callback {
                 self.empty_callback_count = self.empty_callback_count.saturating_add(1);
@@ -1066,6 +1139,33 @@ pub(crate) use cpal_impl::OutputPump;
 )))]
 pub use placeholder_impl::AudioPlayer;
 
+pub fn fill_interleaved<T: Copy>(
+    data: &mut [T],
+    channels: usize,
+    convert: impl Fn(f32) -> T,
+    mut next: impl FnMut() -> Option<f32>,
+) -> bool {
+    let silence = convert(0.0);
+    let mut any_whole = false;
+    for frame in data.chunks_mut(channels.max(1)) {
+        let mut whole = true;
+        for sample in frame.iter_mut() {
+            match next() {
+                Some(s) => *sample = convert(s),
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        if !whole {
+            frame.fill(silence);
+        }
+        any_whole |= whole;
+    }
+    any_whole
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,6 +1267,50 @@ mod tests {
         assert_eq!(h.position(), Duration::from_secs(10));
         h.add_samples_played(48_000 * 2);
         assert_eq!(h.position(), Duration::from_secs(11));
+    }
+
+    #[test]
+    fn wide_frames_are_copied_in_order_with_volume() {
+        let mut source = (1..=12).map(|v| v as f32);
+        let mut out = [0.0f32; 12];
+        assert!(fill_interleaved(&mut out, 6, |s| s * 0.5, || source.next()));
+        assert_eq!(
+            out,
+            [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0]
+        );
+    }
+
+    #[test]
+    fn a_short_wide_frame_is_silenced_and_stops_reading() {
+        let mut source = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0].into_iter();
+        let mut reads = 0;
+        let mut out = [9.0f32; 12];
+        assert!(fill_interleaved(
+            &mut out,
+            6,
+            |s| s,
+            || {
+                reads += 1;
+                source.next()
+            }
+        ));
+        assert_eq!(&out[..6], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(&out[6..], &[0.0; 6]);
+        assert_eq!(reads, 9);
+        let mut empty = std::iter::empty::<f32>();
+        let mut wide = [1.0f32; 16];
+        assert!(!fill_interleaved(&mut wide, 8, |s| s, || empty.next()));
+        assert_eq!(wide, [0.0; 16]);
+    }
+
+    #[test]
+    fn volume_does_not_apply_to_a_bitstream() {
+        let h = AudioHandle::new();
+        assert!(h.volume_applies());
+        h.set_bitstream(true);
+        assert!(!h.volume_applies());
+        h.set_bitstream(false);
+        assert!(h.volume_applies());
     }
 
     #[test]

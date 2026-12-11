@@ -515,6 +515,29 @@ fn codec_names_map_to_bitstream_codecs() {
     assert_eq!(BitstreamCodec::from_codec_name("aac", None), None);
 }
 
+#[test]
+fn pcm_output_channels_follow_the_plan_and_the_device() {
+    let six = AudioSource {
+        codec: Some(BitstreamCodec::Ac3),
+        channels: 6,
+        sample_rate: 48_000,
+    };
+    let eight = AudioSource {
+        codec: None,
+        channels: 8,
+        sample_rate: 48_000,
+    };
+    let stereo_tv = AudioOutputCaps::default();
+    let surround = receiver();
+    assert_eq!(pcm_output_channels(&six, &stereo_tv, 8), 2);
+    assert_eq!(pcm_output_channels(&six, &surround, 8), 6);
+    assert_eq!(pcm_output_channels(&six, &surround, 2), 2);
+    assert_eq!(pcm_output_channels(&eight, &surround, 8), 8);
+    assert_eq!(pcm_output_channels(&eight, &surround, 6), 6);
+    assert_eq!(pcm_output_channels(&eight, &surround, 7), 6);
+    assert_eq!(pcm_output_channels(&eight, &surround, 1), 1);
+}
+
 const MONITOR_ELD: &str = "monitor_present\t\t1
 eld_valid\t\t1
 codec_pin_nid\t\t0x4

@@ -126,6 +126,7 @@ pub struct CorePlayer {
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     audio_thread: Option<AudioThread>,
+    audio_output: crate::audio_passthrough::AudioOutputCaps,
     /// Whether the player has completed initialization
     initialized: bool,
     /// The URL being played
@@ -167,6 +168,7 @@ impl CorePlayer {
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
             ))]
             audio_thread: None,
+            audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             initialized: false,
             url: url.into(),
             init_thread: None,
@@ -213,6 +215,7 @@ impl CorePlayer {
                 any(target_os = "linux", target_os = "macos", target_os = "windows")
             ))]
             audio_thread: None,
+            audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             initialized: true,
             url: url.into(),
             init_thread: None,
@@ -223,6 +226,14 @@ impl CorePlayer {
             #[cfg(target_os = "linux")]
             linux_zero_copy_metrics: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_audio_output(&mut self, caps: crate::audio_passthrough::AudioOutputCaps) {
+        self.audio_output = caps;
+    }
+
+    pub fn audio_output(&self) -> &crate::audio_passthrough::AudioOutputCaps {
+        &self.audio_output
     }
 
     /// Starts async initialization of the decoder.
@@ -433,9 +444,12 @@ impl CorePlayer {
                     any(target_os = "linux", target_os = "macos", target_os = "windows")
                 ))]
                 if !uses_native_audio {
-                    if let Some(audio_thread) =
-                        AudioThread::new(&self.url, metadata.start_time, self.media_info.clone())
-                    {
+                    if let Some(audio_thread) = AudioThread::with_output(
+                        &self.url,
+                        metadata.start_time,
+                        self.media_info.clone(),
+                        self.audio_output.clone(),
+                    ) {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();
                         self.scheduler.set_audio_handle(self.audio_handle.clone());
