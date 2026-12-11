@@ -214,15 +214,20 @@ impl Iec61937Packer {
     }
 
     fn push_ac3(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<(), PackError> {
-        let DolbyFrame::Ac3(info) = parse_dolby(frame)? else {
-            return Err(PackError::UnsupportedFrame(
-                "E-AC-3 frame in an AC-3 stream",
-            ));
-        };
-        self.check_rate(info.sample_rate)?;
-        let payload = frame.get(..info.bytes).ok_or(FramingError::Truncated)?;
-        let pc = PC_AC3 | (u16::from(info.bsmod) << 8);
-        put_burst(out, pc, payload, payload.len() * 8, AC3_PERIOD)
+        let mut rest = frame;
+        while !rest.is_empty() {
+            let DolbyFrame::Ac3(info) = parse_dolby(rest)? else {
+                return Err(PackError::UnsupportedFrame(
+                    "E-AC-3 frame in an AC-3 stream",
+                ));
+            };
+            self.check_rate(info.sample_rate)?;
+            let payload = rest.get(..info.bytes).ok_or(FramingError::Truncated)?;
+            let pc = PC_AC3 | (u16::from(info.bsmod) << 8);
+            put_burst(out, pc, payload, payload.len() * 8, AC3_PERIOD)?;
+            rest = rest.get(info.bytes..).unwrap_or_default();
+        }
+        Ok(())
     }
 
     fn push_eac3(&mut self, frame: &[u8], out: &mut Vec<u8>) -> Result<(), PackError> {

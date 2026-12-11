@@ -140,15 +140,7 @@ mod imp {
         }
 
         pub fn source(&self) -> crate::audio_passthrough::AudioSource {
-            let stream = self.inner.stream();
-            crate::audio_passthrough::AudioSource {
-                codec: crate::audio_passthrough::BitstreamCodec::from_codec_name(
-                    &stream.codec,
-                    stream.profile.as_deref(),
-                ),
-                channels: stream.channels.min(u32::from(u16::MAX)) as u16,
-                sample_rate: stream.sample_rate,
-            }
+            crate::audio_passthrough::source_of(self.inner.stream())
         }
 
         pub fn select_track(&mut self, track: u32) -> Result<(), AudioError> {

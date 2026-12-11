@@ -7,11 +7,378 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use lumina_video_core::audio_decoder::AudioDecoder;
 use lumina_video_core::audio_passthrough::{
-    plan_audio, AudioOutputCaps, AudioPlan, BitstreamCodec, ChannelLayout,
+    plan_audio, AudioOutputCaps, AudioPlan, BitstreamCodec, BitstreamReader, Carrier,
+    ChannelLayout, Iec61937Packer, PassthroughError, PassthroughPlayer, PassthroughSink, Pump,
+    SinkError,
 };
+use lumina_video_core::media_backend::default_providers;
+
+#[derive(Default)]
+struct FakeSink {
+    carriers: Vec<Carrier>,
+    bytes: Vec<u8>,
+    writes: Vec<usize>,
+    open: bool,
+}
+
+impl PassthroughSink for FakeSink {
+    fn open(&mut self, carrier: Carrier) -> Result<(), SinkError> {
+        self.carriers.push(carrier);
+        self.open = true;
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SinkError> {
+        assert!(self.open, "write to a closed sink");
+        let frame = usize::from(self.carriers.last().unwrap().channels) * 2;
+        assert_eq!(bytes.len() % frame, 0, "write is not whole carrier frames");
+        self.bytes.extend_from_slice(bytes);
+        self.writes.push(bytes.len());
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+fn receiver() -> AudioOutputCaps {
+    AudioOutputCaps {
+        pcm_layouts: vec![
+            ChannelLayout::Stereo,
+            ChannelLayout::Surround51,
+            ChannelLayout::Surround71,
+        ],
+        pcm_rates: vec![48_000],
+        passthrough: vec![
+            BitstreamCodec::Ac3,
+            BitstreamCodec::Eac3,
+            BitstreamCodec::Dts,
+            BitstreamCodec::DtsHd,
+            BitstreamCodec::TrueHd,
+        ],
+        max_carrier_rate: 192_000,
+        hbr: true,
+    }
+}
+
+fn encode(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
+    let out = dir.join(name);
+    let ok = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=f=440:r=48000:d=1"])
+        .args(["-f", "lavfi", "-i", "sine=f=660:r=48000:d=1"])
+        .args(args)
+        .args(["-strict", "-2"])
+        .arg(&out)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "ffmpeg could not make {out:?}");
+    out
+}
+
+fn single(dir: &Path, codec: &str, container: &str) -> PathBuf {
+    encode(
+        dir,
+        &format!("{codec}.{container}"),
+        &["-map", "0:a", "-ac", "6", "-c:a", codec],
+    )
+}
+
+fn reference_spdif(input: &Path, extra: &[&str]) -> Vec<u8> {
+    let out = input.with_extension("spdif");
+    let ok = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(input)
+        .args(["-map", "0:a:0", "-c", "copy", "-f", "spdif"])
+        .args(extra)
+        .arg(&out)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(ok, "ffmpeg spdif muxer failed for {input:?}");
+    std::fs::read(out).unwrap()
+}
+
+fn reader(path: &Path) -> BitstreamReader {
+    let providers = default_providers().expect("ffmpeg backend");
+    BitstreamReader::open(path.to_str().unwrap(), &providers, true).expect("open")
+}
+
+fn play_all(path: &Path) -> (PassthroughPlayer<FakeSink>, FakeSink) {
+    let mut player =
+        PassthroughPlayer::open(reader(path), &receiver(), FakeSink::default()).expect("plan");
+    while player.pump().unwrap() == Pump::Wrote {}
+    let sink = FakeSink {
+        carriers: player.sink().carriers.clone(),
+        bytes: player.sink().bytes.clone(),
+        writes: player.sink().writes.clone(),
+        open: player.sink().open,
+    };
+    (player, sink)
+}
+
+fn assert_same_bursts(mine: &[u8], reference: &[u8]) {
+    if let Some(at) = mine.iter().zip(reference).position(|(a, b)| a != b) {
+        panic!("first differing byte at {at} of {}", mine.len());
+    }
+    assert_eq!(mine.len(), reference.len(), "burst stream length");
+}
+
+fn ffmpeg_has_encoder(name: &str) -> bool {
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == Some(name))
+        })
+        .unwrap_or(false)
+}
+
+fn bitstream_case(codec: &str, container: &str, want: BitstreamCodec, carrier: Carrier) {
+    if !common::ffmpeg_available() || !ffmpeg_has_encoder(codec) {
+        return;
+    }
+    let dir = common::scratch_dir(&format!("pt-{codec}-{container}"));
+    let file = single(&dir, codec, container);
+    let (player, sink) = play_all(&file);
+    assert_eq!(player.codec(), want);
+    assert_eq!(sink.carriers, vec![carrier]);
+    assert_same_bursts(&sink.bytes, &reference_spdif(&file, &[]));
+    let played = player.position().unwrap();
+    assert!(
+        played >= Duration::from_millis(990) && played <= Duration::from_millis(1_100),
+        "{played:?}"
+    );
+}
+
+const STEREO_48K: Carrier = Carrier {
+    sample_rate: 48_000,
+    channels: 2,
+};
+const STEREO_192K: Carrier = Carrier {
+    sample_rate: 192_000,
+    channels: 2,
+};
+const HBR: Carrier = Carrier {
+    sample_rate: 192_000,
+    channels: 8,
+};
+
+#[test]
+fn ac3_in_matroska_matches_the_reference_bursts() {
+    bitstream_case("ac3", "mkv", BitstreamCodec::Ac3, STEREO_48K);
+}
+
+#[test]
+fn ac3_in_mp4_matches_the_reference_bursts() {
+    bitstream_case("ac3", "mp4", BitstreamCodec::Ac3, STEREO_48K);
+}
+
+#[test]
+fn eac3_in_matroska_matches_the_reference_bursts() {
+    bitstream_case("eac3", "mkv", BitstreamCodec::Eac3, STEREO_192K);
+}
+
+#[test]
+fn eac3_in_mp4_matches_the_reference_bursts() {
+    bitstream_case("eac3", "mp4", BitstreamCodec::Eac3, STEREO_192K);
+}
+
+#[test]
+fn dts_in_matroska_matches_the_reference_bursts() {
+    bitstream_case("dca", "mkv", BitstreamCodec::Dts, STEREO_48K);
+}
+
+#[test]
+fn truehd_in_matroska_matches_the_reference_mat_bursts() {
+    if !common::ffmpeg_available() || !ffmpeg_has_encoder("truehd") {
+        return;
+    }
+    let dir = common::scratch_dir("pt-truehd");
+    let file = single(&dir, "truehd", "mkv");
+    let (player, sink) = play_all(&file);
+    assert_eq!(player.codec(), BitstreamCodec::TrueHd);
+    assert_eq!(sink.carriers, vec![HBR]);
+    let mut units = 0;
+    let mut r = reader(&file);
+    while let Some(frame) = r.read().unwrap() {
+        let mut rest = frame.data();
+        while rest.len() >= 2 {
+            let len = ((usize::from(rest[0] & 0x0f) << 8) | usize::from(rest[1])) * 2;
+            rest = &rest[len.min(rest.len())..];
+            units += 1;
+        }
+    }
+    assert_eq!(units % 24, 0);
+    assert_eq!(sink.bytes.len(), units / 24 * 61_440);
+    let reference = reference_spdif(&file, &[]);
+    assert_eq!(reference.len() + 61_440, sink.bytes.len());
+    assert_same_bursts(&sink.bytes[..reference.len()], &reference);
+    let last = &sink.bytes[reference.len()..];
+    assert_eq!(&last[..8], &reference[..8]);
+}
+
+#[test]
+fn dts_frames_as_dts_hd_match_the_reference_hd_bursts() {
+    if !common::ffmpeg_available() || !ffmpeg_has_encoder("dca") {
+        return;
+    }
+    let dir = common::scratch_dir("pt-dtshd");
+    let file = single(&dir, "dca", "mkv");
+    let mut r = reader(&file);
+    let mut packer = Iec61937Packer::new(BitstreamCodec::DtsHd, 48_000).unwrap();
+    let mut out = Vec::new();
+    while let Some(frame) = r.read().unwrap() {
+        packer.push(frame.data(), &mut out).unwrap();
+    }
+    assert_same_bursts(
+        &out,
+        &reference_spdif(
+            &file,
+            &["-dtshd_rate", "768000", "-dtshd_fallback_time", "-1"],
+        ),
+    );
+}
+
+#[test]
+fn a_sink_without_passthrough_is_refused_and_gets_pcm() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-refuse");
+    let file = single(&dir, "ac3", "mkv");
+    let caps = AudioOutputCaps::default();
+    match PassthroughPlayer::open(reader(&file), &caps, FakeSink::default()) {
+        Err(PassthroughError::NotPassthrough(AudioPlan::Pcm { layout, .. })) => {
+            assert_eq!(layout, ChannelLayout::Stereo)
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("passthrough to a stereo only sink"),
+    }
+}
+
+fn is_pause_burst(burst: &[u8]) -> bool {
+    burst.get(..6) == Some(&[0x72, 0xf8, 0x1f, 0x4e, 0x03, 0x00][..])
+}
+
+#[test]
+fn a_seek_sends_pause_bursts_then_data_from_the_new_position() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-seek");
+    let file = single(&dir, "ac3", "mkv");
+    let mut player =
+        PassthroughPlayer::open(reader(&file), &receiver(), FakeSink::default()).unwrap();
+    for _ in 0..5 {
+        player.pump().unwrap();
+    }
+    let before = player.sink().bytes.len();
+    player.seek(Duration::from_millis(500)).unwrap();
+    let pause = player.sink().bytes[before..].to_vec();
+    assert!(pause.len() >= 1536 * 4, "pause shorter than 32 ms");
+    assert!(pause.chunks(12).all(is_pause_burst));
+    assert_eq!(player.position(), None);
+    player.pump().unwrap();
+    let resumed = player.position().unwrap();
+    assert!(
+        resumed >= Duration::from_millis(450) && resumed <= Duration::from_millis(520),
+        "{resumed:?}"
+    );
+    let data = &player.sink().bytes[before + pause.len()..];
+    assert_eq!(&data[4..6], &[0x01, 0x00]);
+}
+
+#[test]
+fn muting_writes_pause_bursts_of_the_same_length() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-mute");
+    let file = single(&dir, "ac3", "mkv");
+    let mut player =
+        PassthroughPlayer::open(reader(&file), &receiver(), FakeSink::default()).unwrap();
+    player.pump().unwrap();
+    let first = player.sink().bytes.len();
+    player.set_muted(true);
+    player.pump().unwrap();
+    let muted = &player.sink().bytes[first..];
+    assert_eq!(muted.len(), first);
+    assert!(muted.chunks(12).all(is_pause_burst));
+}
+
+#[test]
+fn a_track_change_to_another_carrier_reopens_the_sink() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-switch");
+    let file = encode(
+        &dir,
+        "two.mkv",
+        &[
+            "-map", "0:a", "-map", "1:a", "-ac", "6", "-c:a:0", "ac3", "-c:a:1", "eac3",
+        ],
+    );
+    let caps = receiver();
+    let mut player = PassthroughPlayer::open(reader(&file), &caps, FakeSink::default()).unwrap();
+    for _ in 0..10 {
+        player.pump().unwrap();
+    }
+    let plan = player.select_track(1, &caps).unwrap();
+    assert_eq!(
+        plan,
+        AudioPlan::Passthrough {
+            codec: BitstreamCodec::Eac3,
+            carrier: STEREO_192K
+        }
+    );
+    assert_eq!(player.sink().carriers, vec![STEREO_48K, STEREO_192K]);
+    let after = player.sink().bytes.len();
+    while player.pump().unwrap() == Pump::Wrote {}
+    let tail = &player.sink().bytes[after..];
+    assert_eq!(&tail[4..6], &[21, 0]);
+    let resumed = player.position().unwrap();
+    assert!(resumed >= Duration::from_millis(900), "{resumed:?}");
+}
+
+#[test]
+fn a_track_change_to_a_codec_the_sink_refuses_closes_it_for_pcm() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-switch-pcm");
+    let file = encode(
+        &dir,
+        "two.mkv",
+        &[
+            "-map", "0:a", "-map", "1:a", "-ac", "6", "-c:a:0", "ac3", "-c:a:1", "eac3",
+        ],
+    );
+    let caps = AudioOutputCaps {
+        passthrough: vec![BitstreamCodec::Ac3],
+        ..receiver()
+    };
+    let mut player = PassthroughPlayer::open(reader(&file), &caps, FakeSink::default()).unwrap();
+    player.pump().unwrap();
+    let plan = player.select_track(1, &caps).unwrap();
+    assert_eq!(
+        plan,
+        AudioPlan::Pcm {
+            layout: ChannelLayout::Surround51,
+            sample_rate: 48_000
+        }
+    );
+    assert!(!player.sink().open);
+}
 
 fn levels_file(dir: &Path, layout: &str, channels: usize) -> PathBuf {
     let out = dir.join(format!("levels-{channels}.mkv"));
