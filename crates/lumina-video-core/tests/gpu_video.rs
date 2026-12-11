@@ -677,7 +677,7 @@ fn decoded_video_reaches_texture_on_callers_device() {
 fn first_frame_of(
     player: &mut CorePlayer,
     path: &std::path::Path,
-) -> lumina_video_core::video::VideoFrame {
+) -> std::sync::Arc<lumina_video_core::video::VideoFrame> {
     *player = CorePlayer::new(format!("file://{}", path.display()));
     player.init_decoder();
     let deadline = Instant::now() + Duration::from_secs(20);

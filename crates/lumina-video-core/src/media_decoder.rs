@@ -9,9 +9,8 @@ use crate::audio_policy::{self, AudioCodec, Playability, SinkCaps, TrackDesc};
 use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo,
-    DecoderOptions, Demuxer,
-    MediaError, MediaProviders, Packet, RawVideoDecoder, RawVideoSpec, Receive, StreamInfo,
-    StreamKind, SubtitleDecode, VideoDecode,
+    DecoderOptions, Demuxer, MediaError, MediaProviders, Packet, RawVideoDecoder, RawVideoSpec,
+    Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode,
 };
 use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
@@ -1816,6 +1815,7 @@ mod tests {
                             height: self.height,
                             planes: Vec::new(),
                         }),
+                        side: Default::default(),
                     }))
                 }
                 None => Ok(Receive::NeedInput),
