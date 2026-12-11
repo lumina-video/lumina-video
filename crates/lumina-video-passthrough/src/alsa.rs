@@ -98,7 +98,7 @@ impl PassthroughSink for AlsaPassthroughSink {
         let Some(pcm) = self.pcm.as_ref() else {
             return Err(SinkError::Write("sink is not open".into()));
         };
-        if bytes.len() % self.frame_bytes != 0 {
+        if !bytes.len().is_multiple_of(self.frame_bytes) {
             return Err(SinkError::Write(format!(
                 "{} bytes is not whole frames of {}",
                 bytes.len(),

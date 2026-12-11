@@ -105,10 +105,7 @@ impl AudioOutputCaps {
             pcm_layouts: Vec::new(),
             ..Self::default()
         };
-        for sad in sads.chunks_exact(3) {
-            let (Some(&head), Some(&rates)) = (sad.first(), sad.get(1)) else {
-                continue;
-            };
+        for [head, rates, _] in sads.as_chunks::<3>().0.iter().copied() {
             let coding = (head >> 3) & 0x0f;
             let channels = u16::from(head & 0x07) + 1;
             let rate_list: Vec<u32> = SAD_RATES

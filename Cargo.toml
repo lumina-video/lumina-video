@@ -7,7 +7,7 @@ members = [
     "crates/lumina-video-demo",
     "crates/lumina-video-android",
     "crates/lumina-video-ios",
-    "crates/lumina-video-passthrough-alsa",
+    "crates/lumina-video-passthrough",
     "crates/lumina-video-web-demo",
 ]
 

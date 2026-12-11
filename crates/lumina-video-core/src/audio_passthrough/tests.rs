@@ -609,7 +609,7 @@ fn a_binary_eld_gives_its_name_and_descriptors() {
     baseline[1] = ((sads.len() / 3) as u8) << 4;
     baseline.extend_from_slice(name);
     baseline.extend_from_slice(&sads);
-    while baseline.len() % 4 != 0 {
+    while !baseline.len().is_multiple_of(4) {
         baseline.push(0);
     }
     let mut eld = vec![2 << 3, 0, (baseline.len() / 4) as u8, 0];

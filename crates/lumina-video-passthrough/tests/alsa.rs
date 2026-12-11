@@ -8,7 +8,7 @@ use lumina_video_core::audio_passthrough::{
     PassthroughPlayer, PassthroughSink, Pump,
 };
 use lumina_video_core::media_backend::default_providers;
-use lumina_video_passthrough_alsa::{iec958_device_name, AlsaPassthroughSink};
+use lumina_video_passthrough::{iec958_device_name, AlsaPassthroughSink};
 
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("lumina-alsa-{name}-{}", std::process::id()));
@@ -149,7 +149,7 @@ fn a_device_that_does_not_exist_fails_to_open() {
 #[cfg(feature = "eld")]
 #[test]
 fn proc_eld_files_are_read_from_a_card_tree() {
-    use lumina_video_passthrough_alsa::read_proc_elds;
+    use lumina_video_passthrough::read_proc_elds;
     let root = scratch("proc");
     let card = root.join("card3");
     std::fs::create_dir_all(&card).unwrap();

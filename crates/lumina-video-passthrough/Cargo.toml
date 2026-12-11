@@ -1,0 +1,39 @@
+[package]
+name = "lumina-video-passthrough"
+version = { workspace = true }
+edition = "2021"
+description = "Platform sinks for lumina-video audio passthrough: ALSA IEC 958 and HDMI, WASAPI exclusive IEC 61937"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lumina-video/lumina-video"
+publish = false
+
+[features]
+default = ["alsa", "wasapi"]
+alsa = ["dep:alsa"]
+eld = []
+wasapi = ["dep:windows"]
+
+[dependencies]
+lumina-video-core = { path = "../lumina-video-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = { version = "0.9.1", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+] }
+
+[[example]]
+name = "passthrough_play"
+required-features = ["alsa", "eld"]
+
+[[example]]
+name = "wasapi_caps"
+required-features = ["wasapi"]

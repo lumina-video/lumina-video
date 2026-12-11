@@ -2955,11 +2955,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "lumina-video-passthrough-alsa"
+name = "lumina-video-passthrough"
 version = "0.2.2"
 dependencies = [
  "alsa",
  "lumina-video-core",
+ "windows 0.58.0",
 ]
 
 [[package]]

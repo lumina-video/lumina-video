@@ -3,10 +3,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::Path;
 
     use lumina_video_core::audio_passthrough::{
-        plan_audio, AudioOutputCaps, AudioPlan, BitstreamReader, PassthroughPlayer, Pump,
+        plan_audio, AudioPlan, BitstreamReader, PassthroughPlayer, Pump,
     };
     use lumina_video_core::media_backend::default_providers;
-    use lumina_video_passthrough_alsa::{read_proc_elds, AlsaPassthroughSink};
+    use lumina_video_passthrough::{read_proc_elds, AlsaPassthroughSink};
 
     let mut args = std::env::args().skip(1);
     let media = args
@@ -23,10 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             found.eld.caps()
         );
     }
-    let caps = elds
-        .first()
-        .and_then(|f| f.eld.caps())
-        .unwrap_or_else(AudioOutputCaps::default);
+    let caps = elds.first().and_then(|f| f.eld.caps()).unwrap_or_default();
     let device = device
         .or_else(|| elds.first().map(|f| f.hdmi_device_hint()))
         .ok_or("no connected HDMI sink and no device given")?;
