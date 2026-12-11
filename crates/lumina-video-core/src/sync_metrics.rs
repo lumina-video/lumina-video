@@ -144,6 +144,11 @@ struct SyncMetricsInner {
     /// Whether A/V sync is managed externally (native player like AVPlayer)
     /// When true, drift measurements are not meaningful and UI should indicate this
     sync_externally_managed: AtomicBool,
+
+    events_reported_at_us: AtomicU64,
+    underruns_reported: AtomicU64,
+    decode_stalls_reported: AtomicU64,
+    network_stalls_reported: AtomicU64,
 }
 
 impl SyncMetrics {
@@ -184,6 +189,10 @@ impl SyncMetrics {
                 grace_samples: AtomicU64::new(0),
                 // External sync management (native players)
                 sync_externally_managed: AtomicBool::new(false),
+                events_reported_at_us: AtomicU64::new(0),
+                underruns_reported: AtomicU64::new(0),
+                decode_stalls_reported: AtomicU64::new(0),
+                network_stalls_reported: AtomicU64::new(0),
             }),
         }
     }
@@ -402,12 +411,46 @@ impl SyncMetrics {
         self.inner
             .last_underrun_time_us
             .store(now, Ordering::Relaxed);
+        self.report_events(now);
+    }
 
-        tracing::warn!(
-            "Buffer underrun #{} at t={}ms",
-            self.inner.underrun_count.load(Ordering::Relaxed),
-            now / 1000
+    pub fn report_events(&self, now_us: u64) -> Option<String> {
+        let last = self.inner.events_reported_at_us.load(Ordering::Relaxed);
+        if last != 0 && now_us.saturating_sub(last) < 1_000_000 {
+            return None;
+        }
+        if self
+            .inner
+            .events_reported_at_us
+            .compare_exchange(last, now_us.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        let take = |total: &AtomicU64, reported: &AtomicU64| {
+            let t = total.load(Ordering::Relaxed);
+            t.saturating_sub(reported.swap(t, Ordering::Relaxed))
+        };
+        let underruns = take(&self.inner.underrun_count, &self.inner.underruns_reported);
+        let decode = take(
+            &self.inner.decode_stall_count,
+            &self.inner.decode_stalls_reported,
         );
+        let network = take(
+            &self.inner.network_stall_count,
+            &self.inner.network_stalls_reported,
+        );
+        if underruns + decode + network == 0 {
+            return None;
+        }
+        let line = format!(
+            "Buffer underruns: {underruns}, decode stalls: {decode}, network stalls: {network} since the last report (totals {}, {}, {})",
+            self.inner.underrun_count.load(Ordering::Relaxed),
+            self.inner.decode_stall_count.load(Ordering::Relaxed),
+            self.inner.network_stall_count.load(Ordering::Relaxed),
+        );
+        tracing::warn!("{line}");
+        Some(line)
     }
 
     /// Records a stall event with the type of stall.
@@ -426,23 +469,14 @@ impl SyncMetrics {
                 self.inner
                     .decode_stall_count
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    "Decode stall #{} (total stalls: {})",
-                    self.inner.decode_stall_count.load(Ordering::Relaxed),
-                    self.inner.stall_count.load(Ordering::Relaxed)
-                );
             }
             StallType::Network => {
                 self.inner
                     .network_stall_count
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    "Network stall #{} (total stalls: {})",
-                    self.inner.network_stall_count.load(Ordering::Relaxed),
-                    self.inner.stall_count.load(Ordering::Relaxed)
-                );
             }
         }
+        self.report_events(now_micros());
     }
 
     /// Starts recovery mode after a stall.
@@ -546,6 +580,11 @@ impl SyncMetrics {
         self.inner.stall_count.store(0, Ordering::Relaxed);
         self.inner.decode_stall_count.store(0, Ordering::Relaxed);
         self.inner.network_stall_count.store(0, Ordering::Relaxed);
+        self.inner.underruns_reported.store(0, Ordering::Relaxed);
+        self.inner.decode_stalls_reported.store(0, Ordering::Relaxed);
+        self.inner
+            .network_stalls_reported
+            .store(0, Ordering::Relaxed);
         self.inner.in_recovery.store(false, Ordering::Relaxed);
         self.inner.recovery_samples.store(0, Ordering::Relaxed);
         self.inner
@@ -894,6 +933,36 @@ fn now_micros() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn underruns_and_stalls_are_reported_once_a_second_with_a_count() {
+        let m = SyncMetrics::new();
+        let t0 = 1_000_000_000u64;
+        assert!(m.report_events(t0).is_none());
+        for _ in 0..25 {
+            m.inner.underrun_count.fetch_add(1, Ordering::Relaxed);
+            m.inner.decode_stall_count.fetch_add(1, Ordering::Relaxed);
+        }
+        assert!(m.report_events(t0 + 400_000).is_none());
+        let line = m.report_events(t0 + 1_000_000).expect("a report after a second");
+        assert!(line.contains("Buffer underruns: 25, decode stalls: 25"), "{line}");
+        assert!(m.report_events(t0 + 1_500_000).is_none());
+        m.inner.underrun_count.fetch_add(1, Ordering::Relaxed);
+        let line = m.report_events(t0 + 2_100_000).unwrap();
+        assert!(line.contains("Buffer underruns: 1,"), "{line}");
+        assert!(line.contains("totals 26, 25, 0"), "{line}");
+    }
+
+    #[test]
+    fn a_flood_of_underruns_logs_at_most_one_line_per_second() {
+        let m = SyncMetrics::new();
+        for _ in 0..1000 {
+            m.record_underrun();
+            m.record_stall(StallType::Decode);
+        }
+        assert_eq!(m.underrun_count(), 1000);
+        assert_eq!(m.inner.underruns_reported.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn test_sync_metrics_basic() {
