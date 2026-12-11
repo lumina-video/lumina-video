@@ -90,7 +90,7 @@ Audio output is not connected on Windows yet: the decoder produces PCM through `
 
 ### Linux MoQ live streaming (local relay run)
 
-Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crates/lumina-video/Cargo.toml`, built with `cargo install --locked`), ffmpeg publishing fMP4 through `moq publish ... fmp4` (H.264 640x360 30fps plus 48 kHz mono audio), and `crates/lumina-video-demo/examples/play_url.rs` in a headless sway with a private PipeWire null sink. Pause and resume are driven by `PLAY_URL_PAUSE_AT` and `PLAY_URL_RESUME_AT` (seconds).
+Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crates/lumina-video/Cargo.toml`, built with `cargo install --locked`), ffmpeg publishing fMP4 through `moq publish ... fmp4` (H.264 640x360 30fps plus 48 kHz mono audio), and `crates/lumina-video-demo/examples/play_url.rs` in a headless sway with a private PipeWire null sink and the software Vulkan renderer. Pause and resume are driven by `PLAY_URL_PAUSE_AT` and `PLAY_URL_RESUME_AT` (seconds). One 60 second run per codec, pause at 25 s and resume at 30 s, on one machine over loopback. Not tested on a real network or with jitter or loss.
 
 | Check | AAC | Opus |
 |-------|-----|------|
@@ -99,9 +99,9 @@ Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crate
 | Audio decode and cpal output (ALSA to PipeWire) | Pass (symphonia) | Pass (libopus) |
 | Pause and resume | Pass, position held, playback resumes | Pass |
 | `audio_stalled` | stays false | stays false |
-| A/V sync | **Fails over time**: video leads audio by 0.5 s at start, 6 to 12 s after about 40 s | **Fails over time**: same pattern |
+| A/V sync over 60 s (video pts minus audio position, logged every 10 s) | Pass: 69 to 93 ms, no underruns, up to 350 ms for under a second right after the resume | Pass: 68 to 97 ms, no underruns |
 
-The A/V drift is the open issue for Linux MoQ: the audio thread logs repeated "inserted Nms silence for PTS gap" lines when the publisher bursts audio and the audio clock falls behind video. Linux MoQ stays **experimental** until that is fixed. A local relay needs the matching `moq-relay`; a newer relay (v0.17) did not accept the pinned client.
+The earlier drift (video 6 to 12 s ahead of audio after about 40 s) came from the audio track being read through `OrderedConsumer` with the 33 ms latency budget from the catalog, which made it skip groups until it delivered no audio at all. The audio consumer now uses a zero budget. In the pinned `hang` crate a zero budget means a group that is not complete when a newer group arrives is dropped and the consumer moves on to the newer group, so audio stays at the live edge and never waits for a late group. On a jittery or lossy network that trades gaps (handled by the PTS gap code: up to 1 s of silence, a clock resync beyond that) for latency. A unit test covers the drop and move on behaviour without a relay. Linux MoQ stays **experimental** until it has been run over a real network. A local relay needs the matching `moq-relay`; a newer relay (v0.17) did not accept the pinned client.
 
 Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the player runs video only (wall clock pacing).
 

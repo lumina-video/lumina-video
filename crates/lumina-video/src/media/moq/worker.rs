@@ -1823,4 +1823,42 @@ mod tests {
         let (connect, _path) = build_connect_url(&url);
         assert!(connect.contains("?jwt=abc123"));
     }
+
+    fn media_frame(ms: u64, keyframe: bool) -> hang::container::Frame {
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_millis(ms).unwrap(),
+            keyframe,
+            payload: hang::container::BufList::from_iter([bytes::Bytes::from_static(b"x")]),
+        }
+    }
+
+    fn publish_slow_then_fresh_group(
+        track: &mut moq_lite::TrackProducer,
+    ) -> moq_lite::GroupProducer {
+        let mut slow = track.create_group(moq_lite::Group { sequence: 0 }).unwrap();
+        media_frame(0, true).encode(&mut slow).unwrap();
+        let mut fresh = track.create_group(moq_lite::Group { sequence: 1 }).unwrap();
+        media_frame(100, true).encode(&mut fresh).unwrap();
+        media_frame(120, false).encode(&mut fresh).unwrap();
+        slow
+    }
+
+    async fn next_ms(consumer: &mut hang::container::OrderedConsumer) -> Option<u128> {
+        let read = tokio::time::timeout(Duration::from_millis(300), consumer.read()).await;
+        match read {
+            Ok(Ok(Some(frame))) => Some(frame.timestamp.as_millis()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_latency_audio_consumer_drops_a_late_group_and_moves_on() {
+        let mut track = moq_lite::Track::new("audio").produce();
+        let mut consumer =
+            hang::container::OrderedConsumer::new(track.consume(), AUDIO_CONSUMER_LATENCY);
+        let _slow = publish_slow_then_fresh_group(&mut track);
+        assert_eq!(next_ms(&mut consumer).await, Some(0));
+        assert_eq!(next_ms(&mut consumer).await, Some(100));
+        assert_eq!(next_ms(&mut consumer).await, Some(120));
+    }
 }
