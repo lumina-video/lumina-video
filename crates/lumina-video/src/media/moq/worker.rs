@@ -1627,9 +1627,10 @@ fn spawn_audio_forward_task(
                     if last_periodic_log.elapsed() >= Duration::from_secs(5) {
                         last_periodic_log = std::time::Instant::now();
                         tracing::info!(
-                            "MoQ {}: audio forward alive: {} frames forwarded, last_pts={}us",
+                            "MoQ {}: audio forward alive: {} frames forwarded, {} dropped, last_pts={}us",
                             label_owned,
                             frames_forwarded,
+                            audio_sender.dropped(),
                             pts_us,
                         );
                     }

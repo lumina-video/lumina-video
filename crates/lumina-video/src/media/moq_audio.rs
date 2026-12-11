@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::audio::{AudioHandle, AudioPlayer, AudioSamples};
-use super::audio_ring_buffer::RingBufferConfig;
+use super::audio_ring_buffer::{RingBufferConfig, RingBufferProducer};
 use super::moq_decoder::{MoqAudioShared, MoqAudioStatus};
 
 /// A raw encoded audio frame received from MoQ transport, ready for AAC decoding.
@@ -32,12 +32,21 @@ pub(crate) struct ChannelClosed;
 pub(crate) struct LiveEdgeSender<T> {
     tx: crossbeam_channel::Sender<T>,
     rx_drain: crossbeam_channel::Receiver<T>,
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 impl<T> LiveEdgeSender<T> {
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// Creates a new sender. Both `tx` and `rx_drain` must be from the same channel.
     pub fn new(tx: crossbeam_channel::Sender<T>, rx_drain: crossbeam_channel::Receiver<T>) -> Self {
-        Self { tx, rx_drain }
+        Self {
+            tx,
+            rx_drain,
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// Sends with best-effort live-edge policy. Never blocks.
@@ -49,7 +58,8 @@ impl<T> LiveEdgeSender<T> {
             Ok(()) => Ok(()),
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(ChannelClosed),
             Err(crossbeam_channel::TrySendError::Full(item)) => {
-                let _ = self.rx_drain.try_recv(); // best-effort drain (race ok)
+                let _ = self.rx_drain.try_recv();
+                self.dropped.fetch_add(1, Ordering::Relaxed);
                 match self.tx.try_send(item) {
                     Ok(()) => Ok(()),
                     Err(crossbeam_channel::TrySendError::Disconnected(_)) => Err(ChannelClosed),
@@ -327,20 +337,42 @@ const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 100;
 /// this, insert silence to keep the ring buffer timeline correct.
 const GAP_THRESHOLD_US: u64 = 32_000; // 32ms
 
-const MAX_GAP_SILENCE_US: u64 = 30_000_000;
+const MAX_FILLED_GAP_US: u64 = 1_000_000;
 
-fn gap_silence_samples(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GapOutcome {
+    None,
+    Silence(usize),
+    Resync,
+}
+
+fn handle_pts_gap(
+    producer: &RingBufferProducer,
+    handle: &AudioHandle,
     expected_next_us: u64,
     actual_us: u64,
     sample_rate: u32,
     ch: usize,
-) -> usize {
+) -> GapOutcome {
     if actual_us <= expected_next_us + GAP_THRESHOLD_US {
-        return 0;
+        return GapOutcome::None;
     }
-    let gap_us = (actual_us - expected_next_us).min(MAX_GAP_SILENCE_US);
-    let frames = gap_us * sample_rate as u64 / 1_000_000;
-    frames as usize * ch
+    let gap_us = actual_us - expected_next_us;
+    if gap_us > MAX_FILLED_GAP_US {
+        producer.request_flush();
+        handle.set_audio_base_pts(Duration::from_micros(actual_us));
+        handle.reset_samples_played();
+        return GapOutcome::Resync;
+    }
+    let silence_samples = (gap_us as usize * sample_rate as usize * ch) / 1_000_000;
+    let available = producer.capacity().saturating_sub(producer.fill_level());
+    let capped = silence_samples
+        .min(sample_rate as usize * ch)
+        .min(available);
+    if capped > 0 {
+        producer.write(&vec![0.0f32; capped]);
+    }
+    GapOutcome::Silence(capped)
 }
 
 /// Audio thread main loop: receives AAC frames, decodes via symphonia, writes to ring buffer.
@@ -471,26 +503,19 @@ fn moq_audio_thread_main(
                             + (samples.data.len() as u64 * 1_000_000)
                                 / (sample_rate as u64 * ch as u64);
                         let actual = frame.timestamp_us;
-                        let silence_samples =
-                            gap_silence_samples(expected_next, actual, sample_rate, ch);
-                        if silence_samples > 0 {
-                            let mut remaining = silence_samples;
-                            let chunk = vec![0.0f32; (sample_rate as usize * ch / 10).max(ch)];
-                            while remaining > 0 && !stop_flag.load(Ordering::Relaxed) {
-                                let available =
-                                    producer.capacity().saturating_sub(producer.fill_level());
-                                let n = remaining.min(chunk.len()).min(available);
-                                if n == 0 {
-                                    std::thread::sleep(Duration::from_millis(5));
-                                    continue;
-                                }
-                                producer.write(&chunk[..n]);
-                                remaining -= n;
-                            }
+                        let outcome = handle_pts_gap(
+                            &producer,
+                            &audio_handle,
+                            expected_next,
+                            actual,
+                            sample_rate,
+                            ch,
+                        );
+                        if outcome != GapOutcome::None {
                             tracing::debug!(
-                                "MoQ audio: inserted {}ms silence ({} samples) for PTS gap",
+                                "MoQ audio: PTS gap {}ms handled as {:?}",
                                 (actual - expected_next) / 1000,
-                                silence_samples,
+                                outcome,
                             );
                         }
                     }
@@ -621,15 +646,63 @@ pub(crate) fn audio_codec_from_config(cfg: &hang::catalog::AudioConfig) -> MoqAu
 mod tests {
     use super::*;
 
-    #[test]
-    fn gap_silence_covers_multi_second_gap_without_one_second_cap() {
-        let samples = gap_silence_samples(1_000_000, 10_000_000, 48000, 2);
-        assert_eq!(samples, 9 * 48000 * 2);
+    fn drain_into_clock(
+        consumer: &mut crate::media::audio_ring_buffer::RingBufferConsumer,
+        handle: &AudioHandle,
+    ) {
+        use crate::media::audio_ring_buffer::ReadSample;
+        loop {
+            match consumer.read_sample() {
+                ReadSample::Sample(_) => handle.add_samples_played(1),
+                ReadSample::Flushed => handle.reset_samples_played(),
+                ReadSample::Empty => break,
+            }
+        }
     }
 
     #[test]
-    fn gap_silence_ignores_small_gap() {
-        assert_eq!(gap_silence_samples(1_000_000, 1_020_000, 48000, 2), 0);
+    fn nine_second_pts_gap_keeps_audio_clock_on_frame_pts() {
+        let (producer, mut consumer) =
+            crate::media::audio_ring_buffer::audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 48_000 * 2 * 2,
+                prefill_samples: 2,
+            });
+        let handle = AudioHandle::new();
+        handle.set_audio_format(48_000, 2);
+        handle.set_audio_base_pts(Duration::ZERO);
+        handle.enable_playback_epoch();
+
+        producer.write(&vec![0.1f32; 48_000 * 2]);
+        drain_into_clock(&mut consumer, &handle);
+        assert_eq!(handle.position(), Duration::from_secs(1));
+
+        let outcome = handle_pts_gap(&producer, &handle, 1_000_000, 10_000_000, 48_000, 2);
+        assert_eq!(outcome, GapOutcome::Resync);
+        producer.write(&vec![0.1f32; 960 * 2]);
+        drain_into_clock(&mut consumer, &handle);
+
+        assert_eq!(handle.position(), Duration::from_millis(10_020));
+    }
+
+    #[test]
+    fn small_pts_gap_is_ignored() {
+        let (producer, _consumer) =
+            crate::media::audio_ring_buffer::audio_ring_buffer(RingBufferConfig::default());
+        let handle = AudioHandle::new();
+        let outcome = handle_pts_gap(&producer, &handle, 1_000_000, 1_020_000, 48_000, 2);
+        assert_eq!(outcome, GapOutcome::None);
+        assert_eq!(producer.fill_level(), 0);
+    }
+
+    #[test]
+    fn burst_larger_than_channel_drops_oldest_and_counts() {
+        let (tx, rx) = crossbeam_channel::bounded::<u64>(120);
+        let sender = LiveEdgeSender::new(tx, rx.clone());
+        for i in 0..600u64 {
+            assert!(sender.send(i * 20_000).is_ok());
+        }
+        assert_eq!(sender.dropped(), 480);
+        assert_eq!(rx.try_recv().ok(), Some(480 * 20_000));
     }
 
     #[test]
