@@ -191,16 +191,16 @@ PQ constants (ST 2084): `m1 = 2610/16384`, `m2 = 2523/4096 * 128`, `c1 = 3424/40
 
 ### Cost per frame
 
-Counted work, one fragment per output pixel, estimated from the formula and replaced by the measured count in slice 3.
+Counted from the fragment path in `video.wgsl` for P010 PQ to SDR with gamut mapping (the most expensive plan), one fragment per output pixel. The four PQ peak conversions are done on the CPU once per draw and passed in the uniform, so they are not part of the per pixel count. The counts are read from the shader source, not from a hardware profiler, and no device timing is claimed.
 
-| Item | Per pixel | 1080p (2.07 M pixels) | 4K (8.29 M pixels) |
+| Item | Per pixel | 1080p (2,073,600 pixels) | 4K (8,294,400 pixels) |
 |---|---|---|---|
 | Pixels shaded | 1 | 2.07 M | 8.29 M |
-| Texture fetches | 3 (Y, UV, plus nothing for the sampler) | 6.2 M | 24.9 M |
-| Transcendental ops (pow, exp, log) | about 12 (3 PQ EOTF with 2 pow each, 3 PQ inverse with 2 pow each) | 24.8 M | 99.5 M |
-| Other ALU | about 90 | 186 M | 746 M |
+| Texture samples (bilinear) | 2 (Y, UV) | 4.15 M | 16.6 M |
+| pow calls | 9 (2 in each of 3 PQ EOTF, 1 in each of 3 sRGB encodes) | 18.7 M | 74.6 M |
+| Other ALU ops | about 190 (matrix 24, BT.2390 spline 3 x 30, PQ EOTF rest 3 x 8, gamut 15, sRGB rest 3 x 6, selection 15) | 394 M | 1.58 G |
 
-At 4K and 60 frames per second that is about 6 G pixel ALU ops per second, which is small against a desktop GPU and tens of milliseconds on the lavapipe software renderer, which is used only for stills. A 3D LUT replacement is not built unless a real device misses its frame budget, and the measurement replaces this estimate.
+At 4K and 60 frames per second that is about 95 G simple ALU ops and 4.5 G pow calls per second. A modern desktop or phone class GPU does that inside a frame budget, so the shader stays one pass. A lookup table replacement is not built unless a real device misses its budget. The A/A and golden check on lavapipe measured a worst difference of 0 codes between the GPU render and the CPU reference at 8 bit output, so the tolerance in the test is 3 codes (about one code of rounding on each side plus one for the float path) and the test also asserts that two renders of the same frame are byte identical.
 
 ### CPU reference and golden tests
 

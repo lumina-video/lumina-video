@@ -290,6 +290,168 @@ fn ten_bit_frames_render_the_same_colour_as_eight_bit() {
     }
 }
 
+fn bt2020_yuv10(rgb: [f32; 3]) -> [u16; 3] {
+    let y = 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2];
+    let cb = (rgb[2] - y) / 1.8814;
+    let cr = (rgb[0] - y) / 1.4746;
+    [
+        (64.0 + 876.0 * y).round() as u16,
+        (512.0 + 896.0 * cb).round() as u16,
+        (512.0 + 896.0 * cr).round() as u16,
+    ]
+}
+
+fn expected_from_yuv10(yuv: [u16; 3], p: &lumina_video_core::tonemap::ToneParams) -> [f32; 3] {
+    let y = (yuv[0] as f32 - 64.0) / 876.0;
+    let cb = (yuv[1] as f32 - 512.0) / 896.0;
+    let cr = (yuv[2] as f32 - 512.0) / 896.0;
+    let rgb = [
+        (y + 1.4746 * cr).clamp(0.0, 1.0),
+        (y - 0.16455 * cb - 0.57135 * cr).clamp(0.0, 1.0),
+        (y + 1.8814 * cb).clamp(0.0, 1.0),
+    ];
+    lumina_video_core::tonemap::convert(rgb, p)
+}
+
+fn pq_bars_and_ramp_frame() -> (CpuFrame, Vec<([u32; 2], [u16; 3])>) {
+    use lumina_video_core::tonemap::pq_inverse_eotf;
+    let (w, h) = (64u32, 64u32);
+    let mut luma = vec![0u16; (w * h) as usize];
+    let mut uv = vec![512u16 << 6; (w * h / 2) as usize];
+    let mut samples = Vec::new();
+    for x in 0..w {
+        let code = 64 + (x as f32 * 876.0 / 63.0).round() as u16;
+        for y in 0..h / 2 {
+            luma[(y * w + x) as usize] = code << 6;
+        }
+        samples.push(([x, 8], [code, 512, 512]));
+    }
+    let nits = [10.0f32, 100.0, 203.0, 400.0, 1000.0];
+    let colours: [[f32; 3]; 8] = [
+        [1.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.5, 0.5, 0.5],
+    ];
+    for (bar, c) in colours.iter().enumerate() {
+        let n = nits[bar % nits.len()];
+        let code = pq_inverse_eotf(n);
+        let rgb = [c[0] * code, c[1] * code, c[2] * code];
+        let yuv = bt2020_yuv10(rgb);
+        for x in (bar as u32 * 8)..(bar as u32 * 8 + 8) {
+            for y in h / 2..h {
+                luma[(y * w + x) as usize] = yuv[0] << 6;
+                if y % 2 == 0 && x % 2 == 0 {
+                    let at = ((y / 2) * (w / 2) + x / 2) as usize * 2;
+                    uv[at] = yuv[1] << 6;
+                    uv[at + 1] = yuv[2] << 6;
+                }
+            }
+        }
+        samples.push(([bar as u32 * 8 + 3, 48], yuv));
+    }
+    let frame = CpuFrame::new(
+        PixelFormat::P010,
+        w,
+        h,
+        vec![plane16(&luma, w as usize), plane16(&uv, w as usize)],
+    );
+    (frame, samples)
+}
+
+fn render_pq_to_sdr(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &VideoRenderer,
+    frame: &CpuFrame,
+    tone: lumina_video_core::tonemap::ToneParams,
+) -> Vec<u8> {
+    renderer.set_color_params(
+        queue,
+        ColorParams {
+            bt2020: true,
+            tone: Some(tone),
+            ..ColorParams::default()
+        },
+    );
+    let tex = renderer
+        .import_frame(device, queue, &DecodedFrame::Cpu(frame.clone()), None)
+        .expect("import");
+    render_target(device, queue, |pass| renderer.draw(pass, &tex))
+}
+
+fn pq_to_sdr_params() -> lumina_video_core::tonemap::ToneParams {
+    use lumina_video_core::colour::{OutputEncoding, Transfer};
+    lumina_video_core::tonemap::ToneParams {
+        source: Transfer::Pq,
+        output: OutputEncoding::Srgb,
+        tone_map: true,
+        gamut: true,
+        source_peak: 1000.0,
+        source_min: 0.0,
+        target_peak: 100.0,
+        target_min: 0.0,
+        sdr_white: 203.0,
+        hlg_gamma: 1.2,
+    }
+}
+
+const GOLDEN_TOLERANCE: i32 = 3;
+
+#[test]
+fn pq_tone_map_render_matches_the_cpu_reference_within_the_aa_tolerance() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        eprintln!("no 16 bit normalised textures, skipping");
+        return;
+    }
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let (frame, samples) = pq_bars_and_ramp_frame();
+    let tone = pq_to_sdr_params();
+    let first = render_pq_to_sdr(&device, &queue, &renderer, &frame, tone);
+    let second = render_pq_to_sdr(&device, &queue, &renderer, &frame, tone);
+    assert_eq!(
+        first, second,
+        "A/A render differs, so the tolerance floor is not zero"
+    );
+    let mut worst = 0;
+    for (at, yuv) in samples {
+        let want = expected_from_yuv10(yuv, &tone).map(|v| (v.clamp(0.0, 1.0) * 255.0).round());
+        let got = pixel_at(&first, at[0], at[1]);
+        for i in 0..3 {
+            let d = (got[i] as i32 - want[i] as i32).abs();
+            worst = worst.max(d);
+            assert!(
+                d <= GOLDEN_TOLERANCE,
+                "at {at:?} yuv {yuv:?} channel {i}: gpu {} cpu {}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+    eprintln!("worst gpu to cpu difference: {worst} codes");
+    if let Ok(dir) = std::env::var("LUMINA_STILLS_DIR") {
+        write_png(&std::path::Path::new(&dir).join("pq_to_sdr.png"), &first);
+    }
+}
+
+fn write_png(path: &std::path::Path, rgba: &[u8]) {
+    let ppm: Vec<u8> = rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let mut out = format!("P6\n{SIZE} {SIZE}\n255\n").into_bytes();
+    out.extend(ppm);
+    std::fs::write(path.with_extension("ppm"), out).expect("write still");
+}
+
 #[test]
 fn bt2020_matrix_changes_the_decoded_colour() {
     let Some((device, queue)) = headless_device() else {

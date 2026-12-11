@@ -26,6 +26,7 @@ pub struct ColorParams {
     pub full_range: bool,
     pub bt601: bool,
     pub bt2020: bool,
+    pub tone: Option<crate::tonemap::ToneParams>,
     pub crop: [f32; 4],
 }
 
@@ -43,13 +44,28 @@ impl Default for ColorParams {
             full_range: false,
             bt601: false,
             bt2020: false,
+            tone: None,
             crop: [1.0, 1.0, 0.0, 0.0],
         }
     }
 }
 
 impl ColorParams {
-    fn bytes(self) -> [u8; 32] {
+    fn bytes(self) -> [u8; 96] {
+        let t = self
+            .tone
+            .unwrap_or_else(crate::tonemap::ToneParams::identity);
+        let source = match t.source {
+            crate::colour::Transfer::Pq => 1.0f32,
+            crate::colour::Transfer::Hlg => 2.0,
+            _ => 0.0,
+        };
+        let output = match t.output {
+            crate::colour::OutputEncoding::Srgb => 0.0f32,
+            crate::colour::OutputEncoding::Pq => 1.0,
+            crate::colour::OutputEncoding::Hlg => 2.0,
+            crate::colour::OutputEncoding::ScrgbLinear => 3.0,
+        };
         let words = [
             if self.full_range { 1.0f32 } else { 0.0 },
             if self.bt601 { 1.0f32 } else { 0.0 },
@@ -59,8 +75,24 @@ impl ColorParams {
             self.crop[1],
             self.crop[2],
             self.crop[3],
+            source,
+            output,
+            if t.tone_map { 1.0 } else { 0.0 },
+            if t.gamut { 1.0 } else { 0.0 },
+            t.source_peak,
+            t.source_min,
+            t.target_peak,
+            t.target_min,
+            t.sdr_white,
+            t.hlg_gamma,
+            0.0,
+            0.0,
+            crate::tonemap::pq_inverse_eotf(t.source_peak),
+            crate::tonemap::pq_inverse_eotf(t.source_min),
+            crate::tonemap::pq_inverse_eotf(t.target_peak),
+            crate::tonemap::pq_inverse_eotf(t.target_min),
         ];
-        let mut out = [0u8; 32];
+        let mut out = [0u8; 96];
         for (i, w) in words.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
         }
@@ -206,7 +238,7 @@ impl VideoRenderer {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lumina_video_params"),
-            size: 32,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -229,7 +261,7 @@ impl VideoRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(32),
+                        min_binding_size: std::num::NonZeroU64::new(96),
                     },
                     count: None,
                 },
