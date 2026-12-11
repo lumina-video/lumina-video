@@ -235,6 +235,35 @@ Hardware decode: the refusal of 10 bit video in the hwmedia route is a separate 
 4. Dolby Vision detection and base layer play, the profile table above as tests, profile 5 as the measured decision.
 5. The per platform surface handoff in the demo, with the Mac and Windows checks named above.
 
+## Status and verification
+
+What exists and what was run. Every row is a test in `crates/lumina-video-core`.
+
+| Piece | Where | Evidence |
+|---|---|---|
+| `ColourInfo`, `DisplayCaps`, `plan` decision tables | `colour.rs` | 13 unit tests, one per row of the tables above |
+| SEI 137, 144, ST 2094-40, DOVI configuration, RPU header parsers | `colour_parse.rs` | decision tables, hostile input tests, a fixed seed loop of 20,000 mutated and random inputs that must not panic and must not return more payload bytes than the input holds |
+| Stream level colour and Dolby Vision from the demuxer | `ffmpeg_media::stream_colour` | an x265 HDR10 file (mastering display and content light read from frame side data) and mp4 files with a `dvcC` box for profiles 5, 7, 8.1, 8.2 and 8.4 |
+| Native 10 bit frames | `PixelFormat::P010`, `Yuv420p10`, `R16Unorm` and `Rg16Unorm` planes | plane readback keeps exact code values; an x265 10 bit file reaches the frame with codes that are not multiples of 4 |
+| Tone mapping | `tonemap.rs`, `video.wgsl` | CPU reference unit tests, GPU against CPU on 64 ramp steps and 8 bars, worst difference 0 codes on lavapipe and on Metal |
+| Float target | `Rgba16Float` render of PQ levels 0 to 1000 nits | scRGB value within 2 percent of nits over 80, on lavapipe and Metal |
+| Plan to renderer | `ColorParams::from_colour` | Dolby Vision 8.1 and 7 files rendered through the plan, profile 5 refused |
+| Stills | `tests/hdr_stills.rs` | 1280x720 and 390x844 bars and ramp, read by eye and asserted monotonic with distinct bars |
+
+Run on: Linux with the lavapipe software renderer (both ICD and EGL variables set), and the Mac over ssh on its Metal GPU, headless, no window.
+
+### Surface handoff per platform, as of this change
+
+Lumina renders into the target format the app created and the encoding in `DisplayCaps::target`. What the app creates:
+
+| Platform | App creates | `DisplayCaps` the app passes | Verified here |
+|---|---|---|---|
+| Linux | a PQ capable swapchain and the DRM link state, in the app | `hdr10(peak)` with target `Pq`, or `sdr()` | the render half with lavapipe; the DRM half is the app's and was not run |
+| macOS | `CAMetalLayer` with `wantsExtendedDynamicRangeContent` and an extended linear colour space, format `Rgba16Float` | `scrgb(peak)` with `sdr_white_nits` | the `Rgba16Float` render on the Mac's Metal GPU; no window was opened, so the display EDR behaviour is unverified |
+| iOS | the same EDR layer on a `CAMetalLayer` | `scrgb(headroom_nits)` | the shared crate compiles for the host; the iOS target check fails on main as well, in the audio modules, and is unchanged by this work |
+| Windows | a DXGI swapchain with `R10G10B10A2` and `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, or `R16G16B16A16_FLOAT` with `G10_NONE_P709` | `hdr10(peak)` or `scrgb(peak)` | the crate compiles on the test box for the Windows target as far as the audio modules allow; the box has no HDR display checked, so the swapchain half was not run |
+| Android | `Window.setColorMode(COLOR_MODE_HDR)` and a surface with the HDR data space | `hdr10(peak)` or `hlg(peak)` | not built here: the Android target does not link from this host |
+
 ## What is not covered
 
 1. True Dolby Vision output on any platform.

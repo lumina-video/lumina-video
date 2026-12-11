@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -14,9 +14,10 @@ const SIZE: u32 = 64;
 mod common;
 
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    #[cfg(target_os = "linux")]
     std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -24,6 +25,7 @@ fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         ..Default::default()
     }))
     .ok()?;
+    #[cfg(target_os = "linux")]
     assert!(
         adapter.get_info().name.to_lowercase().contains("llvmpipe"),
         "test must run on lavapipe, got {}",
@@ -315,7 +317,9 @@ fn expected_from_yuv10(yuv: [u16; 3], p: &lumina_video_core::tonemap::ToneParams
     lumina_video_core::tonemap::convert(rgb, p)
 }
 
-fn pq_bars_and_ramp_frame() -> (CpuFrame, Vec<([u32; 2], [u16; 3])>) {
+type YuvSample = ([u32; 2], [u16; 3]);
+
+fn pq_bars_and_ramp_frame() -> (CpuFrame, Vec<YuvSample>) {
     use lumina_video_core::tonemap::pq_inverse_eotf;
     let (w, h) = (64u32, 64u32);
     let mut luma = vec![0u16; (w * h) as usize];

@@ -11,7 +11,7 @@ pub const SCRGB_WHITE_NITS: f32 = 80.0;
 
 const HLG_A: f32 = 0.178_832_77;
 const HLG_B: f32 = 0.284_668_92;
-const HLG_C: f32 = 0.559_910_73;
+const HLG_C: f32 = 0.559_910_7;
 
 pub fn pq_eotf(e: f32) -> f32 {
     let p = e.clamp(0.0, 1.0).powf(1.0 / M2);

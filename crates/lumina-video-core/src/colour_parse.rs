@@ -694,7 +694,7 @@ mod tests {
             (31, 1, 0b101, 0, DolbyVisionProfile::Unknown(31), false),
         ];
         for (p, l, f, c, want, el) in cases {
-            let info = parse_dovi_config(&dovi_record(p, l, f, c as u8)).unwrap();
+            let info = parse_dovi_config(&dovi_record(p, l, f, c)).unwrap();
             assert_eq!(info.profile, want);
             assert_eq!(info.level as u16, l);
             assert_eq!(info.bl_compatibility_id, c);
@@ -987,7 +987,7 @@ mod tests {
                     let at = rng.next() as usize % data.len();
                     data[at] = rng.next() as u8;
                 }
-                if rng.next() % 3 == 0 {
+                if rng.next().is_multiple_of(3) {
                     let keep = rng.next() as usize % (data.len() + 1);
                     data.truncate(keep);
                 }

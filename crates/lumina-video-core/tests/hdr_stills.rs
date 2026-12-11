@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use lumina_video_core::colour::{OutputEncoding, Transfer};
 use lumina_video_core::gpu_video::{ColorParams, VideoRenderer};
@@ -8,9 +8,10 @@ use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    #[cfg(target_os = "linux")]
     std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: wgpu::Backends::PRIMARY,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -18,6 +19,7 @@ fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         ..Default::default()
     }))
     .ok()?;
+    #[cfg(target_os = "linux")]
     assert!(adapter.get_info().name.to_lowercase().contains("llvmpipe"));
     if !adapter
         .features()
@@ -91,8 +93,30 @@ fn render(
     frame: &CpuFrame,
     tone: Option<ToneParams>,
 ) -> Vec<u8> {
+    render_to(device, queue, frame, tone, TARGET, 4)
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x3ff) as f32;
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+fn render_to(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &CpuFrame,
+    tone: Option<ToneParams>,
+    target_format: wgpu::TextureFormat,
+    bytes_per_pixel: u32,
+) -> Vec<u8> {
     let (w, h) = (frame.width, frame.height);
-    let renderer = VideoRenderer::new(device, TARGET).expect("renderer");
+    let renderer = VideoRenderer::new(device, target_format).expect("renderer");
     renderer.set_color_params(
         queue,
         ColorParams {
@@ -114,12 +138,12 @@ fn render(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: TARGET,
+        format: target_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let padded = (w * 4).div_ceil(256) * 256;
+    let padded = (w * bytes_per_pixel).div_ceil(256) * 256;
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: (padded * h) as u64,
@@ -178,11 +202,73 @@ fn render(
         .expect("poll");
     rx.recv().unwrap().unwrap();
     let data = slice.get_mapped_range().expect("mapped");
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    let mut out = Vec::with_capacity((w * h * bytes_per_pixel) as usize);
     for y in 0..h as usize {
-        out.extend_from_slice(&data[y * padded as usize..y * padded as usize + (w * 4) as usize]);
+        out.extend_from_slice(
+            &data[y * padded as usize..y * padded as usize + (w * bytes_per_pixel) as usize],
+        );
     }
     out
+}
+
+#[test]
+fn pq_to_scrgb_float_target_matches_the_cpu_reference_at_known_nits() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter with 16 bit textures, skipping");
+        return;
+    };
+    let (w, h) = (64u32, 64u32);
+    let tone = ToneParams {
+        source: Transfer::Pq,
+        output: OutputEncoding::ScrgbLinear,
+        tone_map: false,
+        gamut: true,
+        source_peak: 1000.0,
+        source_min: 0.0,
+        target_peak: 1000.0,
+        target_min: 0.0,
+        sdr_white: 203.0,
+        hlg_gamma: 1.2,
+    };
+    let levels = [0.0f32, 10.0, 100.0, 203.0, 400.0, 1000.0];
+    let mut luma = vec![0u16; (w * h) as usize];
+    let uv = vec![512u16 << 6; ((w / 2) * (h / 2) * 2) as usize];
+    for x in 0..w {
+        let nits = levels[(x as usize * levels.len()) / w as usize];
+        let code = pq_inverse_eotf(nits);
+        for y in 0..h {
+            luma[(y * w + x) as usize] = ((64.0 + 876.0 * code).round() as u16) << 6;
+        }
+    }
+    let frame = CpuFrame::new(
+        PixelFormat::P010,
+        w,
+        h,
+        vec![plane16(&luma, w as usize), plane16(&uv, w as usize)],
+    );
+    let data = render_to(
+        &device,
+        &queue,
+        &frame,
+        Some(tone),
+        wgpu::TextureFormat::Rgba16Float,
+        8,
+    );
+    for (i, nits) in levels.iter().enumerate() {
+        let x = (i as u32 * w) / levels.len() as u32 + 2;
+        let at = ((32 * w + x) * 8) as usize;
+        let got: Vec<f32> = (0..3)
+            .map(|c| f16_to_f32(u16::from_le_bytes([data[at + c * 2], data[at + c * 2 + 1]])))
+            .collect();
+        let want = nits / 80.0;
+        let tolerance = (want * 0.02).max(0.01);
+        for g in &got {
+            assert!(
+                (g - want).abs() <= tolerance,
+                "{nits} nits: scRGB {g}, want {want}"
+            );
+        }
+    }
 }
 
 fn sdr_tone() -> ToneParams {
