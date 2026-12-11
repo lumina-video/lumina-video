@@ -593,6 +593,8 @@ impl FfmpegVideoDecode {
         match frame.format() {
             ffmpeg::format::Pixel::YUV420P => Ok(copy_planes(frame, PixelFormat::Yuv420p, 3)),
             ffmpeg::format::Pixel::NV12 => Ok(copy_planes(frame, PixelFormat::Nv12, 2)),
+            ffmpeg::format::Pixel::YUV420P10LE => Ok(copy_planes(frame, PixelFormat::Yuv420p10, 3)),
+            ffmpeg::format::Pixel::P010LE => Ok(copy_planes(frame, PixelFormat::P010, 2)),
             src => {
                 let (width, height) = (frame.width(), frame.height());
                 let stale = self.scaler.as_ref().is_none_or(|s| {
@@ -635,6 +637,8 @@ fn copy_planes(frame: &ffmpeg::frame::Video, format: PixelFormat, planes: usize)
                 PixelFormat::Rgba | PixelFormat::Bgra => frame.width() as usize * 4,
                 PixelFormat::Rgb24 => frame.width() as usize * 3,
                 PixelFormat::Nv12 if i == 1 => frame.plane_width(i) as usize * 2,
+                PixelFormat::P010 if i == 1 => frame.plane_width(i) as usize * 4,
+                PixelFormat::P010 | PixelFormat::Yuv420p10 => frame.plane_width(i) as usize * 2,
                 _ => frame.plane_width(i) as usize,
             };
             let data = frame.data(i);

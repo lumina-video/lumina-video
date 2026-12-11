@@ -25,6 +25,7 @@ impl std::error::Error for GpuVideoError {}
 pub struct ColorParams {
     pub full_range: bool,
     pub bt601: bool,
+    pub bt2020: bool,
     pub crop: [f32; 4],
 }
 
@@ -41,6 +42,7 @@ impl Default for ColorParams {
         Self {
             full_range: false,
             bt601: false,
+            bt2020: false,
             crop: [1.0, 1.0, 0.0, 0.0],
         }
     }
@@ -51,7 +53,7 @@ impl ColorParams {
         let words = [
             if self.full_range { 1.0f32 } else { 0.0 },
             if self.bt601 { 1.0f32 } else { 0.0 },
-            0.0,
+            if self.bt2020 { 1.0f32 } else { 0.0 },
             0.0,
             self.crop[0],
             self.crop[1],
@@ -102,6 +104,8 @@ pub struct VideoRenderer {
     device: wgpu::Device,
     pipeline_yuv420p: wgpu::RenderPipeline,
     pipeline_nv12: wgpu::RenderPipeline,
+    pipeline_yuv420p10: wgpu::RenderPipeline,
+    pipeline_p010: wgpu::RenderPipeline,
     pipeline_rgb: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -114,7 +118,8 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
     let ch = h.div_ceil(2);
     match format {
         PixelFormat::Yuv420p => [(w, h), (cw, ch), (cw, ch)],
-        PixelFormat::Nv12 => [(w, h), (cw, ch), (1, 1)],
+        PixelFormat::Yuv420p10 => [(w, h), (cw, ch), (cw, ch)],
+        PixelFormat::Nv12 | PixelFormat::P010 => [(w, h), (cw, ch), (1, 1)],
         _ => [(w, h), (1, 1), (1, 1)],
     }
 }
@@ -124,6 +129,8 @@ fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
     match format {
         PixelFormat::Yuv420p => [F::R8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Nv12 => [F::R8Unorm, F::Rg8Unorm, F::R8Unorm],
+        PixelFormat::Yuv420p10 => [F::R16Unorm, F::R16Unorm, F::R16Unorm],
+        PixelFormat::P010 => [F::R16Unorm, F::Rg16Unorm, F::R16Unorm],
         PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Rgba | PixelFormat::Rgb24 => [F::Rgba8Unorm, F::R8Unorm, F::R8Unorm],
     }
@@ -287,6 +294,8 @@ impl VideoRenderer {
             device: device.clone(),
             pipeline_yuv420p: make("fs_yuv420p"),
             pipeline_nv12: make("fs_nv12"),
+            pipeline_yuv420p10: make("fs_yuv420p10"),
+            pipeline_p010: make("fs_p010"),
             pipeline_rgb: make("fs_rgb"),
             layout,
             sampler,
@@ -411,6 +420,8 @@ impl VideoRenderer {
         let sizes = plane_sizes(frame.format, frame.width, frame.height);
         let bytes_per_texel = |i: usize| match (frame.format, i) {
             (PixelFormat::Nv12, 1) => 2usize,
+            (PixelFormat::P010, 1) => 4,
+            (PixelFormat::P010 | PixelFormat::Yuv420p10, _) => 2,
             (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb24, 0) => 4,
             _ => 1,
         };
@@ -639,6 +650,9 @@ impl VideoRenderer {
             PixelFormat::Rgb24 => {
                 return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
             }
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => {
+                return Err(GpuVideoError::Unsupported("10 bit dmabuf import".into()));
+            }
         };
         let mut texture = self.with_planes(
             device,
@@ -701,6 +715,8 @@ impl VideoRenderer {
         let pipeline = match texture.format {
             PixelFormat::Yuv420p => &self.pipeline_yuv420p,
             PixelFormat::Nv12 => &self.pipeline_nv12,
+            PixelFormat::Yuv420p10 => &self.pipeline_yuv420p10,
+            PixelFormat::P010 => &self.pipeline_p010,
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => &self.pipeline_rgb,
         };
         pass.set_pipeline(pipeline);

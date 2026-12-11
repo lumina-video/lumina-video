@@ -27,7 +27,11 @@ fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         "test must run on lavapipe, got {}",
         adapter.get_info().name
     );
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+        ..Default::default()
+    }))
+    .ok()
 }
 
 fn render_pixel(
@@ -128,6 +132,193 @@ fn render_target(
 
 fn close(a: [u8; 4], want: [u8; 3], tol: i32) -> bool {
     (0..3).all(|i| (a[i] as i32 - want[i] as i32).abs() <= tol)
+}
+
+fn plane16(values: &[u16], width: usize) -> Plane {
+    Plane {
+        data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        stride: width * 2,
+    }
+}
+
+fn ten_bit_frame(format: PixelFormat, y: u16, u: u16, v: u16, w: u32, h: u32) -> CpuFrame {
+    let shift = if format == PixelFormat::P010 { 6 } else { 0 };
+    let luma = plane16(&vec![y << shift; (w * h) as usize], w as usize);
+    let chroma_count = ((w / 2) * (h / 2)) as usize;
+    if format == PixelFormat::P010 {
+        let mut uv = Vec::new();
+        for _ in 0..chroma_count {
+            uv.push(u << shift);
+            uv.push(v << shift);
+        }
+        CpuFrame::new(format, w, h, vec![luma, plane16(&uv, w as usize)])
+    } else {
+        CpuFrame::new(
+            format,
+            w,
+            h,
+            vec![
+                luma,
+                plane16(&vec![u; chroma_count], (w / 2) as usize),
+                plane16(&vec![v; chroma_count], (w / 2) as usize),
+            ],
+        )
+    }
+}
+
+fn read_plane16(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    channels: u32,
+) -> Vec<u16> {
+    let row = width * channels * 2;
+    let padded = row.div_ceil(256) * 256;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (padded * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        tx.send(r).unwrap();
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    rx.recv().unwrap().unwrap();
+    let data = slice.get_mapped_range().expect("mapped");
+    let mut out = Vec::new();
+    for y in 0..height as usize {
+        let line = &data[y * padded as usize..y * padded as usize + row as usize];
+        out.extend(line.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+    }
+    out
+}
+
+#[test]
+fn ten_bit_frames_keep_their_code_values_in_the_planes() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        eprintln!("no 16 bit normalised textures, skipping");
+        return;
+    }
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let (w, h) = (16u32, 16u32);
+    for format in [PixelFormat::Yuv420p10, PixelFormat::P010] {
+        let frame = DecodedFrame::Cpu(ten_bit_frame(format, 1023, 512, 77, w, h));
+        let tex = renderer
+            .import_frame(&device, &queue, &frame, None)
+            .expect("import");
+        let shift = if format == PixelFormat::P010 { 6 } else { 0 };
+        let luma = read_plane16(&device, &queue, &tex.planes()[0], w, h, 1);
+        assert!(luma.iter().all(|v| *v == 1023 << shift), "{format:?} luma");
+        if format == PixelFormat::P010 {
+            let uv = read_plane16(&device, &queue, &tex.planes()[1], w / 2, h / 2, 2);
+            assert!(uv.chunks(2).all(|p| p == [512 << 6, 77 << 6]));
+        } else {
+            let u = read_plane16(&device, &queue, &tex.planes()[1], w / 2, h / 2, 1);
+            let v = read_plane16(&device, &queue, &tex.planes()[2], w / 2, h / 2, 1);
+            assert!(u.iter().all(|x| *x == 512));
+            assert!(v.iter().all(|x| *x == 77));
+        }
+    }
+}
+
+#[test]
+fn ten_bit_frames_render_the_same_colour_as_eight_bit() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        eprintln!("no 16 bit normalised textures, skipping");
+        return;
+    }
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let cases: [([u16; 3], [u8; 3]); 4] = [
+        ([940, 512, 512], [255, 255, 255]),
+        ([64, 512, 512], [0, 0, 0]),
+        ([252, 409, 960], [255, 0, 0]),
+        ([502, 512, 512], [128, 128, 128]),
+    ];
+    for format in [PixelFormat::Yuv420p10, PixelFormat::P010] {
+        for (yuv, want) in cases {
+            let frame = DecodedFrame::Cpu(ten_bit_frame(format, yuv[0], yuv[1], yuv[2], 64, 64));
+            let tex = renderer
+                .import_frame(&device, &queue, &frame, None)
+                .expect("import");
+            let px = render_pixel(&device, &queue, &renderer, &tex);
+            assert!(close(px, want, 4), "{format:?} {yuv:?} got {px:?}");
+        }
+    }
+}
+
+#[test]
+fn bt2020_matrix_changes_the_decoded_colour() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    renderer.set_color_params(
+        &queue,
+        ColorParams {
+            bt2020: true,
+            ..ColorParams::default()
+        },
+    );
+    let frame = DecodedFrame::Cpu(ten_bit_frame(PixelFormat::P010, 502, 409, 960, 64, 64));
+    let tex = renderer
+        .import_frame(&device, &queue, &frame, None)
+        .expect("import");
+    let px = render_pixel(&device, &queue, &renderer, &tex);
+    assert!(
+        px[0] > 200 && px[1] > 40,
+        "bt2020 matrix not applied: {px:?}"
+    );
 }
 
 #[test]

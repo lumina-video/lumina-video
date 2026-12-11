@@ -778,21 +778,44 @@ pub enum PixelFormat {
     Rgba,
     /// BGRA 32-bit (common on some platforms)
     Bgra,
+    P010,
+    Yuv420p10,
 }
 
 impl PixelFormat {
     /// Returns the number of planes for this format.
     pub fn num_planes(&self) -> usize {
         match self {
-            PixelFormat::Yuv420p => 3,
-            PixelFormat::Nv12 => 2,
+            PixelFormat::Yuv420p | PixelFormat::Yuv420p10 => 3,
+            PixelFormat::Nv12 | PixelFormat::P010 => 2,
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => 1,
         }
     }
 
     /// Returns true if this is a YUV-based format requiring conversion.
     pub fn is_yuv(&self) -> bool {
-        matches!(self, PixelFormat::Yuv420p | PixelFormat::Nv12)
+        matches!(
+            self,
+            PixelFormat::Yuv420p | PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv420p10
+        )
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        match self {
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => 10,
+            _ => 8,
+        }
+    }
+
+    pub fn bytes_per_sample(&self) -> usize {
+        match self {
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => 2,
+            _ => 1,
+        }
+    }
+
+    pub fn is_high_bit_depth(&self) -> bool {
+        self.bit_depth() > 8
     }
 }
 
@@ -1493,5 +1516,10 @@ mod tests {
         assert_eq!(PixelFormat::Yuv420p.num_planes(), 3);
         assert_eq!(PixelFormat::Nv12.num_planes(), 2);
         assert_eq!(PixelFormat::Rgba.num_planes(), 1);
+        assert_eq!(PixelFormat::P010.num_planes(), 2);
+        assert_eq!(PixelFormat::Yuv420p10.num_planes(), 3);
+        assert!(PixelFormat::P010.is_yuv() && PixelFormat::Yuv420p10.is_yuv());
+        assert_eq!(PixelFormat::P010.bytes_per_sample(), 2);
+        assert_eq!(PixelFormat::Nv12.bit_depth(), 8);
     }
 }

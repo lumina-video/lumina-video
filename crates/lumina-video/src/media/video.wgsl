@@ -151,3 +151,31 @@ fn fs_main_rgb(in: VertexOutput) -> @location(0) vec4<f32> {
     // y_texture is repurposed as the RGB texture
     return textureSample(y_texture, tex_sampler, in.tex_coord);
 }
+
+const YUV420P10_SCALE: f32 = 64.06158;
+const P010_SCALE: f32 = 1.0009622;
+
+fn yuv10_to_rgb(sy: f32, su: f32, sv: f32, scale: f32) -> vec4<f32> {
+    let y_scaled = (sy * scale - 0.06256109) * 1.1678082;
+    let u_shifted = (su * scale - 0.50048876) * 1.141741;
+    let v_shifted = (sv * scale - 0.50048876) * 1.141741;
+    let r = y_scaled + 1.5748 * v_shifted;
+    let g = y_scaled - 0.1873 * u_shifted - 0.4681 * v_shifted;
+    let b = y_scaled + 1.8556 * u_shifted;
+    return vec4<f32>(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0), 1.0);
+}
+
+@fragment
+fn fs_main_yuv420p10(in: VertexOutput) -> @location(0) vec4<f32> {
+    let y = textureSample(y_texture, tex_sampler, in.tex_coord).r;
+    let u = textureSample(u_texture, tex_sampler, in.tex_coord).r;
+    let v = textureSample(v_texture, tex_sampler, in.tex_coord).r;
+    return yuv10_to_rgb(y, u, v, YUV420P10_SCALE);
+}
+
+@fragment
+fn fs_main_p010(in: VertexOutput) -> @location(0) vec4<f32> {
+    let y = textureSample(y_texture, tex_sampler, in.tex_coord).r;
+    let uv = textureSample(u_texture, tex_sampler, in.tex_coord).rg;
+    return yuv10_to_rgb(y, uv.r, uv.g, P010_SCALE);
+}

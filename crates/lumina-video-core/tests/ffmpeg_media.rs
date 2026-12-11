@@ -533,3 +533,59 @@ fn hardware_failing_mid_stream_hands_over_to_ffmpeg_with_continuous_pts() {
         DecodePathReason::HardwareFailedDuringPlayback(ref s) if s.contains("device removed")
     ));
 }
+
+#[test]
+fn ten_bit_hevc_is_delivered_without_scaling_to_rgba() {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("ten-bit");
+    let path = dir.join("ramp10.mkv");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("gradients=s=128x64:r=10:d=1:c0=black:c1=white:x0=0:y0=0:x1=128:y1=0:nb_colors=2")
+        .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le"])
+        .args(["-x265-params", "log-level=none:lossless=1"])
+        .args(["-color_primaries", "bt2020", "-color_trc", "smpte2084"])
+        .args(["-colorspace", "bt2020nc"])
+        .arg(&path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !status {
+        eprintln!("no libx265, skipping");
+        return;
+    }
+    let mut d = open(&path);
+    let first = d.decode_next().unwrap().unwrap();
+    let cpu = first.frame.as_cpu().unwrap();
+    assert_eq!(cpu.format, PixelFormat::Yuv420p10);
+    assert_eq!(cpu.planes.len(), 3);
+    assert_eq!(cpu.planes[0].stride, 128 * 2);
+    assert_eq!(cpu.planes[0].data.len(), 128 * 64 * 2);
+    let luma: Vec<u16> = cpu.planes[0]
+        .data
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert!(luma.iter().all(|v| *v <= 1023));
+    assert!(
+        luma.iter().any(|v| *v > 255),
+        "samples were reduced to 8 bit"
+    );
+    let distinct: std::collections::BTreeSet<u16> = luma.iter().copied().collect();
+    assert!(
+        distinct.iter().any(|v| v % 4 != 0),
+        "codes are multiples of 4, so the low bits were dropped"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

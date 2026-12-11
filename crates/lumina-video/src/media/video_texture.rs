@@ -103,6 +103,8 @@ fn pad_plane_data(data: &[u8], stride: usize, height: u32) -> (u32, Cow<'_, [u8]
 pub(crate) enum PipelineKind {
     Yuv420p,
     Nv12,
+    Yuv420p10,
+    P010,
     Rgb,
 }
 
@@ -110,6 +112,8 @@ pub(crate) fn pipeline_kind_for(format: PixelFormat) -> PipelineKind {
     match format {
         PixelFormat::Yuv420p => PipelineKind::Yuv420p,
         PixelFormat::Nv12 => PipelineKind::Nv12,
+        PixelFormat::Yuv420p10 => PipelineKind::Yuv420p10,
+        PixelFormat::P010 => PipelineKind::P010,
         PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => PipelineKind::Rgb,
     }
 }
@@ -124,6 +128,8 @@ pub struct VideoRenderResources {
     pipeline_yuv420p: wgpu::RenderPipeline,
     /// The render pipeline for NV12 format
     pipeline_nv12: wgpu::RenderPipeline,
+    pipeline_yuv420p10: wgpu::RenderPipeline,
+    pipeline_p010: wgpu::RenderPipeline,
     /// The render pipeline for RGB passthrough
     pipeline_rgb: wgpu::RenderPipeline,
     /// Bind group layout for video textures
@@ -301,6 +307,8 @@ impl VideoRenderResources {
 
         let pipeline_yuv420p = create_pipeline("fs_main", "video_pipeline_yuv420p");
         let pipeline_nv12 = create_pipeline("fs_main_nv12", "video_pipeline_nv12");
+        let pipeline_yuv420p10 = create_pipeline("fs_main_yuv420p10", "video_pipeline_yuv420p10");
+        let pipeline_p010 = create_pipeline("fs_main_p010", "video_pipeline_p010");
         let pipeline_rgb = create_pipeline("fs_main_rgb", "video_pipeline_rgb");
 
         // Create cached 1x1 dummy texture for zero-copy RGB path (avoids per-frame allocation)
@@ -329,6 +337,8 @@ impl VideoRenderResources {
         Self {
             pipeline_yuv420p,
             pipeline_nv12,
+            pipeline_yuv420p10,
+            pipeline_p010,
             pipeline_rgb,
             bind_group_layout,
             uniform_buffer,
@@ -460,12 +470,14 @@ impl VideoTexture {
         let chroma_width = width.div_ceil(2);
         let chroma_height = height.div_ceil(2);
         let (y_size, u_size, v_size) = match format {
-            PixelFormat::Yuv420p => (
+            PixelFormat::Yuv420p | PixelFormat::Yuv420p10 => (
                 (width, height),
                 (chroma_width, chroma_height),
                 (chroma_width, chroma_height),
             ),
-            PixelFormat::Nv12 => ((width, height), (chroma_width, chroma_height), (1, 1)),
+            PixelFormat::Nv12 | PixelFormat::P010 => {
+                ((width, height), (chroma_width, chroma_height), (1, 1))
+            }
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => {
                 ((width, height), (1, 1), (1, 1))
             }
@@ -474,6 +486,7 @@ impl VideoTexture {
         // Determine texture format
         let y_format = match format {
             PixelFormat::Yuv420p | PixelFormat::Nv12 => wgpu::TextureFormat::R8Unorm,
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => wgpu::TextureFormat::R16Unorm,
             PixelFormat::Rgb24 => wgpu::TextureFormat::Rgba8Unorm, // Will need conversion
             PixelFormat::Rgba => wgpu::TextureFormat::Rgba8Unorm,
             PixelFormat::Bgra => wgpu::TextureFormat::Bgra8Unorm,
@@ -481,11 +494,17 @@ impl VideoTexture {
 
         let u_format = match format {
             PixelFormat::Yuv420p => wgpu::TextureFormat::R8Unorm,
+            PixelFormat::Yuv420p10 => wgpu::TextureFormat::R16Unorm,
+            PixelFormat::P010 => wgpu::TextureFormat::Rg16Unorm,
             PixelFormat::Nv12 => wgpu::TextureFormat::Rg8Unorm, // Interleaved UV
             _ => wgpu::TextureFormat::R8Unorm,
         };
 
-        let v_format = wgpu::TextureFormat::R8Unorm;
+        let v_format = if format == PixelFormat::Yuv420p10 {
+            wgpu::TextureFormat::R16Unorm
+        } else {
+            wgpu::TextureFormat::R8Unorm
+        };
 
         // Create textures
         let create_texture = |size: (u32, u32), format: wgpu::TextureFormat, label: &str| {
@@ -772,10 +791,10 @@ impl VideoTexture {
     /// Uploads a video frame to the GPU textures.
     pub fn upload(&self, queue: &wgpu::Queue, frame: &CpuFrame) {
         match frame.format {
-            PixelFormat::Yuv420p => {
+            PixelFormat::Yuv420p | PixelFormat::Yuv420p10 => {
                 self.upload_yuv420p(queue, frame);
             }
-            PixelFormat::Nv12 => {
+            PixelFormat::Nv12 | PixelFormat::P010 => {
                 self.upload_nv12(queue, frame);
             }
             PixelFormat::Rgba | PixelFormat::Bgra => {
@@ -1793,10 +1812,11 @@ mod native_render_callback {
                         }
 
                         // Unsupported format: RGB24 (3-byte pixels not supported)
-                        PixelFormat::Rgb24 => {
+                        PixelFormat::Rgb24 | PixelFormat::P010 | PixelFormat::Yuv420p10 => {
                             tracing::debug!(
-                            "Linux zero-copy: skipping RGB24 format (3-byte pixels not supported), using CPU path"
-                        );
+                                "Linux zero-copy: skipping {:?} format, using CPU path",
+                                surface.format
+                            );
                         }
                     }
 
@@ -1953,6 +1973,8 @@ mod native_render_callback {
                 let pipeline = match pipeline_kind_for(texture.format) {
                     PipelineKind::Yuv420p => &video_resources.pipeline_yuv420p,
                     PipelineKind::Nv12 => &video_resources.pipeline_nv12,
+                    PipelineKind::Yuv420p10 => &video_resources.pipeline_yuv420p10,
+                    PipelineKind::P010 => &video_resources.pipeline_p010,
                     PipelineKind::Rgb => &video_resources.pipeline_rgb,
                 };
                 tracing::debug!(
@@ -1984,6 +2006,8 @@ mod pipeline_choice_tests {
         let expected = [
             (PixelFormat::Yuv420p, PipelineKind::Yuv420p),
             (PixelFormat::Nv12, PipelineKind::Nv12),
+            (PixelFormat::Yuv420p10, PipelineKind::Yuv420p10),
+            (PixelFormat::P010, PipelineKind::P010),
             (PixelFormat::Rgb24, PipelineKind::Rgb),
             (PixelFormat::Rgba, PipelineKind::Rgb),
             (PixelFormat::Bgra, PipelineKind::Rgb),
