@@ -19,6 +19,7 @@ pub mod abr;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod audio;
+pub mod audio_passthrough;
 pub mod audio_policy;
 pub mod colour;
 pub mod colour_parse;
