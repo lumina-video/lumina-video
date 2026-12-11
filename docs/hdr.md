@@ -260,9 +260,31 @@ Lumina renders into the target format the app created and the encoding in `Displ
 |---|---|---|---|
 | Linux | a PQ capable swapchain and the DRM link state, in the app | `hdr10(peak)` with target `Pq`, or `sdr()` | the render half with lavapipe; the DRM half is the app's and was not run |
 | macOS | `CAMetalLayer` with `wantsExtendedDynamicRangeContent` and an extended linear colour space, format `Rgba16Float` | `scrgb(peak)` with `sdr_white_nits` | the `Rgba16Float` render on the Mac's Metal GPU; no window was opened, so the display EDR behaviour is unverified |
-| iOS | the same EDR layer on a `CAMetalLayer` | `scrgb(headroom_nits)` | the shared crate compiles for the host; the iOS target check fails on main as well, in the audio modules, and is unchanged by this work |
-| Windows | a DXGI swapchain with `R10G10B10A2` and `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, or `R16G16B16A16_FLOAT` with `G10_NONE_P709` | `hdr10(peak)` or `scrgb(peak)` | the crate compiles on the test box for the Windows target as far as the audio modules allow; the box has no HDR display checked, so the swapchain half was not run |
-| Android | `Window.setColorMode(COLOR_MODE_HDR)` and a surface with the HDR data space | `hdr10(peak)` or `hlg(peak)` | not built here: the Android target does not link from this host |
+| iOS | the same EDR layer on a `CAMetalLayer` | `scrgb(headroom_nits)` | code and compile check only: the iOS target check fails on main as well, in the audio modules, and is unchanged by this work |
+| Windows | a DXGI swapchain with `R10G10B10A2` and `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, or `R16G16B16A16_FLOAT` with `G10_NONE_P709` | `hdr10(peak)` or `scrgb(peak)` | code and compile check only: the crate hits the same audio module errors as main on the test box, and no HDR display is attached there (see below) |
+| Android | `Window.setColorMode(COLOR_MODE_HDR)` and a surface with the HDR data space | `hdr10(peak)` or `hlg(peak)` | code only: the Android target does not link from the Linux host, so it was not compiled |
+
+### HDR10+ and HLG status
+
+HDR10+ is read from the stream: the ST 2094-40 SEI in HEVC packets (length prefixed or Annex B, prefix and suffix SEI) is parsed and delivered as `ColourInfo::dynamic` on the frame with the same presentation time. The test builds the SEI by hand from the specification and inserts it into an x265 stream, because the x265 in the test environment has HDR10+ encoding compiled out. Applying the curve is not done: the shader tone maps with the static mastering peak, and `ToneMap::Bt2390 { dynamic: true }` only tells the app that per frame metadata is present. HDR10+ in AV1 metadata OBUs and HDR10+ from FFmpeg's side data struct are not read.
+
+HLG, including Dolby Vision profile 8.4, is rendered by a test: a generated HLG stream is played through `ColorParams::from_colour` to an SDR target (system gamma OOTF), to an HLG target (passthrough) and to a PQ float target, and each is compared with the CPU reference on every pixel with flat chroma. The worst difference on the SDR target is 0 codes.
+
+### Windows test box
+
+Read only checks on the box: the NVIDIA GeForce RTX 2060 reports a 3840x1080 desktop, `dxdiag` reports `HDRSupport`, `ColorSpace` and `Luminance` as `Unknown`, there is no `VideoSettings` registry key and no monitor identity from WMI, and the only session is a disconnected RDP session. So no HDR capable display was found attached and enabled. The Windows swapchain path is therefore code and compile check only. No setting was changed and the user session was not touched.
+
+### Verified or not, per platform
+
+| Platform | Status |
+|---|---|
+| Linux render path | verified with the lavapipe software renderer |
+| Linux DRM and compositor HDR output | not lumina's job, nothing run |
+| macOS render path | verified on the Metal GPU, headless |
+| macOS EDR on a real window | code and compile check only |
+| iOS | code and compile check only, and the iOS target does not build on main for reasons in the audio modules |
+| Windows | code and compile check only, no HDR display attached |
+| Android | code only, not compiled from this host |
 
 ## What is not covered
 

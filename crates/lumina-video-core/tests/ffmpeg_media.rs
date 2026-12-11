@@ -575,6 +575,39 @@ fn dolby_vision_configuration_is_read_from_the_container() {
 }
 
 #[test]
+fn hdr10_plus_sei_in_the_stream_reaches_the_frame_metadata() {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("hdr10plus");
+    let Some(path) = common::hdr10_plus_mkv(&dir) else {
+        eprintln!("no libx265, skipping");
+        return;
+    };
+    let mut d = open(&path);
+    assert!(d.colour().unwrap().dynamic.is_none());
+    let mut seen = 0;
+    while let Some(frame) = d.decode_next().unwrap() {
+        let _ = frame;
+        let dynamic = d.colour().unwrap().dynamic;
+        let h = dynamic.expect("every frame carries the SEI");
+        assert_eq!(h.application_version, 1);
+        assert_eq!(h.targeted_peak_nits, 1000.0);
+        assert!((h.average_maxrgb - 123.4).abs() < 0.01);
+        assert_eq!(h.percentiles.len(), 2);
+        assert_eq!(h.bezier_anchors.len(), 2);
+        seen += 1;
+    }
+    assert_eq!(seen, 10);
+    let plain = common::dolby_vision_mp4(&dir, 8, 1, false).unwrap();
+    let mut d = open(&plain);
+    d.decode_next().unwrap().unwrap();
+    assert!(d.colour().unwrap().dynamic.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn hdr10_stream_reports_colour_info_after_the_first_frame() {
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");

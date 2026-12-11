@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,7 +8,8 @@ use crate::audio::AudioSamples;
 use crate::audio_policy::{self, AudioCodec, Playability, SinkCaps, TrackDesc};
 use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
-    AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo, DecoderOptions, Demuxer,
+    ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo,
+    DecoderOptions, Demuxer,
     MediaError, MediaProviders, Packet, RawVideoDecoder, RawVideoSpec, Receive, StreamInfo,
     StreamKind, SubtitleDecode, VideoDecode,
 };
@@ -310,6 +312,7 @@ pub struct MediaVideoDecoder {
     discard_until: Option<Duration>,
     last_pts: Option<Duration>,
     last_side: crate::colour::FrameColour,
+    hdr10_plus_by_pts: BTreeMap<Duration, crate::colour::Hdr10Plus>,
     eof_sent: bool,
     eof: bool,
     hardware_disabled: bool,
@@ -326,6 +329,7 @@ pub struct MediaVideoDecoder {
 }
 
 const PACING_LEAD: Duration = Duration::from_millis(300);
+const MAX_PENDING_HDR10_PLUS: usize = 64;
 const PACING_SLICE: Duration = Duration::from_millis(10);
 const HARDWARE_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const H264_MAX_DPB_FRAMES: u32 = 16;
@@ -440,6 +444,7 @@ impl MediaVideoDecoder {
             discard_until: None,
             last_pts: None,
             last_side: Default::default(),
+            hdr10_plus_by_pts: BTreeMap::new(),
             eof_sent: false,
             eof: false,
             hardware_disabled,
@@ -715,6 +720,7 @@ impl MediaVideoDecoder {
         self.eof_sent = false;
         self.discard_until = Some(position);
         self.last_pts = None;
+        self.hdr10_plus_by_pts.clear();
         self.media.clear_cues();
         Ok(())
     }
@@ -784,6 +790,27 @@ impl MediaVideoDecoder {
         Ok(())
     }
 
+    fn note_hdr10_plus(&mut self, packet: &Packet) {
+        if self.video.codec != "hevc" {
+            return;
+        }
+        let Some(ticks) = packet.pts else {
+            return;
+        };
+        let Some(at) = ticks_to_duration(ticks, self.video.time_base) else {
+            return;
+        };
+        let length_size = crate::colour_parse::hevc_length_size(&self.video.extradata);
+        if let Some(h) =
+            crate::colour_parse::hdr10_plus_from_hevc_packet(packet.bytes(), length_size)
+        {
+            if self.hdr10_plus_by_pts.len() >= MAX_PENDING_HDR10_PLUS {
+                self.hdr10_plus_by_pts.pop_first();
+            }
+            self.hdr10_plus_by_pts.insert(at, h);
+        }
+    }
+
     fn decode_raw(&mut self) -> Result<Option<VideoFrame>, VideoError> {
         if self.eof {
             return Ok(None);
@@ -797,9 +824,10 @@ impl MediaVideoDecoder {
                 }
             };
             match received {
-                Receive::Item(frame) => {
+                Receive::Item(mut frame) => {
                     self.hardware_errors = 0;
                     self.hardware_silent_packets = 0;
+                    frame.side.hdr10_plus = self.hdr10_plus_by_pts.remove(&frame.pts);
                     let pts = frame.pts.saturating_sub(self.origin);
                     if let Some(target) = self.discard_until {
                         if pts < target || (pts <= target && self.last_pts.is_some()) {
@@ -824,6 +852,7 @@ impl MediaVideoDecoder {
                     }
                     match self.read_packet()? {
                         Some(p) if p.stream == self.video.index => {
+                            self.note_hdr10_plus(&p);
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
                             }

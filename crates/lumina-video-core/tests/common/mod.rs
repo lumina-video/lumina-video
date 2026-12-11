@@ -189,6 +189,146 @@ fn missing_fixture_encoder() -> Option<&'static str> {
     })
 }
 
+pub struct TestBits {
+    pub bytes: Vec<u8>,
+    used: u32,
+}
+
+impl TestBits {
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            used: 0,
+        }
+    }
+
+    pub fn put(&mut self, value: u32, n: u32) {
+        for i in (0..n).rev() {
+            if self.used == 0 {
+                self.bytes.push(0);
+            }
+            let bit = ((value >> i) & 1) as u8;
+            if let Some(last) = self.bytes.last_mut() {
+                *last |= bit << (7 - self.used);
+            }
+            self.used = (self.used + 1) % 8;
+        }
+    }
+}
+
+pub fn hdr10_plus_sei_nal() -> Vec<u8> {
+    let mut w = TestBits::new();
+    w.put(4, 8);
+    w.put(1, 8);
+    w.put(1, 2);
+    w.put(1000, 27);
+    w.put(0, 1);
+    w.put(5000, 17);
+    w.put(4000, 17);
+    w.put(3000, 17);
+    w.put(1234, 17);
+    w.put(2, 4);
+    w.put(50, 7);
+    w.put(900, 17);
+    w.put(99, 7);
+    w.put(8000, 17);
+    w.put(100, 10);
+    w.put(0, 1);
+    w.put(1, 1);
+    w.put(2048, 12);
+    w.put(1024, 12);
+    w.put(2, 4);
+    w.put(512, 10);
+    w.put(1023, 10);
+    let mut payload = vec![0xB5, 0x00, 0x3C, 0x00, 0x01];
+    payload.extend_from_slice(&w.bytes);
+    let mut body = vec![4u8, payload.len() as u8];
+    body.extend(payload);
+    body.push(0x80);
+    let mut nal = vec![39u8 << 1, 1];
+    let mut zeros = 0;
+    for b in body {
+        if zeros >= 2 && b <= 3 {
+            nal.push(3);
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        nal.push(b);
+    }
+    nal
+}
+
+fn annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for (k, s) in starts.iter().enumerate() {
+        let mut end = starts.get(k + 1).map(|n| n - 3).unwrap_or(data.len());
+        while end > *s && data[end - 1] == 0 {
+            end -= 1;
+        }
+        out.push(&data[*s..end]);
+    }
+    out
+}
+
+pub fn hdr10_plus_mkv(dir: &Path) -> Option<PathBuf> {
+    let raw = dir.join("plain.hevc");
+    let ok = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=s=128x64:r=10:d=1")
+        .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params"])
+        .arg("log-level=none:repeat-headers=1:bframes=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc")
+        .args(["-f", "hevc"])
+        .arg(&raw)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    let data = std::fs::read(&raw).ok()?;
+    let sei = hdr10_plus_sei_nal();
+    let mut out = Vec::new();
+    for nal in annex_b_nals(&data) {
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        if nal_type < 32 {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&sei);
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    let tagged = dir.join("hdr10plus.hevc");
+    std::fs::write(&tagged, out).ok()?;
+    let mkv = dir.join("hdr10plus.mkv");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-framerate",
+            "10",
+            "-i",
+        ])
+        .arg(&tagged)
+        .args(["-c", "copy"])
+        .arg(&mkv)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok.then_some(mkv)
+}
+
 pub fn bump_sizes_and_insert(data: &mut Vec<u8>, path: &[&[u8; 4]], extra: &[u8]) -> bool {
     let mut start = 0usize;
     let mut end = data.len();
@@ -234,7 +374,12 @@ pub fn bump_sizes_and_insert(data: &mut Vec<u8>, path: &[&[u8; 4]], extra: &[u8]
 }
 
 pub fn dolby_vision_mp4(dir: &Path, profile: u8, compat: u8, el: bool) -> Option<PathBuf> {
-    let plain = dir.join("plain.mp4");
+    let transfer = if compat == 4 {
+        "arib-std-b67"
+    } else {
+        "smpte2084"
+    };
+    let plain = dir.join(format!("plain{profile}_{compat}.mp4"));
     let ok = Command::new("ffmpeg")
         .args([
             "-hide_banner",
@@ -256,7 +401,7 @@ pub fn dolby_vision_mp4(dir: &Path, profile: u8, compat: u8, el: bool) -> Option
         ])
         .args([
             "-x265-params",
-            "log-level=none:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+            &format!("log-level=none:colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc"),
         ])
         .arg(&plain)
         .status()
@@ -280,7 +425,7 @@ pub fn dolby_vision_mp4(dir: &Path, profile: u8, compat: u8, el: bool) -> Option
     if !bump_sizes_and_insert(&mut data, &path, &dvcc) {
         return None;
     }
-    let out = dir.join(format!("dv{profile}.mp4"));
+    let out = dir.join(format!("dv{profile}_{compat}.mp4"));
     std::fs::write(&out, data).ok()?;
     Some(out)
 }

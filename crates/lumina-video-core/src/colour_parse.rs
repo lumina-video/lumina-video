@@ -390,6 +390,83 @@ pub fn infer_dolby_vision(
     }
 }
 
+const MAX_NALS_PER_PACKET: usize = 64;
+
+pub fn hevc_length_size(extradata: &[u8]) -> Option<usize> {
+    if extradata.len() >= 23 && extradata[0] == 1 {
+        Some((extradata[21] & 3) as usize + 1)
+    } else {
+        None
+    }
+}
+
+fn split_nal_units(data: &[u8], length_size: Option<usize>) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    match length_size {
+        Some(n) if (1..=4).contains(&n) => {
+            let mut at = 0usize;
+            while out.len() < MAX_NALS_PER_PACKET {
+                let Some(prefix) = data.get(at..at + n) else {
+                    break;
+                };
+                let len = prefix.iter().fold(0usize, |a, b| (a << 8) | *b as usize);
+                let start = at + n;
+                let Some(nal) = start.checked_add(len).and_then(|end| data.get(start..end)) else {
+                    break;
+                };
+                if nal.is_empty() {
+                    break;
+                }
+                out.push(nal);
+                at = start + len;
+            }
+        }
+        Some(_) => {}
+        None => {
+            let mut starts = Vec::new();
+            let mut i = 0usize;
+            while i + 3 <= data.len() && starts.len() <= MAX_NALS_PER_PACKET {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+                    starts.push(i + 3);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            for (k, s) in starts.iter().enumerate().take(MAX_NALS_PER_PACKET) {
+                let mut end = starts.get(k + 1).map(|n| n - 3).unwrap_or(data.len());
+                while end > *s && data.get(end - 1) == Some(&0) {
+                    end -= 1;
+                }
+                if let Some(nal) = data.get(*s..end) {
+                    if !nal.is_empty() {
+                        out.push(nal);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn hdr10_plus_from_hevc_packet(data: &[u8], length_size: Option<usize>) -> Option<Hdr10Plus> {
+    for nal in split_nal_units(data, length_size) {
+        let nal_type = (nal.first()? >> 1) & 0x3F;
+        if nal_type != 39 && nal_type != 40 {
+            continue;
+        }
+        let body = unescape(nal.get(2..)?);
+        for m in sei_messages(&body) {
+            if m.payload_type == 4 {
+                if let Ok(h) = parse_hdr10_plus_t35(m.payload) {
+                    return Some(h);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub struct StreamColourTags<'a> {
     pub primaries: u8,
     pub transfer: u8,
@@ -801,6 +878,116 @@ mod tests {
         assert_eq!(c.content_light.unwrap().max_cll, 1000);
         assert!(c.hdr10_plus.is_some());
         assert_eq!(c.alternative_transfer, Some(18));
+    }
+
+    fn sei_nal(nal_type: u8, payload_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![payload_type, payload.len() as u8];
+        body.extend_from_slice(payload);
+        body.push(0x80);
+        let mut escaped = Vec::new();
+        let mut zeros = 0;
+        for b in body {
+            if zeros >= 2 && b <= 3 {
+                escaped.push(3);
+                zeros = 0;
+            }
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            escaped.push(b);
+        }
+        let mut nal = vec![nal_type << 1, 1];
+        nal.extend(escaped);
+        nal
+    }
+
+    fn length_prefixed(nals: &[Vec<u8>], size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in nals {
+            out.extend_from_slice(&(n.len() as u32).to_be_bytes()[4 - size..]);
+            out.extend_from_slice(n);
+        }
+        out
+    }
+
+    fn annex_b(nals: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for n in nals {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(n);
+        }
+        out
+    }
+
+    #[test]
+    fn hdr10_plus_is_found_in_hevc_packets_in_both_framings() {
+        let slice = vec![1 << 1, 1, 0xAF, 0x00, 0x00, 0x01, 0x10];
+        for nal_type in [39u8, 40] {
+            let sei = sei_nal(nal_type, 4, &hdr10_plus_payload());
+            let nals = vec![sei, slice.clone()];
+            for size in [1usize, 2, 4] {
+                let h = hdr10_plus_from_hevc_packet(&length_prefixed(&nals, size), Some(size))
+                    .unwrap_or_else(|| panic!("type {nal_type} size {size}"));
+                assert_eq!(h.targeted_peak_nits, 1000.0);
+                assert_eq!(h.percentiles.len(), 2);
+            }
+            let h = hdr10_plus_from_hevc_packet(&annex_b(&nals), None).expect("annex b");
+            assert_eq!(h.bezier_anchors.len(), 2);
+        }
+    }
+
+    #[test]
+    fn hdr10_plus_decision_table_for_packets() {
+        let slice = vec![1 << 1, 1, 0xAF];
+        let other_sei = sei_nal(39, 137, &mastering_bytes());
+        let wrong_t35 = sei_nal(39, 4, &[0xB5, 0x00, 0x31, 0x00, 0x47, 0x41, 0x39, 0x34]);
+        for nals in [
+            vec![slice.clone()],
+            vec![other_sei],
+            vec![wrong_t35],
+            vec![],
+        ] {
+            assert!(hdr10_plus_from_hevc_packet(&length_prefixed(&nals, 4), Some(4)).is_none());
+            assert!(hdr10_plus_from_hevc_packet(&annex_b(&nals), None).is_none());
+        }
+        let good = length_prefixed(&[sei_nal(39, 4, &hdr10_plus_payload())], 4);
+        assert!(hdr10_plus_from_hevc_packet(&good, Some(0)).is_none());
+        assert!(hdr10_plus_from_hevc_packet(&good, Some(5)).is_none());
+        assert!(hdr10_plus_from_hevc_packet(&good, None).is_none());
+        assert!(hdr10_plus_from_hevc_packet(&good[..good.len() - 3], Some(4)).is_none());
+    }
+
+    #[test]
+    fn hevc_length_size_reads_the_hvcc_record() {
+        let mut record = vec![0u8; 23];
+        record[0] = 1;
+        record[21] = 0xFF;
+        assert_eq!(hevc_length_size(&record), Some(4));
+        record[21] = 0xFC;
+        assert_eq!(hevc_length_size(&record), Some(1));
+        assert_eq!(hevc_length_size(&[0, 0, 0, 1, 0x40]), None);
+        assert_eq!(hevc_length_size(&[]), None);
+    }
+
+    #[test]
+    fn packet_scanner_survives_hostile_lengths_and_random_bytes() {
+        let mut rng = Lcg(0xABCD_2437);
+        for round in 0..5_000u32 {
+            let len = (rng.next() % 300) as usize;
+            let mut data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            if round % 3 == 0 && data.len() > 8 {
+                data[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+            }
+            if round % 5 == 0 && data.len() > 8 {
+                data[0..4].copy_from_slice(&[0, 0, 0, 1]);
+                data[4] = 39 << 1;
+            }
+            for size in [None, Some(1), Some(2), Some(3), Some(4)] {
+                let _ = hdr10_plus_from_hevc_packet(&data, size);
+            }
+        }
+        let many: Vec<u8> = std::iter::repeat_n([0u8, 0, 1, 0x4E, 1, 0x80], 10_000)
+            .flatten()
+            .collect();
+        assert!(hdr10_plus_from_hevc_packet(&many, None).is_none());
     }
 
     #[test]

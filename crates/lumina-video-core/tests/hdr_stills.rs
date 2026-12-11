@@ -5,6 +5,8 @@ use lumina_video_core::gpu_video::{ColorParams, VideoRenderer};
 use lumina_video_core::tonemap::{pq_inverse_eotf, ToneParams};
 use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
+mod common;
+
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -115,16 +117,25 @@ fn render_to(
     target_format: wgpu::TextureFormat,
     bytes_per_pixel: u32,
 ) -> Vec<u8> {
+    let params = ColorParams {
+        bt2020: true,
+        tone,
+        ..ColorParams::default()
+    };
+    render_with(device, queue, frame, params, target_format, bytes_per_pixel)
+}
+
+fn render_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &CpuFrame,
+    params: ColorParams,
+    target_format: wgpu::TextureFormat,
+    bytes_per_pixel: u32,
+) -> Vec<u8> {
     let (w, h) = (frame.width, frame.height);
     let renderer = VideoRenderer::new(device, target_format).expect("renderer");
-    renderer.set_color_params(
-        queue,
-        ColorParams {
-            bt2020: true,
-            tone,
-            ..ColorParams::default()
-        },
-    );
+    renderer.set_color_params(queue, params);
     let tex = renderer
         .import_frame(device, queue, &DecodedFrame::Cpu(frame.clone()), None)
         .expect("import");
@@ -269,6 +280,173 @@ fn pq_to_scrgb_float_target_matches_the_cpu_reference_at_known_nits() {
             );
         }
     }
+}
+
+fn code10(plane: &Plane, index: usize) -> u16 {
+    let at = index * 2;
+    u16::from_le_bytes([plane.data[at], plane.data[at + 1]])
+}
+
+fn flat_chroma_pixels(frame: &CpuFrame) -> Vec<(u32, u32, [u16; 3])> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut out = Vec::new();
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            let (cx, cy) = (x / 2, y / 2);
+            if cx == 0 || cy == 0 || cx + 1 >= cw || cy + 1 >= ch {
+                continue;
+            }
+            let u0 = code10(&frame.planes[1], cy * cw + cx);
+            let v0 = code10(&frame.planes[2], cy * cw + cx);
+            let mut flat = true;
+            for dy in [-1i32, 0, 1] {
+                for dx in [-1i32, 0, 1] {
+                    let i = ((cy as i32 + dy) as usize) * cw + (cx as i32 + dx) as usize;
+                    flat &= code10(&frame.planes[1], i) == u0 && code10(&frame.planes[2], i) == v0;
+                }
+            }
+            if flat {
+                out.push((
+                    x as u32,
+                    y as u32,
+                    [code10(&frame.planes[0], y * w + x), u0, v0],
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn reference_rgb(yuv: [u16; 3], tone: &ToneParams) -> [f32; 3] {
+    let y = (yuv[0] as f32 - 64.0) / 876.0;
+    let cb = (yuv[1] as f32 - 512.0) / 896.0;
+    let cr = (yuv[2] as f32 - 512.0) / 896.0;
+    let rgb = [
+        (y + 1.4746 * cr).clamp(0.0, 1.0),
+        (y - 0.16455 * cb - 0.57135 * cr).clamp(0.0, 1.0),
+        (y + 1.8814 * cb).clamp(0.0, 1.0),
+    ];
+    lumina_video_core::tonemap::convert(rgb, tone)
+}
+
+fn first_cpu_frame(path: &std::path::Path) -> (CpuFrame, lumina_video_core::colour::ColourInfo) {
+    use lumina_video_core::media_backend::default_providers;
+    use lumina_video_core::media_decoder::MediaVideoDecoder;
+    use lumina_video_core::video::VideoDecoderBackend;
+    let mut d = MediaVideoDecoder::open(
+        path.to_str().unwrap(),
+        std::sync::Arc::new(default_providers().unwrap()),
+    )
+    .unwrap();
+    let frame = d.decode_next().unwrap().unwrap();
+    let DecodedFrame::Cpu(cpu) = frame.frame else {
+        panic!("expected a cpu frame");
+    };
+    (cpu, d.colour().unwrap())
+}
+
+#[test]
+fn dolby_vision_profile_8_4_hlg_renders_like_the_cpu_reference_on_sdr_and_hdr_targets() {
+    use lumina_video_core::colour::{DisplayCaps, DolbyVisionProfile, Transfer as T};
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter with 16 bit textures, skipping");
+        return;
+    };
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("dv84");
+    let Some(path) = common::dolby_vision_mp4(&dir, 8, 4, false) else {
+        eprintln!("no libx265, skipping");
+        return;
+    };
+    let (frame, colour) = first_cpu_frame(&path);
+    assert_eq!(frame.format, PixelFormat::Yuv420p10);
+    assert_eq!(colour.transfer, T::Hlg);
+    let dv = colour.dolby_vision.expect("profile 8.4");
+    assert_eq!(dv.profile, DolbyVisionProfile::P8);
+    assert_eq!(dv.bl_compatibility_id, 4);
+    let pixels = flat_chroma_pixels(&frame);
+    assert!(pixels.len() > 500, "only {} flat pixels", pixels.len());
+    let mut distinct = std::collections::BTreeSet::new();
+
+    let sdr = ColorParams::from_colour(&colour, &DisplayCaps::sdr()).expect("sdr plan");
+    let tone = sdr.tone.expect("tone");
+    assert!(tone.tone_map && tone.gamut && tone.source == T::Hlg);
+    let data = render_with(&device, &queue, &frame, sdr, TARGET, 4);
+    let mut worst = 0;
+    for (x, y, yuv) in &pixels {
+        let want = reference_rgb(*yuv, &tone).map(|v| (v.clamp(0.0, 1.0) * 255.0).round());
+        let got = px(&data, frame.width, *x, *y);
+        distinct.insert(got);
+        for i in 0..3 {
+            let d = (got[i] as i32 - want[i] as i32).abs();
+            worst = worst.max(d);
+            assert!(
+                d <= 3,
+                "sdr at {x},{y} yuv {yuv:?} ch {i}: gpu {} cpu {}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+    assert!(
+        distinct.len() > 6,
+        "flat render: {} colours",
+        distinct.len()
+    );
+    eprintln!("hlg to sdr worst difference: {worst} codes");
+    if let Ok(dir) = std::env::var("LUMINA_STILLS_DIR") {
+        let mut ppm = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+        ppm.extend(data.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
+        std::fs::write(std::path::Path::new(&dir).join("hlg_to_sdr.ppm"), ppm).expect("still");
+    }
+
+    let hlg_caps = DisplayCaps::hlg(1000.0);
+    let hlg = ColorParams::from_colour(&colour, &hlg_caps).expect("hlg plan");
+    let tone = hlg.tone.expect("tone");
+    assert!(!tone.tone_map);
+    let data = render_with(&device, &queue, &frame, hlg, TARGET, 4);
+    for (x, y, yuv) in &pixels {
+        let want = reference_rgb(*yuv, &tone).map(|v| (v.clamp(0.0, 1.0) * 255.0).round());
+        let got = px(&data, frame.width, *x, *y);
+        for i in 0..3 {
+            assert!(
+                (got[i] as i32 - want[i] as i32).abs() <= 3,
+                "hlg passthrough at {x},{y}"
+            );
+        }
+    }
+
+    let pq = ColorParams::from_colour(&colour, &DisplayCaps::hdr10(1000.0)).expect("pq plan");
+    let tone = pq.tone.expect("tone");
+    assert!(tone.tone_map && tone.output == OutputEncoding::Pq);
+    let data = render_with(
+        &device,
+        &queue,
+        &frame,
+        pq,
+        wgpu::TextureFormat::Rgba16Float,
+        8,
+    );
+    let mut brightest = 0.0f32;
+    for (x, y, yuv) in &pixels {
+        let want = reference_rgb(*yuv, &tone);
+        let at = ((y * frame.width + x) * 8) as usize;
+        for (i, w) in want.iter().enumerate() {
+            let got = f16_to_f32(u16::from_le_bytes([data[at + i * 2], data[at + i * 2 + 1]]));
+            brightest = brightest.max(got);
+            assert!(
+                (got - w).abs() <= 0.01,
+                "hlg to pq at {x},{y} ch {i}: gpu {got} cpu {w}"
+            );
+        }
+    }
+    assert!(brightest > 0.3, "pq output never rose above {brightest}");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 fn sdr_tone() -> ToneParams {
