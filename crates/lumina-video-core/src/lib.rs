@@ -33,6 +33,7 @@ pub mod media_backend;
 pub mod media_decoder;
 pub mod media_info;
 pub mod subtitles;
+pub mod tonemap;
 pub mod video;
 
 /// Internal bridge API — public only for cross-crate re-export by lumina-video.
