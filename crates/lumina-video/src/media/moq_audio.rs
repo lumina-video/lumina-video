@@ -327,6 +327,22 @@ const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 100;
 /// this, insert silence to keep the ring buffer timeline correct.
 const GAP_THRESHOLD_US: u64 = 32_000; // 32ms
 
+const MAX_GAP_SILENCE_US: u64 = 30_000_000;
+
+fn gap_silence_samples(
+    expected_next_us: u64,
+    actual_us: u64,
+    sample_rate: u32,
+    ch: usize,
+) -> usize {
+    if actual_us <= expected_next_us + GAP_THRESHOLD_US {
+        return 0;
+    }
+    let gap_us = (actual_us - expected_next_us).min(MAX_GAP_SILENCE_US);
+    let frames = gap_us * sample_rate as u64 / 1_000_000;
+    frames as usize * ch
+}
+
 /// Audio thread main loop: receives AAC frames, decodes via symphonia, writes to ring buffer.
 ///
 /// Uses a lock-free ring buffer read by the cpal audio callback,
@@ -455,27 +471,26 @@ fn moq_audio_thread_main(
                             + (samples.data.len() as u64 * 1_000_000)
                                 / (sample_rate as u64 * ch as u64);
                         let actual = frame.timestamp_us;
-                        if actual > expected_next + GAP_THRESHOLD_US {
-                            let gap_us = actual - expected_next;
-                            let silence_samples =
-                                (gap_us as usize * sample_rate as usize * ch) / 1_000_000;
-                            // Cap at 1s, and also at available buffer space to prevent
-                            // silence from overflowing and overwriting valid audio.
-                            let available =
-                                producer.capacity().saturating_sub(producer.fill_level());
-                            let capped = silence_samples
-                                .min(sample_rate as usize * ch)
-                                .min(available);
-                            if capped > 0 {
-                                let silence = vec![0.0f32; capped];
-                                producer.write(&silence);
+                        let silence_samples =
+                            gap_silence_samples(expected_next, actual, sample_rate, ch);
+                        if silence_samples > 0 {
+                            let mut remaining = silence_samples;
+                            let chunk = vec![0.0f32; (sample_rate as usize * ch / 10).max(ch)];
+                            while remaining > 0 && !stop_flag.load(Ordering::Relaxed) {
+                                let available =
+                                    producer.capacity().saturating_sub(producer.fill_level());
+                                let n = remaining.min(chunk.len()).min(available);
+                                if n == 0 {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                    continue;
+                                }
+                                producer.write(&chunk[..n]);
+                                remaining -= n;
                             }
                             tracing::debug!(
-                                "MoQ audio: inserted {}ms silence ({}/{} samples, avail={}) for PTS gap",
-                                gap_us / 1000,
-                                capped,
+                                "MoQ audio: inserted {}ms silence ({} samples) for PTS gap",
+                                (actual - expected_next) / 1000,
                                 silence_samples,
-                                available,
                             );
                         }
                     }
@@ -605,6 +620,17 @@ pub(crate) fn audio_codec_from_config(cfg: &hang::catalog::AudioConfig) -> MoqAu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_silence_covers_multi_second_gap_without_one_second_cap() {
+        let samples = gap_silence_samples(1_000_000, 10_000_000, 48000, 2);
+        assert_eq!(samples, 9 * 48000 * 2);
+    }
+
+    #[test]
+    fn gap_silence_ignores_small_gap() {
+        assert_eq!(gap_silence_samples(1_000_000, 1_020_000, 48000, 2), 0);
+    }
 
     #[test]
     fn test_live_edge_sender_non_blocking() {
