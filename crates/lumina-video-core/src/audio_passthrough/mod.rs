@@ -3,6 +3,17 @@ mod bitstream;
 mod eld;
 pub mod framing;
 mod iec61937;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod thread;
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use thread::{PassthroughExit, PassthroughOutput, PassthroughThread};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use bitstream::{

@@ -145,6 +145,24 @@ pub trait PassthroughSink: Send {
     fn close(&mut self);
 }
 
+impl PassthroughSink for Box<dyn PassthroughSink> {
+    fn open(&mut self, carrier: Carrier) -> Result<(), SinkError> {
+        (**self).open(carrier)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SinkError> {
+        (**self).write(bytes)
+    }
+
+    fn delay(&self) -> Option<Duration> {
+        (**self).delay()
+    }
+
+    fn close(&mut self) {
+        (**self).close()
+    }
+}
+
 #[derive(Debug)]
 pub enum PassthroughError {
     Media(MediaError),
@@ -301,6 +319,18 @@ impl<S: PassthroughSink> PassthroughPlayer<S> {
         self.sink.write(&self.out)?;
         self.lead_bytes += self.out.len() as u64;
         self.data_bytes += self.out.len() as u64;
+        Ok(())
+    }
+
+    pub fn idle(&mut self, gap: Duration) -> Result<(), PassthroughError> {
+        if self.sink.delay().is_some_and(|d| d >= gap * 2) {
+            std::thread::sleep(gap / 2);
+            return Ok(());
+        }
+        self.write_pause(gap)?;
+        if self.sink.delay().is_none() {
+            std::thread::sleep(gap);
+        }
         Ok(())
     }
 

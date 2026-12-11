@@ -79,7 +79,7 @@ fn a_surround_output_plays_six_channels_through_alsa() {
         "only {} bytes reached ALSA",
         bytes.len()
     );
-    let as_f32 = bytes.len() % 24 == 0 && {
+    let as_f32 = bytes.len().is_multiple_of(24) && {
         let v: Vec<f32> = bytes
             .as_chunks::<4>()
             .0

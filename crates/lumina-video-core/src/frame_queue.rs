@@ -827,6 +827,16 @@ impl AudioThread {
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
     ) -> Option<Self> {
+        Self::with_passthrough(url, video_start_time, media, caps, None)
+    }
+
+    pub fn with_passthrough(
+        url: &str,
+        video_start_time: Option<Duration>,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+    ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_handle = crate::audio::AudioHandle::new();
@@ -840,7 +850,39 @@ impl AudioThread {
         let url_owned = url.to_string();
 
         let handle = thread::spawn(move || {
-            audio_thread_main(url_owned, handle_clone, command_rx, stop, media, caps);
+            let resume = match passthrough {
+                Some(output) => match run_passthrough(
+                    &url_owned,
+                    &handle_clone,
+                    &command_rx,
+                    &stop,
+                    &caps,
+                    output,
+                ) {
+                    crate::audio_passthrough::PassthroughExit::Stop => return,
+                    crate::audio_passthrough::PassthroughExit::Pcm {
+                        track,
+                        position,
+                        speed,
+                        playing,
+                    } => Some(PcmResume {
+                        track,
+                        position,
+                        speed,
+                        playing,
+                    }),
+                },
+                None => None,
+            };
+            audio_thread_main(
+                url_owned,
+                handle_clone,
+                command_rx,
+                stop,
+                media,
+                caps,
+                resume,
+            );
         });
 
         Some(Self {
@@ -1157,6 +1199,48 @@ fn reseed_audio_clock(
     feature = "ffmpeg",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
+struct PcmResume {
+    track: Option<u32>,
+    position: Duration,
+    speed: f32,
+    playing: bool,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn run_passthrough(
+    url: &str,
+    handle: &crate::audio::AudioHandle,
+    commands: &crossbeam_channel::Receiver<DecodeCommand>,
+    stop: &Arc<AtomicBool>,
+    caps: &crate::audio_passthrough::AudioOutputCaps,
+    output: crate::audio_passthrough::PassthroughOutput,
+) -> crate::audio_passthrough::PassthroughExit {
+    let Some(providers) = crate::media_backend::default_providers() else {
+        return crate::audio_passthrough::PassthroughExit::Pcm {
+            track: None,
+            position: Duration::ZERO,
+            speed: 1.0,
+            playing: false,
+        };
+    };
+    crate::audio_passthrough::PassthroughThread {
+        url,
+        providers: &providers,
+        caps,
+        handle,
+        commands,
+        stop,
+    }
+    .run(output)
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,
@@ -1164,6 +1248,7 @@ fn audio_thread_main(
     stop_flag: Arc<AtomicBool>,
     media: Option<crate::media_info::MediaInfoHandle>,
     caps: crate::audio_passthrough::AudioOutputCaps,
+    resume: Option<PcmResume>,
 ) {
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
@@ -1220,6 +1305,36 @@ fn audio_thread_main(
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
     let mut state = AudioWorkerState::new();
+    if let Some(resume) = resume {
+        let context = AudioCommandContext {
+            base_rate: device_sample_rate,
+            media: &media,
+            player_channels,
+        };
+        let mut replay = Vec::new();
+        if let Some(track) = resume.track {
+            replay.push(DecodeCommand::SelectAudio(track));
+        }
+        replay.push(DecodeCommand::Seek(resume.position));
+        if (resume.speed - 1.0).abs() > f32::EPSILON {
+            replay.push(DecodeCommand::SetSpeed(resume.speed));
+        }
+        if resume.playing {
+            replay.push(DecodeCommand::Play);
+        }
+        for cmd in replay {
+            let result = process_audio_command(
+                cmd,
+                &mut player,
+                &mut decoder,
+                &producer,
+                &mut state,
+                &handle,
+                &context,
+            );
+            state.apply(result);
+        }
+    }
 
     loop {
         if stop_flag.load(Ordering::Acquire) {

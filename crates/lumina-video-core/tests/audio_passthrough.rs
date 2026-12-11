@@ -380,6 +380,74 @@ fn a_track_change_to_a_codec_the_sink_refuses_closes_it_for_pcm() {
     assert!(!player.sink().open);
 }
 
+#[derive(Clone, Default)]
+struct SharedSink(std::sync::Arc<std::sync::Mutex<FakeSink>>);
+
+impl PassthroughSink for SharedSink {
+    fn open(&mut self, carrier: Carrier) -> Result<(), SinkError> {
+        self.0.lock().unwrap().open(carrier)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), SinkError> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn close(&mut self) {
+        self.0.lock().unwrap().close()
+    }
+}
+
+#[test]
+fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
+    use lumina_video_core::audio_passthrough::PassthroughOutput;
+    use lumina_video_core::frame_queue::AudioThread;
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-thread");
+    let file = single(&dir, "ac3", "mkv");
+    let sink = SharedSink::default();
+    let thread = AudioThread::with_passthrough(
+        file.to_str().unwrap(),
+        None,
+        None,
+        receiver(),
+        Some(PassthroughOutput {
+            sink: Box::new(sink.clone()),
+            lip_sync_offset: Duration::ZERO,
+        }),
+    )
+    .unwrap();
+    let handle = thread.handle();
+    let wait = |what: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !what() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(&|| !handle.volume_applies());
+    assert!(!handle.volume_applies(), "passthrough did not start");
+    wait(&|| !sink.0.lock().unwrap().bytes.is_empty());
+    let idle = sink.0.lock().unwrap().bytes.clone();
+    assert!(!idle.is_empty() && idle.chunks(12).all(is_pause_burst));
+    assert_eq!(handle.position(), Duration::ZERO);
+
+    handle.enable_playback_epoch();
+    thread.play();
+    wait(&|| handle.position() >= Duration::from_millis(300));
+    let at = handle.position();
+    assert!(at >= Duration::from_millis(300), "{at:?}");
+    assert!(at <= Duration::from_millis(1_100), "{at:?}");
+    let bytes = sink.0.lock().unwrap().bytes.clone();
+    let data_bursts = bytes
+        .chunks(1536 * 4)
+        .filter(|b| b.get(4..6) == Some(&[0x01, 0x00][..]))
+        .count();
+    assert!(data_bursts > 5, "{data_bursts} AC-3 bursts");
+    drop(thread);
+    assert!(!sink.0.lock().unwrap().open);
+}
+
 fn levels_file(dir: &Path, layout: &str, channels: usize) -> PathBuf {
     let out = dir.join(format!("levels-{channels}.mkv"));
     let exprs: Vec<String> = (0..channels)

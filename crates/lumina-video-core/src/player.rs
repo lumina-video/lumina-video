@@ -127,6 +127,11 @@ pub struct CorePlayer {
     ))]
     audio_thread: Option<AudioThread>,
     audio_output: crate::audio_passthrough::AudioOutputCaps,
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
     /// Whether the player has completed initialization
     initialized: bool,
     /// The URL being played
@@ -169,6 +174,11 @@ impl CorePlayer {
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            passthrough: None,
             initialized: false,
             url: url.into(),
             init_thread: None,
@@ -216,6 +226,11 @@ impl CorePlayer {
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(target_os = "linux", target_os = "macos", target_os = "windows")
+            ))]
+            passthrough: None,
             initialized: true,
             url: url.into(),
             init_thread: None,
@@ -230,6 +245,19 @@ impl CorePlayer {
 
     pub fn set_audio_output(&mut self, caps: crate::audio_passthrough::AudioOutputCaps) {
         self.audio_output = caps;
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn set_passthrough_output(
+        &mut self,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        output: crate::audio_passthrough::PassthroughOutput,
+    ) {
+        self.audio_output = caps;
+        self.passthrough = Some(output);
     }
 
     pub fn audio_output(&self) -> &crate::audio_passthrough::AudioOutputCaps {
@@ -444,11 +472,12 @@ impl CorePlayer {
                     any(target_os = "linux", target_os = "macos", target_os = "windows")
                 ))]
                 if !uses_native_audio {
-                    if let Some(audio_thread) = AudioThread::with_output(
+                    if let Some(audio_thread) = AudioThread::with_passthrough(
                         &self.url,
                         metadata.start_time,
                         self.media_info.clone(),
                         self.audio_output.clone(),
+                        self.passthrough.take(),
                     ) {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();
