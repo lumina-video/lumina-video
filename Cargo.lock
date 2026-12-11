@@ -2955,6 +2955,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumina-video-passthrough-alsa"
+version = "0.2.2"
+dependencies = [
+ "alsa",
+ "lumina-video-core",
+]
+
+[[package]]
 name = "lumina-video-web-demo"
 version = "0.2.2"
 dependencies = [

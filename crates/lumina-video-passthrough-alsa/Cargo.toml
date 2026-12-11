@@ -1,0 +1,25 @@
+[package]
+name = "lumina-video-passthrough-alsa"
+version = { workspace = true }
+edition = "2021"
+description = "ALSA IEC 958 and HDMI sink for lumina-video audio passthrough"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lumina-video/lumina-video"
+publish = false
+
+[features]
+default = []
+eld = []
+
+[dependencies]
+lumina-video-core = { path = "../lumina-video-core", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9.1"
+
+[dev-dependencies]
+lumina-video-core = { path = "../lumina-video-core" }
+
+[[example]]
+name = "passthrough_play"
+required-features = ["eld"]

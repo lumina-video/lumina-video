@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod bitstream;
+mod eld;
 pub mod framing;
 mod iec61937;
 
@@ -8,6 +9,7 @@ pub use bitstream::{
     source_of, BitstreamReader, CompressedFrame, PassthroughError, PassthroughPlayer,
     PassthroughSink, Pump, SinkError, CODEC_CHANGE_PAUSE, SEEK_PAUSE,
 };
+pub use eld::Eld;
 pub use framing::FramingError;
 pub use iec61937::{Iec61937Packer, PackError};
 

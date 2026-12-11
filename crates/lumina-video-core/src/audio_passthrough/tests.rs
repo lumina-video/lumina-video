@@ -514,3 +514,113 @@ fn codec_names_map_to_bitstream_codecs() {
     );
     assert_eq!(BitstreamCodec::from_codec_name("aac", None), None);
 }
+
+const MONITOR_ELD: &str = "monitor_present\t\t1
+eld_valid\t\t1
+codec_pin_nid\t\t0x4
+monitor_name\t\tDP MONITOR
+connection_type\t\tDisplayPort
+speakers\t\t[0x1] FL/FR
+sad_count\t\t1
+sad0_coding_type\t[0x1] LPCM
+sad0_channels\t\t2
+sad0_rates\t\t[0xe0] 32000 44100 48000
+sad0_bits\t\t[0xe0000] 16 20 24
+";
+
+const RECEIVER_ELD: &str = "monitor_present\t\t1
+eld_valid\t\t1
+monitor_name\t\tAV RECEIVER
+connection_type\t\tHDMI
+sad_count\t\t5
+sad0_coding_type\t[0x1] LPCM
+sad0_channels\t\t8
+sad0_rates\t\t[0x1ee0] 32000 44100 48000 88200 96000 176400 192000
+sad0_bits\t\t[0xe0000] 16 20 24
+sad1_coding_type\t[0x2] AC-3
+sad1_channels\t\t6
+sad1_rates\t\t[0xe0] 32000 44100 48000
+sad1_max_bitrate\t640000
+sad2_coding_type\t[0x7] DTS
+sad2_channels\t\t6
+sad2_rates\t\t[0xc0] 44100 48000
+sad3_coding_type\t[0xa] E-AC-3/DD+ (Dolby Digital Plus)
+sad3_channels\t\t8
+sad3_rates\t\t[0xc0] 44100 48000
+sad4_coding_type\t[0xc] MLP (Dolby TrueHD)
+sad4_channels\t\t8
+sad4_rates\t\t[0x1080] 48000 192000
+";
+
+#[test]
+fn a_stereo_monitor_eld_from_proc_gives_stereo_pcm_only() {
+    let eld = Eld::parse_proc_text(MONITOR_ELD);
+    assert!(eld.connected);
+    assert_eq!(eld.monitor_name, "DP MONITOR");
+    assert_eq!(eld.sads, vec![(1 << 3) | 1, 0x07, 0]);
+    let caps = eld.caps().unwrap();
+    assert_eq!(caps.pcm_layouts, vec![ChannelLayout::Stereo]);
+    assert_eq!(caps.pcm_rates, vec![32_000, 44_100, 48_000]);
+    assert!(caps.passthrough.is_empty());
+    let source = AudioSource {
+        codec: Some(BitstreamCodec::Eac3),
+        channels: 6,
+        sample_rate: 48_000,
+    };
+    assert_eq!(
+        plan_audio(&source, &caps),
+        AudioPlan::Pcm {
+            layout: ChannelLayout::Stereo,
+            sample_rate: 48_000
+        }
+    );
+}
+
+#[test]
+fn a_receiver_eld_from_proc_lists_every_bitstream() {
+    let caps = Eld::parse_proc_text(RECEIVER_ELD).caps().unwrap();
+    assert_eq!(caps.pcm_layouts.last(), Some(&ChannelLayout::Surround71));
+    assert_eq!(caps.max_carrier_rate, 192_000);
+    assert!(caps.hbr);
+    assert_eq!(
+        caps.passthrough,
+        vec![
+            BitstreamCodec::Ac3,
+            BitstreamCodec::Dts,
+            BitstreamCodec::Eac3,
+            BitstreamCodec::TrueHd
+        ]
+    );
+}
+
+#[test]
+fn an_unplugged_port_has_no_caps() {
+    let eld = Eld::parse_proc_text("monitor_present\t\t0\neld_valid\t\t0\n");
+    assert!(!eld.connected);
+    assert_eq!(eld.caps(), None);
+}
+
+#[test]
+fn a_binary_eld_gives_its_name_and_descriptors() {
+    let name = b"AVR";
+    let sads = [sad(1, 8, 0x7f), sad(10, 8, 0x06)].concat();
+    let mut baseline = vec![0u8; 16];
+    baseline[0] = name.len() as u8;
+    baseline[1] = ((sads.len() / 3) as u8) << 4;
+    baseline.extend_from_slice(name);
+    baseline.extend_from_slice(&sads);
+    while baseline.len() % 4 != 0 {
+        baseline.push(0);
+    }
+    let mut eld = vec![2 << 3, 0, (baseline.len() / 4) as u8, 0];
+    eld.extend_from_slice(&baseline);
+    let parsed = Eld::parse_binary(&eld).unwrap();
+    assert_eq!(parsed.monitor_name, "AVR");
+    assert_eq!(parsed.sads, sads);
+    assert_eq!(
+        parsed.caps().unwrap().passthrough,
+        vec![BitstreamCodec::Eac3]
+    );
+    assert_eq!(Eld::parse_binary(&eld[..10]), None);
+    assert_eq!(Eld::parse_binary(&[0u8; 20]), None);
+}
