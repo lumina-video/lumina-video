@@ -62,7 +62,8 @@ jobs:
             echo "LD_LIBRARY_PATH=$PWD/ffmpeg-lgpl/lib"
           } >> "$GITHUB_ENV"
       - run: bash scripts/check-ffmpeg-license.sh "$PWD/ffmpeg-lgpl"
-      - run: cargo clippy --package lumina-video-core --package lumina-video --package lumina-video-demo --all-targets -- -D warnings
+      - run: cargo clippy --package lumina-video-core --package lumina-video --package lumina-video-demo --package lumina-video-passthrough --all-targets --all-features -- -D warnings
+      - run: cargo clippy --package lumina-video-core --no-default-features -- -D warnings
 
   test-linux:
     name: Test (Linux)
@@ -104,6 +105,8 @@ jobs:
           cargo test --package lumina-video-core -- --test-threads=1
       - name: Run lumina-video tests
         run: cargo test --package lumina-video --package lumina-video-demo --verbose
+      - name: Run the passthrough sink tests on the ALSA null and file devices
+        run: cargo test --package lumina-video-passthrough --all-features
 
   ffmpeg-macos:
     name: LGPL FFmpeg (macOS)
@@ -216,10 +219,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --package lumina-video-core --features windows-native-video --test hls_adaptive -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($suite in 'hls_download','hls_offset','hls_audio_requests','split_av_hls','stall','windows_media_info','no_gstreamer','fixtures_required') {
+          foreach ($suite in 'hls_download','hls_offset','hls_audio_requests','split_av_hls','stall','windows_media_info','no_gstreamer','fixtures_required','audio_passthrough') {
             cargo test --package lumina-video-core --features windows-native-video --test $suite -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+          cargo test --package lumina-video-passthrough --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   check-android:
     name: Check (Android)
