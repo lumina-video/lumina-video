@@ -578,6 +578,102 @@ fn stream_codec_id(stream: &StreamInfo) -> Result<ffmpeg::codec::Id, String> {
     Ok(params.id())
 }
 
+pub fn stream_colour(stream: &StreamInfo) -> Option<crate::colour::ColourInfo> {
+    if stream.kind != StreamKind::Video {
+        return None;
+    }
+    let params = parameters_of(stream).ok()?;
+    // SAFETY: params owns a valid AVCodecParameters for the duration of this call; the side
+    // data array and every entry it points at are owned by it and only read here.
+    unsafe {
+        let p = params.as_ptr();
+        let mut mastering: Option<&[u8]> = None;
+        let mut light: Option<&[u8]> = None;
+        let mut dovi: Option<&[u8]> = None;
+        let count = (*p).nb_coded_side_data.max(0) as usize;
+        if !(*p).coded_side_data.is_null() {
+            let entries = std::slice::from_raw_parts((*p).coded_side_data, count);
+            for e in entries {
+                if e.data.is_null() || e.size == 0 || e.size > 4096 {
+                    continue;
+                }
+                let bytes = std::slice::from_raw_parts(e.data, e.size);
+                match e.type_ {
+                    ffi::AVPacketSideDataType::AV_PKT_DATA_MASTERING_DISPLAY_METADATA => {
+                        mastering = Some(bytes)
+                    }
+                    ffi::AVPacketSideDataType::AV_PKT_DATA_CONTENT_LIGHT_LEVEL => {
+                        light = Some(bytes)
+                    }
+                    ffi::AVPacketSideDataType::AV_PKT_DATA_DOVI_CONF => dovi = Some(bytes),
+                    _ => {}
+                }
+            }
+        }
+        let range = match (*p).color_range {
+            ffi::AVColorRange::AVCOL_RANGE_MPEG => 1,
+            ffi::AVColorRange::AVCOL_RANGE_JPEG => 2,
+            _ => 0,
+        };
+        Some(crate::colour_parse::colour_from_stream(
+            &crate::colour_parse::StreamColourTags {
+                primaries: (*p).color_primaries as u8,
+                transfer: (*p).color_trc as u8,
+                matrix: (*p).color_space as u8,
+                range,
+                bit_depth: stream.bit_depth.unwrap_or(8),
+                width: stream.width,
+                mastering,
+                content_light: light,
+                dovi_config: dovi,
+            },
+        ))
+    }
+}
+
+fn frame_side_data(frame: &ffmpeg::frame::Video) -> crate::colour::FrameColour {
+    let mut out = crate::colour::FrameColour::default();
+    // SAFETY: frame wraps a valid AVFrame; side_data points at nb_side_data entries owned by
+    // it, each with data of the stated size, and all of it is only read here.
+    unsafe {
+        let f = frame.as_ptr();
+        let count = (*f).nb_side_data.max(0) as usize;
+        if (*f).side_data.is_null() || count == 0 {
+            return out;
+        }
+        for &entry in std::slice::from_raw_parts((*f).side_data, count.min(64)) {
+            if entry.is_null() {
+                continue;
+            }
+            let e = &*entry;
+            if e.data.is_null() || e.size == 0 || e.size > 65_536 {
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(e.data, e.size);
+            match e.type_ {
+                ffi::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA => {
+                    out.mastering = crate::colour_parse::parse_ffmpeg_mastering(bytes)
+                        .ok()
+                        .filter(|m| m.max_nits > 0.0);
+                }
+                ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL => {
+                    out.content_light = crate::colour_parse::parse_ffmpeg_content_light(bytes).ok();
+                }
+                ffi::AVFrameSideDataType::AV_FRAME_DATA_DOVI_RPU_BUFFER => {
+                    let body = if bytes.first() == Some(&0x19) {
+                        &bytes[1..]
+                    } else {
+                        bytes
+                    };
+                    out.dolby_vision_rpu = crate::colour_parse::parse_rpu_header(body).ok();
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 struct FfmpegVideoDecode {
     decoder: ffmpeg::decoder::Video,
     scaler: Option<ffmpeg::software::scaling::Context>,
@@ -677,6 +773,7 @@ impl VideoDecode for FfmpegVideoDecode {
                 let pts = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
                 Ok(Receive::Item(DecodedVideo {
                     pts,
+                    side: frame_side_data(&frame),
                     frame: DecodedFrame::Cpu(self.convert(&frame)?),
                 }))
             }

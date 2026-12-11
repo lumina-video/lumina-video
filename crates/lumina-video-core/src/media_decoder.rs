@@ -309,6 +309,7 @@ pub struct MediaVideoDecoder {
     origin: Duration,
     discard_until: Option<Duration>,
     last_pts: Option<Duration>,
+    last_side: crate::colour::FrameColour,
     eof_sent: bool,
     eof: bool,
     hardware_disabled: bool,
@@ -438,6 +439,7 @@ impl MediaVideoDecoder {
             origin,
             discard_until: None,
             last_pts: None,
+            last_side: Default::default(),
             eof_sent: false,
             eof: false,
             hardware_disabled,
@@ -518,6 +520,14 @@ impl MediaVideoDecoder {
 
     pub fn container(&self) -> &ContainerInfo {
         &self.info
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn colour(&self) -> Option<crate::colour::ColourInfo> {
+        crate::ffmpeg_media::stream_colour(&self.video).map(|c| c.with_frame(&self.last_side))
     }
 
     pub fn active_variant(&self) -> Option<u32> {
@@ -798,6 +808,9 @@ impl MediaVideoDecoder {
                         self.discard_until = None;
                     }
                     self.last_pts = Some(pts);
+                    if !frame.side.is_empty() {
+                        self.last_side = frame.side.clone();
+                    }
                     return Ok(Some(VideoFrame::new(pts, frame.frame)));
                 }
                 Receive::Finished => {
@@ -1428,6 +1441,7 @@ mod tests {
                         height: self.height,
                         planes: Vec::new(),
                     }),
+                    side: Default::default(),
                 })),
                 None => Ok(Receive::NeedInput),
             }

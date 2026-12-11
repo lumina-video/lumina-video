@@ -263,6 +263,48 @@ impl ColourInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FrameColour {
+    pub mastering: Option<MasteringDisplay>,
+    pub content_light: Option<ContentLight>,
+    pub hdr10_plus: Option<Hdr10Plus>,
+    pub dolby_vision_rpu: Option<crate::colour_parse::RpuHeader>,
+}
+
+impl FrameColour {
+    pub fn is_empty(&self) -> bool {
+        self.mastering.is_none()
+            && self.content_light.is_none()
+            && self.hdr10_plus.is_none()
+            && self.dolby_vision_rpu.is_none()
+    }
+}
+
+impl ColourInfo {
+    pub fn with_frame(&self, side: &FrameColour) -> ColourInfo {
+        let mut out = self.clone();
+        if side.mastering.is_some() {
+            out.mastering = side.mastering;
+        }
+        if side.content_light.is_some() {
+            out.content_light = side.content_light;
+        }
+        if side.hdr10_plus.is_some() {
+            out.dynamic = side.hdr10_plus.clone();
+        }
+        if let (Some(rpu), None) = (&side.dolby_vision_rpu, &out.dolby_vision) {
+            out.dolby_vision = Some(crate::colour_parse::infer_dolby_vision(
+                rpu,
+                false,
+                out.transfer == Transfer::Pq,
+                out.transfer == Transfer::Hlg,
+                out.matrix == Matrix::Ipt,
+            ));
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DisplayKind {
     #[default]

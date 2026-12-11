@@ -183,6 +183,7 @@ impl Packet {
 pub struct DecodedVideo {
     pub pts: Duration,
     pub frame: DecodedFrame,
+    pub side: crate::colour::FrameColour,
 }
 
 #[derive(Debug, Clone, PartialEq)]

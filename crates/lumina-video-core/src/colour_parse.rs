@@ -1,5 +1,6 @@
 use crate::colour::{
-    ContentLight, DolbyVisionInfo, DolbyVisionProfile, Hdr10Plus, MasteringDisplay,
+    ColourInfo, ContentLight, DolbyVisionInfo, DolbyVisionProfile, Hdr10Plus, MasteringDisplay,
+    Matrix, Primaries, Range, Transfer,
 };
 
 pub const MAX_RPU_BYTES: usize = 65_536;
@@ -389,6 +390,110 @@ pub fn infer_dolby_vision(
     }
 }
 
+pub struct StreamColourTags<'a> {
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    pub range: i32,
+    pub bit_depth: u8,
+    pub width: u32,
+    pub mastering: Option<&'a [u8]>,
+    pub content_light: Option<&'a [u8]>,
+    pub dovi_config: Option<&'a [u8]>,
+}
+
+fn rational(d: &[u8], at: usize) -> Option<f32> {
+    let num = i32::from_ne_bytes(d.get(at..at + 4)?.try_into().ok()?);
+    let den = i32::from_ne_bytes(d.get(at + 4..at + 8)?.try_into().ok()?);
+    (den != 0).then(|| num as f32 / den as f32)
+}
+
+pub fn parse_ffmpeg_mastering(d: &[u8]) -> Result<MasteringDisplay, ParseError> {
+    if d.len() < 88 {
+        return Err(ParseError::Truncated);
+    }
+    let has_primaries = i32::from_ne_bytes(d[80..84].try_into().map_err(|_| ParseError::Invalid)?);
+    let has_luminance = i32::from_ne_bytes(d[84..88].try_into().map_err(|_| ParseError::Invalid)?);
+    let mut out = MasteringDisplay::default();
+    if has_primaries != 0 {
+        let point = |i: usize| -> Option<(f32, f32)> {
+            Some((rational(d, i * 16)?, rational(d, i * 16 + 8)?))
+        };
+        out.red = point(0).ok_or(ParseError::Invalid)?;
+        out.green = point(1).ok_or(ParseError::Invalid)?;
+        out.blue = point(2).ok_or(ParseError::Invalid)?;
+        out.white = (
+            rational(d, 48).ok_or(ParseError::Invalid)?,
+            rational(d, 56).ok_or(ParseError::Invalid)?,
+        );
+    }
+    if has_luminance != 0 {
+        out.min_nits = rational(d, 64).ok_or(ParseError::Invalid)?;
+        out.max_nits = rational(d, 72).ok_or(ParseError::Invalid)?;
+    }
+    Ok(out)
+}
+
+pub fn parse_ffmpeg_content_light(d: &[u8]) -> Result<ContentLight, ParseError> {
+    let max_cll = d.get(0..4).ok_or(ParseError::Truncated)?;
+    let max_fall = d.get(4..8).ok_or(ParseError::Truncated)?;
+    let clamp = |b: &[u8]| -> u16 {
+        let v = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+        v.min(u16::MAX as u32) as u16
+    };
+    Ok(ContentLight {
+        max_cll: clamp(max_cll),
+        max_fall: clamp(max_fall),
+    })
+}
+
+pub fn parse_ffmpeg_dovi(d: &[u8]) -> Result<DolbyVisionInfo, ParseError> {
+    if d.len() < 9 {
+        return Err(ParseError::Truncated);
+    }
+    if d[0] == 0 || d[0] > 2 {
+        return Err(ParseError::Unsupported);
+    }
+    if d[2] == 0 || d[2] > 127 || d[3] > 63 || d[7] > 15 {
+        return Err(ParseError::Invalid);
+    }
+    Ok(DolbyVisionInfo {
+        profile: DolbyVisionProfile::from_number(d[2]),
+        level: d[3],
+        rpu_present: d[4] != 0,
+        el_present: d[5] != 0,
+        bl_present: d[6] != 0,
+        bl_compatibility_id: d[7],
+        inferred: false,
+    })
+}
+
+pub fn colour_from_stream(tags: &StreamColourTags<'_>) -> ColourInfo {
+    let mut c = ColourInfo {
+        primaries: Primaries::from_h273(tags.primaries),
+        transfer: Transfer::from_h273(tags.transfer),
+        matrix: Matrix::from_h273(tags.matrix),
+        range: match tags.range {
+            1 => Range::Limited,
+            2 => Range::Full,
+            _ => Range::Unspecified,
+        },
+        bit_depth: tags.bit_depth,
+        width: tags.width,
+        ..Default::default()
+    };
+    c.mastering = tags
+        .mastering
+        .and_then(|d| parse_ffmpeg_mastering(d).ok())
+        .filter(|m| m.max_nits > 0.0);
+    c.content_light = tags
+        .content_light
+        .and_then(|d| parse_ffmpeg_content_light(d).ok())
+        .filter(|l| l.max_cll > 0 || l.max_fall > 0);
+    c.dolby_vision = tags.dovi_config.and_then(|d| parse_ffmpeg_dovi(d).ok());
+    c
+}
+
 #[derive(Default)]
 pub struct SeiColour {
     pub mastering: Option<MasteringDisplay>,
@@ -696,6 +801,92 @@ mod tests {
         assert_eq!(c.content_light.unwrap().max_cll, 1000);
         assert!(c.hdr10_plus.is_some());
         assert_eq!(c.alternative_transfer, Some(18));
+    }
+
+    #[test]
+    fn ffmpeg_dovi_record_decision_table() {
+        let ok = parse_ffmpeg_dovi(&[1, 0, 7, 6, 1, 1, 1, 6, 0]).unwrap();
+        assert_eq!(ok.profile, DolbyVisionProfile::P7);
+        assert!(ok.el_present && ok.rpu_present && ok.bl_present);
+        assert_eq!(ok.bl_compatibility_id, 6);
+        let p5 = parse_ffmpeg_dovi(&[1, 0, 5, 9, 1, 0, 1, 0, 0]).unwrap();
+        assert_eq!(p5.base(), crate::colour::DolbyVisionBase::NoCompatibleBase);
+        assert_eq!(parse_ffmpeg_dovi(&[1, 0, 8]), Err(ParseError::Truncated));
+        assert_eq!(
+            parse_ffmpeg_dovi(&[0, 0, 8, 6, 1, 0, 1, 1, 0]),
+            Err(ParseError::Unsupported)
+        );
+        assert_eq!(
+            parse_ffmpeg_dovi(&[1, 0, 0, 6, 1, 0, 1, 1, 0]),
+            Err(ParseError::Invalid)
+        );
+        assert_eq!(
+            parse_ffmpeg_dovi(&[1, 0, 8, 6, 1, 0, 1, 99, 0]),
+            Err(ParseError::Invalid)
+        );
+    }
+
+    #[test]
+    fn ffmpeg_side_data_assembles_into_colour_info() {
+        let mut m = Vec::new();
+        let r = |n: i32, d: i32| {
+            let mut v = n.to_ne_bytes().to_vec();
+            v.extend_from_slice(&d.to_ne_bytes());
+            v
+        };
+        for (n, d) in [
+            (34000, 50000),
+            (16000, 50000),
+            (13250, 50000),
+            (34500, 50000),
+            (7500, 50000),
+            (3000, 50000),
+            (15635, 50000),
+            (16450, 50000),
+        ] {
+            m.extend(r(n, d));
+        }
+        m.extend(r(1, 20000));
+        m.extend(r(1000, 1));
+        m.extend_from_slice(&1i32.to_ne_bytes());
+        m.extend_from_slice(&1i32.to_ne_bytes());
+        let mut cll = 1000u32.to_ne_bytes().to_vec();
+        cll.extend_from_slice(&400u32.to_ne_bytes());
+        let dovi = [1u8, 0, 8, 6, 1, 0, 1, 1, 0];
+        let c = colour_from_stream(&StreamColourTags {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            range: 1,
+            bit_depth: 10,
+            width: 3840,
+            mastering: Some(&m),
+            content_light: Some(&cll),
+            dovi_config: Some(&dovi),
+        });
+        assert_eq!(c.transfer, Transfer::Pq);
+        assert_eq!(c.primaries, Primaries::Bt2020);
+        assert_eq!(c.range, Range::Limited);
+        let md = c.mastering.unwrap();
+        assert!((md.max_nits - 1000.0).abs() < 1e-3);
+        assert!((md.min_nits - 0.00005).abs() < 1e-6);
+        assert!((md.red.0 - 0.68).abs() < 1e-5);
+        assert_eq!(c.content_light.unwrap().max_fall, 400);
+        assert_eq!(c.dolby_vision.unwrap().profile, DolbyVisionProfile::P8);
+        let empty = colour_from_stream(&StreamColourTags {
+            primaries: 2,
+            transfer: 2,
+            matrix: 2,
+            range: 0,
+            bit_depth: 8,
+            width: 640,
+            mastering: Some(&m[..10]),
+            content_light: Some(&cll[..3]),
+            dovi_config: Some(&[1, 0, 0]),
+        });
+        assert!(empty.mastering.is_none() && empty.content_light.is_none());
+        assert!(empty.dolby_vision.is_none());
+        assert_eq!(empty.transfer, Transfer::Unspecified);
     }
 
     #[test]

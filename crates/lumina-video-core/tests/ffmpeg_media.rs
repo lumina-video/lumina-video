@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lumina_video_core::audio_decoder::AudioDecoder;
+use lumina_video_core::colour::{DolbyVisionBase, DolbyVisionProfile, Matrix, Primaries, Transfer};
 use lumina_video_core::decode_path::{
     DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
 };
@@ -532,6 +533,182 @@ fn hardware_failing_mid_stream_hands_over_to_ffmpeg_with_continuous_pts() {
         info.reason,
         DecodePathReason::HardwareFailedDuringPlayback(ref s) if s.contains("device removed")
     ));
+}
+
+fn bump_sizes_and_insert(data: &mut Vec<u8>, path: &[&[u8; 4]], extra: &[u8]) -> bool {
+    let mut start = 0usize;
+    let mut end = data.len();
+    let mut chain: Vec<usize> = Vec::new();
+    let mut insert_at = 0usize;
+    for (depth, kind) in path.iter().enumerate() {
+        let mut at = start;
+        let mut found = None;
+        while at + 8 <= end {
+            let size =
+                u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
+            if size < 8 || at + size > end {
+                return false;
+            }
+            if &data[at + 4..at + 8] == *kind {
+                found = Some((at, size));
+                break;
+            }
+            at += size;
+        }
+        let Some((box_at, size)) = found else {
+            return false;
+        };
+        chain.push(box_at);
+        let body = box_at + 8;
+        let skip = match &kind[..] {
+            b"stsd" => 8,
+            b"hvc1" | b"hev1" => 78,
+            _ => 0,
+        };
+        start = body + skip;
+        end = box_at + size;
+        if depth + 1 == path.len() {
+            insert_at = end;
+        }
+    }
+    data.splice(insert_at..insert_at, extra.iter().copied());
+    for at in chain {
+        let size = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        data[at..at + 4].copy_from_slice(&(size + extra.len() as u32).to_be_bytes());
+    }
+    true
+}
+
+fn dolby_vision_mp4(
+    dir: &std::path::Path,
+    profile: u8,
+    compat: u8,
+    el: bool,
+) -> Option<std::path::PathBuf> {
+    let plain = dir.join("plain.mp4");
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("testsrc=s=128x64:r=10:d=1")
+        .args([
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-tag:v",
+            "hvc1",
+        ])
+        .args(["-x265-params", "log-level=none"])
+        .arg(&plain)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    let mut data = std::fs::read(&plain).ok()?;
+    let word: u16 = ((profile as u16) << 9) | (6 << 3) | 0b100 | if el { 0b010 } else { 0 } | 0b001;
+    let mut record = vec![1u8, 0];
+    record.extend_from_slice(&word.to_be_bytes());
+    record.push(compat << 4);
+    record.extend_from_slice(&[0u8; 19]);
+    let mut dvcc = ((record.len() + 8) as u32).to_be_bytes().to_vec();
+    dvcc.extend_from_slice(b"dvcC");
+    dvcc.extend(record);
+    let path = [
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"hvc1",
+    ];
+    if !bump_sizes_and_insert(&mut data, &path, &dvcc) {
+        return None;
+    }
+    let out = dir.join(format!("dv{profile}.mp4"));
+    std::fs::write(&out, data).ok()?;
+    Some(out)
+}
+
+#[test]
+fn dolby_vision_configuration_is_read_from_the_container() {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("dovi-config");
+    let cases = [
+        (
+            5u8,
+            0u8,
+            false,
+            DolbyVisionProfile::P5,
+            DolbyVisionBase::NoCompatibleBase,
+        ),
+        (7, 6, true, DolbyVisionProfile::P7, DolbyVisionBase::Hdr10),
+        (8, 1, false, DolbyVisionProfile::P8, DolbyVisionBase::Hdr10),
+        (8, 2, false, DolbyVisionProfile::P8, DolbyVisionBase::Sdr),
+        (8, 4, false, DolbyVisionProfile::P8, DolbyVisionBase::Hlg),
+    ];
+    for (profile, compat, el, want_profile, want_base) in cases {
+        let Some(path) = dolby_vision_mp4(&dir, profile, compat, el) else {
+            eprintln!("no libx265, skipping");
+            return;
+        };
+        let d = open(&path);
+        let dv = d
+            .colour()
+            .and_then(|c| c.dolby_vision)
+            .unwrap_or_else(|| panic!("profile {profile}.{compat} not detected"));
+        assert_eq!(dv.profile, want_profile);
+        assert_eq!(dv.bl_compatibility_id, compat);
+        assert_eq!(dv.el_present, el);
+        assert!(dv.rpu_present && dv.bl_present && !dv.inferred);
+        assert_eq!(dv.base(), want_base);
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn hdr10_stream_reports_colour_info_after_the_first_frame() {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("hdr10-colour");
+    let path = dir.join("hdr10.mkv");
+    let ok = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc=s=128x64:r=10:d=1")
+        .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params"])
+        .arg("log-level=none:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc")
+        .arg(&path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!("no libx265, skipping");
+        return;
+    }
+    let mut d = open(&path);
+    let before = d.colour().expect("video stream");
+    assert_eq!(before.transfer, Transfer::Pq);
+    assert_eq!(before.primaries, Primaries::Bt2020);
+    assert_eq!(before.matrix, Matrix::Bt2020NonConstant);
+    assert_eq!(before.bit_depth, 10);
+    d.decode_next().unwrap().unwrap();
+    let after = d.colour().expect("video stream");
+    let m = after.mastering.expect("mastering display from the frame");
+    assert!((m.max_nits - 1000.0).abs() < 0.01, "{}", m.max_nits);
+    assert!((m.min_nits - 0.005).abs() < 1e-4);
+    assert!((m.red.0 - 0.68).abs() < 1e-4);
+    let c = after.content_light.expect("content light from the frame");
+    assert_eq!((c.max_cll, c.max_fall), (1000, 400));
+    assert!(after.dolby_vision.is_none());
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
