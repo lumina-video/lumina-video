@@ -212,6 +212,7 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
             return Ok(DecodedVideo {
                 pts,
                 frame: native_surface(native, width, height)?,
+                side: Default::default(),
             })
         }
         FrameData::Cpu { format, .. } => *format,
@@ -263,6 +264,7 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
     Ok(DecodedVideo {
         pts,
         frame: DecodedFrame::Cpu(cpu),
+        side: Default::default(),
     })
 }
 
