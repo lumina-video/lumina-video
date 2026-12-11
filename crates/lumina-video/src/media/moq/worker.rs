@@ -405,14 +405,8 @@ pub(crate) async fn run_moq_worker(
     );
 
     // -- Phase 5: Audio setup --
-    let (audio_consumer_opt, audio_sender_opt, mut moq_audio_thread_opt) = setup_audio(
-        &cat.catalog,
-        &moq_broadcast,
-        cat.max_latency,
-        &config,
-        &shared,
-        label,
-    );
+    let (audio_consumer_opt, audio_sender_opt, mut moq_audio_thread_opt) =
+        setup_audio(&cat.catalog, &moq_broadcast, &config, &shared, label);
 
     // -- Phase 5.5: Spawn dedicated audio forwarding task --
     //
@@ -590,14 +584,8 @@ pub(crate) async fn run_moq_worker(
                     label,
                     at.name,
                 );
-                let (new_consumer, new_sender, new_thread) = setup_audio(
-                    &cat.catalog,
-                    &moq_broadcast,
-                    cat.max_latency,
-                    &config,
-                    &shared,
-                    label,
-                );
+                let (new_consumer, new_sender, new_thread) =
+                    setup_audio(&cat.catalog, &moq_broadcast, &config, &shared, label);
                 moq_audio_thread_opt = new_thread;
                 audio_task =
                     spawn_audio_forward_task(new_consumer, new_sender, &shared.audio, label);
@@ -1466,11 +1454,12 @@ async fn fetch_and_validate_catalog(
     })
 }
 
+const AUDIO_CONSUMER_LATENCY: Duration = Duration::ZERO;
+
 /// Set up audio track subscription and spawn decode/playback thread.
 fn setup_audio(
     catalog: &hang::catalog::Catalog,
     moq_broadcast: &moq_lite::BroadcastConsumer,
-    max_latency: Duration,
     config: &MoqDecoderConfig,
     shared: &Arc<MoqSharedState>,
     label: &str,
@@ -1504,7 +1493,7 @@ fn setup_audio(
     };
     let audio_consumer = hang::container::OrderedConsumer::new(
         moq_broadcast.subscribe_track(&audio_track),
-        max_latency,
+        AUDIO_CONSUMER_LATENCY,
     );
 
     let (tx, rx) = crossbeam_channel::bounded(config.audio_buffer_capacity);
