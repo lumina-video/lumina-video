@@ -24,6 +24,7 @@ pub mod audio_policy;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;
+pub mod display_probe;
 #[cfg(all(
     feature = "ffmpeg",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
