@@ -11,6 +11,8 @@ use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, Video
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SIZE: u32 = 64;
 
+mod common;
+
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -665,5 +667,98 @@ fn decoded_video_reaches_texture_on_callers_device() {
     assert_eq!(texture.dimensions(), (320, 240));
     let px = render_pixel(&device, &queue, &renderer, &texture);
     assert!(close(px, [0, 255, 0], 14), "got {px:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn first_frame_of(
+    player: &mut CorePlayer,
+    path: &std::path::Path,
+) -> lumina_video_core::video::VideoFrame {
+    *player = CorePlayer::new(format!("file://{}", path.display()));
+    player.init_decoder();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !player.check_init_complete() {
+        assert!(Instant::now() < deadline, "init timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    player.play_with_muted(true);
+    loop {
+        assert!(Instant::now() < deadline, "no frame decoded");
+        if let Some(frame) = player.poll_frame() {
+            return frame;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() {
+    use lumina_video_core::colour::{
+        ColourInfo, DisplayCaps, DolbyVisionInfo, DolbyVisionProfile, PlanStatus,
+    };
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter with 16 bit textures, skipping");
+        return;
+    };
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("dv-gpu");
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let mut player = CorePlayer::new(String::new());
+    for (profile, compat, el) in [(8u8, 1u8, false), (7, 6, true), (5, 0, false)] {
+        let Some(path) = common::dolby_vision_mp4(&dir, profile, compat, el) else {
+            eprintln!("no libx265, skipping");
+            return;
+        };
+        let frame = first_frame_of(&mut player, &path);
+        let DecodedFrame::Cpu(cpu) = &frame.frame else {
+            panic!("expected a cpu frame");
+        };
+        assert_eq!(cpu.format, PixelFormat::Yuv420p10);
+        let mut colour: ColourInfo = lumina_video_core::media_decoder::MediaVideoDecoder::open(
+            path.to_str().unwrap(),
+            std::sync::Arc::new(lumina_video_core::media_backend::default_providers().unwrap()),
+        )
+        .unwrap()
+        .colour()
+        .unwrap();
+        assert_eq!(
+            colour.dolby_vision.map(|d: DolbyVisionInfo| d.profile),
+            Some(DolbyVisionProfile::from_number(profile))
+        );
+        colour.mastering = Some(lumina_video_core::colour::MasteringDisplay {
+            max_nits: 1000.0,
+            min_nits: 0.005,
+            ..Default::default()
+        });
+        let sdr = ColorParams::from_colour(&colour, &DisplayCaps::sdr());
+        if profile == 5 {
+            assert_eq!(sdr.unwrap_err(), PlanStatus::RefusedProfile5);
+            let caps = DisplayCaps {
+                allow_profile5_reshaping: true,
+                ..DisplayCaps::sdr()
+            };
+            assert_eq!(
+                ColorParams::from_colour(&colour, &caps).unwrap_err(),
+                PlanStatus::RenderAfterProfile5Reshaping
+            );
+            continue;
+        }
+        let params = sdr.expect("base layer plan");
+        assert!(params.bt2020 && params.tone.is_some_and(|t| t.tone_map && t.gamut));
+        renderer.set_color_params(&queue, params);
+        let tex = renderer
+            .import_frame(&device, &queue, &frame.frame, None)
+            .expect("import");
+        let data = render_target(&device, &queue, |pass| renderer.draw(pass, &tex));
+        let distinct: std::collections::BTreeSet<[u8; 4]> =
+            data.chunks(4).map(|p| [p[0], p[1], p[2], p[3]]).collect();
+        assert!(
+            distinct.len() > 8,
+            "profile {profile} rendered a flat image"
+        );
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

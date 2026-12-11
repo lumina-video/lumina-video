@@ -51,6 +51,36 @@ impl Default for ColorParams {
 }
 
 impl ColorParams {
+    pub fn from_colour(
+        colour: &crate::colour::ColourInfo,
+        caps: &crate::colour::DisplayCaps,
+    ) -> Result<Self, crate::colour::PlanStatus> {
+        use crate::colour::{Matrix, PlanStatus};
+        let plan = crate::colour::plan(colour, caps);
+        match plan.status {
+            PlanStatus::Render => {}
+            other => return Err(other),
+        }
+        let resolved = colour.resolved();
+        let matrix = match colour.dolby_vision.map(|d| d.base()) {
+            Some(crate::colour::DolbyVisionBase::Hdr10)
+            | Some(crate::colour::DolbyVisionBase::Hlg) => Matrix::Bt2020NonConstant,
+            _ => resolved.matrix,
+        };
+        let source_min = colour.mastering.map(|m| m.min_nits).unwrap_or(0.0);
+        Ok(Self {
+            full_range: resolved.range == crate::colour::Range::Full,
+            bt601: matrix == Matrix::Bt601,
+            bt2020: matches!(matrix, Matrix::Bt2020NonConstant | Matrix::Bt2020Constant),
+            tone: Some(crate::tonemap::ToneParams::from_plan(
+                &plan,
+                source_min,
+                caps.min_nits,
+            )),
+            ..Self::default()
+        })
+    }
+
     fn bytes(self) -> [u8; 96] {
         let t = self
             .tone
