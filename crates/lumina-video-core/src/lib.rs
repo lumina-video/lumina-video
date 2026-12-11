@@ -20,6 +20,8 @@ pub mod abr;
 pub mod android_media;
 pub mod audio;
 pub mod audio_policy;
+pub mod colour;
+pub mod colour_parse;
 pub mod decode_path;
 #[cfg(all(
     feature = "ffmpeg",
