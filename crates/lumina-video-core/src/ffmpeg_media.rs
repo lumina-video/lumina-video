@@ -825,7 +825,10 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
         Ok(Box::new(FfmpegAudioDecode {
             decoder,
             resampler: None,
-            output,
+            output: AudioOutput {
+                channels: supported_output_channels(output.channels),
+                ..output
+            },
             time_base: stream.time_base,
             next_pts: None,
         }))
@@ -845,6 +848,10 @@ struct FfmpegAudioDecode {
 unsafe impl Send for FfmpegAudioDecode {}
 
 impl FfmpegAudioDecode {
+    fn output_layout(&self) -> ffmpeg::ChannelLayout {
+        ffmpeg_layout(self.output.channels)
+    }
+
     fn ensure_resampler(&mut self, frame: &ffmpeg::frame::Audio) -> Result<(), MediaError> {
         let stale = self.resampler.as_ref().is_none_or(|r| {
             let i = r.input();
@@ -853,11 +860,7 @@ impl FfmpegAudioDecode {
                 || i.channel_layout != frame.channel_layout()
         });
         if stale {
-            let layout = if self.output.channels == 1 {
-                ffmpeg::ChannelLayout::MONO
-            } else {
-                ffmpeg::ChannelLayout::STEREO
-            };
+            let layout = self.output_layout();
             self.resampler = Some(
                 ffmpeg::software::resampling::Context::get(
                     frame.format(),
@@ -931,13 +934,9 @@ impl AudioDecode for FfmpegAudioDecode {
         match self.decoder.receive_frame(&mut frame) {
             Ok(()) => {
                 self.ensure_resampler(&frame)?;
+                let layout = self.output_layout();
                 let Some(resampler) = self.resampler.as_mut() else {
                     return Err(MediaError::Decode("resampler missing".into()));
-                };
-                let layout = if self.output.channels == 1 {
-                    ffmpeg::ChannelLayout::MONO
-                } else {
-                    ffmpeg::ChannelLayout::STEREO
                 };
                 let capacity = (frame.samples() as u64 * self.output.sample_rate as u64
                     / frame.rate().max(1) as u64) as usize
@@ -990,6 +989,24 @@ impl AudioDecode for FfmpegAudioDecode {
     fn set_output_rate(&mut self, sample_rate: u32) {
         self.output.sample_rate = sample_rate.max(1);
         self.resampler = None;
+    }
+
+    fn set_output_channels(&mut self, channels: u16) {
+        self.output.channels = supported_output_channels(channels);
+        self.resampler = None;
+    }
+}
+
+fn supported_output_channels(channels: u16) -> u16 {
+    crate::audio_passthrough::ChannelLayout::largest_within(channels).channels()
+}
+
+fn ffmpeg_layout(channels: u16) -> ffmpeg::ChannelLayout {
+    match supported_output_channels(channels) {
+        1 => ffmpeg::ChannelLayout::MONO,
+        6 => ffmpeg::ChannelLayout::_5POINT1,
+        8 => ffmpeg::ChannelLayout::_7POINT1,
+        _ => ffmpeg::ChannelLayout::STEREO,
     }
 }
 

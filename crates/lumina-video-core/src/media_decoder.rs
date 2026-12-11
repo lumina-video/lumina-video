@@ -1106,6 +1106,11 @@ impl MediaAudioDecoder {
         self.decoder.set_output_rate(sample_rate);
     }
 
+    pub fn set_output_channels(&mut self, channels: u16) {
+        self.decoder.set_output_channels(channels);
+        self.output.channels = channels;
+    }
+
     pub fn select_track(&mut self, track: u32) -> Result<(), MediaError> {
         let index = *self
             .audio_streams

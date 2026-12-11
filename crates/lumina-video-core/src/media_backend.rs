@@ -268,6 +268,7 @@ pub trait AudioDecode: Send {
     fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError>;
     fn flush(&mut self);
     fn set_output_rate(&mut self, sample_rate: u32);
+    fn set_output_channels(&mut self, channels: u16);
 }
 
 pub trait SubtitleDecode: Send {
