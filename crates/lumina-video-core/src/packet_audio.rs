@@ -15,7 +15,6 @@ pub trait Transport: Send {
 
 #[cfg(any(
     all(target_os = "linux", feature = "device-audio"),
-    all(target_os = "linux", feature = "pulse-audio"),
     target_os = "macos",
     target_os = "windows",
     target_os = "android"
@@ -61,10 +60,7 @@ impl PacketAudio {
         RingBufferConfig::for_vod(OUTPUT_RATE, OUTPUT_CHANNELS)
     }
 
-    #[cfg(any(
-        all(target_os = "linux", feature = "device-audio"),
-        all(target_os = "linux", feature = "pulse-audio")
-    ))]
+    #[cfg(all(target_os = "linux", feature = "device-audio"))]
     pub fn open_device(
         decoder: Box<dyn AudioDecode>,
         handle: AudioHandle,

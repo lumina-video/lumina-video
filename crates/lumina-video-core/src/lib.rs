@@ -24,12 +24,9 @@ pub mod audio;
     target_os = "macos",
     target_os = "android",
     target_os = "windows",
-    all(target_os = "linux", feature = "device-audio"),
-    all(target_os = "linux", feature = "pulse-audio")
+    all(target_os = "linux", feature = "device-audio")
 ))]
 pub(crate) mod audio_pump;
-#[cfg(all(target_os = "linux", feature = "pulse-audio"))]
-pub mod pulse_audio;
 pub mod audio_passthrough;
 pub mod audio_policy;
 pub mod colour;

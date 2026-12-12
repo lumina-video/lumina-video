@@ -33,7 +33,6 @@ impl OutputPump {
         }
     }
 
-    #[cfg(feature = "pulse-audio")]
     pub(crate) fn set_device_delay_samples(&mut self, samples: u64) {
         self.device_delay_samples = samples;
     }

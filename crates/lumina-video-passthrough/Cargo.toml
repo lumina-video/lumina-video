@@ -17,7 +17,7 @@ wasapi = ["dep:windows"]
 lumina-video-core = { path = "../lumina-video-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-alsa = { version = "0.9.1", optional = true }
+alsa = { version = "0.11", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", optional = true, features = [

@@ -389,12 +389,12 @@ impl rodio::Source for QueueAudioSource {
         None
     }
 
-    fn channels(&self) -> u16 {
-        self.channels
+    fn channels(&self) -> rodio::ChannelCount {
+        rodio::ChannelCount::new(self.channels).unwrap_or(rodio::ChannelCount::MIN)
     }
 
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
+    fn sample_rate(&self) -> rodio::SampleRate {
+        rodio::SampleRate::new(self.sample_rate).unwrap_or(rodio::SampleRate::MIN)
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -427,9 +427,9 @@ pub struct WindowsAudioPlayback {
     /// Sample-based audio clock for A/V sync
     clock: Arc<AudioClock>,
     /// The rodio output stream (must keep alive)
-    _stream: rodio::OutputStream,
+    _stream: rodio::MixerDeviceSink,
     /// The rodio sink for playback control
-    sink: rodio::Sink,
+    sink: rodio::Player,
     /// Audio format info
     format: AudioFormatInfo,
     /// Whether playback is active
@@ -457,10 +457,10 @@ impl WindowsAudioPlayback {
         queue: Arc<AudioQueue>,
         clock: Arc<AudioClock>,
     ) -> Result<Self, String> {
-        let stream = rodio::OutputStreamBuilder::open_default_stream()
+        let stream = rodio::DeviceSinkBuilder::open_default_sink()
             .map_err(|e| format!("Failed to open audio output: {}", e))?;
 
-        let sink = rodio::Sink::connect_new(stream.mixer());
+        let sink = rodio::Player::connect_new(stream.mixer());
 
         let source = QueueAudioSource::new(
             Arc::clone(&queue),

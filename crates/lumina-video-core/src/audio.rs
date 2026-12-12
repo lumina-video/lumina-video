@@ -659,7 +659,7 @@ mod cpal_impl {
                 .default_output_config()
                 .map_err(|e| format!("Failed to get default output config: {e}"))?;
 
-            let device_sample_rate = supported_config.sample_rate().0;
+            let device_sample_rate = supported_config.sample_rate();
             let sample_format = supported_config.sample_format();
             let device_channels = if wanted_channels > 2
                 && is_sample_rate_supported(
@@ -705,13 +705,13 @@ mod cpal_impl {
             #[cfg(target_os = "linux")]
             let stream_config = cpal::StreamConfig {
                 channels: device_channels,
-                sample_rate: cpal::SampleRate(stream_sample_rate),
+                sample_rate: stream_sample_rate,
                 buffer_size: cpal::BufferSize::Fixed(1024),
             };
             #[cfg(not(target_os = "linux"))]
             let stream_config = cpal::StreamConfig {
                 channels: device_channels,
-                sample_rate: cpal::SampleRate(stream_sample_rate),
+                sample_rate: stream_sample_rate,
                 buffer_size: cpal::BufferSize::Default,
             };
 
@@ -766,7 +766,7 @@ mod cpal_impl {
             let config = device
                 .default_output_config()
                 .map_err(|e| format!("Failed to get default output config: {e}"))?;
-            Ok(config.sample_rate().0)
+            Ok(config.sample_rate())
         }
 
         /// Returns the device sample rate.
@@ -864,11 +864,15 @@ mod cpal_impl {
         T: SizedSample + FromSample<f32>,
     {
         let mut pump = OutputPump::new(consumer, handle, config.channels as usize);
+        let samples_per_sec = u64::from(config.sample_rate) * u64::from(config.channels);
 
         let stream = device
             .build_output_stream(
-                config,
-                move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                *config,
+                move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                    let ts = info.timestamp();
+                    let delay = ts.playback.saturating_duration_since(ts.callback);
+                    pump.set_device_delay_samples(device_delay_samples(delay, samples_per_sec));
                     pump.fill_with(data, playing.load(Ordering::Acquire), T::from_sample);
                 },
                 |err| tracing::error!("cpal audio error: {err}"),
@@ -878,6 +882,22 @@ mod cpal_impl {
 
         stream.pause().ok(); // Start paused
         Ok(stream)
+    }
+
+    fn device_delay_samples(delay: Duration, samples_per_sec: u64) -> u64 {
+        (delay.as_micros() as u64).saturating_mul(samples_per_sec) / 1_000_000
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_device_delay_counts_interleaved_samples_still_queued_in_the_server() {
+            assert_eq!(device_delay_samples(Duration::from_millis(250), 96_000), 24_000);
+            assert_eq!(device_delay_samples(Duration::ZERO, 96_000), 0);
+            assert_eq!(device_delay_samples(Duration::from_micros(10), 2), 0);
+        }
     }
 
     fn is_sample_rate_supported(
@@ -893,8 +913,8 @@ mod cpal_impl {
         configs.into_iter().any(|cfg| {
             cfg.channels() == channels
                 && cfg.sample_format() == sample_format
-                && sample_rate >= cfg.min_sample_rate().0
-                && sample_rate <= cfg.max_sample_rate().0
+                && sample_rate >= cfg.min_sample_rate()
+                && sample_rate <= cfg.max_sample_rate()
         })
     }
 }
@@ -907,8 +927,7 @@ mod cpal_impl {
     target_os = "macos",
     target_os = "android",
     target_os = "windows",
-    all(target_os = "linux", feature = "device-audio"),
-    all(target_os = "linux", feature = "pulse-audio")
+    all(target_os = "linux", feature = "device-audio")
 )))]
 mod placeholder_impl {
     use super::*;
@@ -953,19 +972,11 @@ mod placeholder_impl {
 ))]
 pub use cpal_impl::AudioPlayer;
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "pulse-audio",
-    not(feature = "device-audio")
-))]
-pub use crate::pulse_audio::PulsePlayer as AudioPlayer;
-
 #[cfg(not(any(
     target_os = "macos",
     target_os = "android",
     target_os = "windows",
-    all(target_os = "linux", feature = "device-audio"),
-    all(target_os = "linux", feature = "pulse-audio")
+    all(target_os = "linux", feature = "device-audio")
 )))]
 pub use placeholder_impl::AudioPlayer;
 
