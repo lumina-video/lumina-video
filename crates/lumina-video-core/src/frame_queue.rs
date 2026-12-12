@@ -2079,6 +2079,24 @@ impl FrameScheduler {
         }
     }
 
+    fn drop_bias_once_audio_leads(&mut self) {
+        if !self.use_audio_as_sync_master || self.video_pts_bias.is_zero() {
+            return;
+        }
+        let Some(audio) = self.audio_handle.as_ref() else {
+            return;
+        };
+        if !audio.is_available() || audio.position_for_sync().is_zero() {
+            return;
+        }
+        tracing::info!(
+            "audio clock running, dropping the {}ms video bias",
+            self.video_pts_bias.as_millis()
+        );
+        self.video_pts_bias = Duration::ZERO;
+        self.reset_rejection_tracking();
+    }
+
     fn audio_master_due(
         &self,
         current_pos: Duration,
@@ -2591,6 +2609,7 @@ impl FrameScheduler {
             // We have frames - clear stall state and resync clock if needed
             self.clear_stall_if_needed();
             self.update_clock_drift_correction();
+            self.drop_bias_once_audio_leads();
             let raw_sync_pos = self.sync_position();
             let total_bias_us =
                 self.video_pts_bias.as_micros() as i64 + self.clock_drift_correction_us;
@@ -3660,6 +3679,35 @@ mod tests {
             "no rebase: {:?}",
             rig.scheduler.video_pts_bias
         );
+    }
+
+    #[test]
+    fn a_bias_taken_before_the_audio_opened_is_dropped_when_it_starts() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::from_millis(5_000));
+        rig.audio.set_available(false);
+        rig.decode(1);
+        assert_eq!(rig.present(), Some(Duration::ZERO));
+        rig.next_pts = Duration::from_millis(9_600);
+        rig.decode(20);
+        for _ in 0..OFFSET_REBASE_MIN_STABLE_SAMPLES + 1 {
+            rig.present();
+        }
+        assert!(
+            !rig.scheduler.video_pts_bias.is_zero(),
+            "the wall clock path rebased"
+        );
+        rig.audio.set_available(true);
+        rig.play_audio(Duration::from_millis(4_600));
+        rig.decode(100);
+        let tick = Duration::from_millis(20);
+        let mut worst = Duration::ZERO;
+        for _ in 0..100 {
+            rig.play_audio(tick);
+            let shown = rig.present().unwrap();
+            worst = worst.max(shown.abs_diff(rig.audio.position_for_sync()));
+        }
+        assert!(rig.scheduler.video_pts_bias.is_zero());
+        assert!(worst <= STEP, "worst offset once the audio runs {worst:?}");
     }
 
     #[test]
