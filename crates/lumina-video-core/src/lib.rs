@@ -20,6 +20,16 @@ pub mod annexb;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod audio;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio"),
+    all(target_os = "linux", feature = "pulse-audio")
+))]
+pub(crate) mod audio_pump;
+#[cfg(all(target_os = "linux", feature = "pulse-audio"))]
+pub mod pulse_audio;
 pub mod audio_passthrough;
 pub mod audio_policy;
 pub mod colour;
@@ -35,6 +45,8 @@ pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_decoder;
 pub mod media_info;
+pub mod packet_audio;
+pub mod read_ahead;
 pub mod subtitles;
 pub mod tonemap;
 pub mod video;

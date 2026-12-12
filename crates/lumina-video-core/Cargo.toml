@@ -35,11 +35,9 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 # Linux zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
-cpal = { workspace = true }
+cpal = { workspace = true, optional = true }
 libc = { version = "0.2" }
-opus = { workspace = true }
-symphonia-codec-aac = { workspace = true }
-symphonia-core = { workspace = true }
+libloading = { version = "0.8", optional = true }
 wgpu = { version = "30" }
 
 # macOS native AVFoundation/VideoToolbox decoder + zero-copy
@@ -119,8 +117,10 @@ rustls = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = ["ffmpeg"]
+default = ["ffmpeg", "device-audio"]
 ffmpeg = ["dep:ffmpeg-next"]
+device-audio = ["dep:cpal"]
+pulse-audio = ["dep:libloading"]
 hwmedia = ["dep:hwmedia"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 

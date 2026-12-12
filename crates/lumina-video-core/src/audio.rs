@@ -572,25 +572,18 @@ impl std::fmt::Debug for AudioSamples {
 
 #[cfg(any(
     target_os = "macos",
-    target_os = "linux",
     target_os = "android",
-    target_os = "windows"
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
 ))]
 mod cpal_impl {
     use super::*;
+    use crate::audio_pump::OutputPump;
     use crate::audio_ring_buffer::{
-        audio_ring_buffer, ReadSample, RingBufferConfig, RingBufferConsumer, RingBufferProducer,
+        audio_ring_buffer, RingBufferConfig, RingBufferConsumer, RingBufferProducer,
     };
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24};
-
-    /// Number of samples to accumulate before flushing to atomic counter.
-    /// Batching avoids per-sample atomic ops which can cause glitches at 48-96kHz.
-    const FLUSH_SAMPLES: u64 = 256;
-
-    /// Consecutive all-empty callbacks before declaring audio stall.
-    /// At 48kHz with ~480-sample callbacks (~10ms each), 3 ≈ 30ms of silence.
-    const STALL_CALLBACK_THRESHOLD: u32 = 3;
 
     /// cpal-based audio player backed by a ring buffer.
     pub struct AudioPlayer {
@@ -876,7 +869,7 @@ mod cpal_impl {
             .build_output_stream(
                 config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                    pump.fill(data, playing.load(Ordering::Acquire));
+                    pump.fill_with(data, playing.load(Ordering::Acquire), T::from_sample);
                 },
                 |err| tracing::error!("cpal audio error: {err}"),
                 None,
@@ -885,166 +878,6 @@ mod cpal_impl {
 
         stream.pause().ok(); // Start paused
         Ok(stream)
-    }
-
-    pub(crate) struct OutputPump {
-        consumer: RingBufferConsumer,
-        handle: AudioHandle,
-        pending: u64,
-        output_channels: usize,
-        empty_callback_count: u32,
-    }
-
-    impl OutputPump {
-        pub(crate) fn new(
-            consumer: RingBufferConsumer,
-            handle: AudioHandle,
-            output_channels: usize,
-        ) -> Self {
-            Self {
-                consumer,
-                handle,
-                pending: 0,
-                output_channels: output_channels.max(1),
-                empty_callback_count: 0,
-            }
-        }
-
-        fn flush_pending(&mut self) {
-            if self.pending > 0 {
-                self.handle.add_samples_played(self.pending);
-                self.pending = 0;
-            }
-        }
-
-        fn apply_due_rate_changes(&mut self) {
-            while let Some(speed) = self.consumer.take_due_rate() {
-                self.flush_pending();
-                self.handle.set_speed(speed);
-            }
-        }
-
-        pub(crate) fn fill<T>(&mut self, data: &mut [T], playing: bool)
-        where
-            T: SizedSample + FromSample<f32>,
-        {
-            let zero = T::from_sample(0.0f32);
-            if !playing {
-                data.fill(zero);
-                return;
-            }
-
-            // Gate on playback epoch: don't consume ring buffer samples
-            // until video is ready. For MoQ live, audio starts before video
-            // is ready; without this gate, cpal plays 2+ seconds of audio
-            // before the video clock rebase, creating a permanent A/V offset.
-            if self.handle.playback_epoch().is_none() {
-                data.fill(zero);
-                return;
-            }
-
-            let vol = self.handle.effective_volume();
-            let source_wide = self.handle.channels() as usize;
-            if source_wide > 2 && source_wide == self.output_channels {
-                self.apply_due_rate_changes();
-                let channels = self.output_channels;
-                let any_valid = fill_interleaved(
-                    data,
-                    channels,
-                    |s| T::from_sample(s * vol),
-                    || self.read_source_sample(),
-                );
-                self.flush_pending();
-                self.track_stall(any_valid);
-                return;
-            }
-            let source_channels = self.handle.channels().clamp(1, 2) as usize;
-            let output_channels = self.output_channels;
-            let mut any_valid_in_callback = false;
-
-            for frame in data.chunks_mut(output_channels) {
-                self.apply_due_rate_changes();
-                let (left, right, valid) = if source_channels == 1 {
-                    match self.read_source_sample() {
-                        Some(mono) => (mono, mono, true),
-                        None => (0.0, 0.0, false),
-                    }
-                } else {
-                    let left = self.read_source_sample();
-                    let right = left.and_then(|_| self.read_source_sample());
-                    match (left, right) {
-                        (Some(l), Some(r)) => (l, r, true),
-                        _ => (0.0, 0.0, false),
-                    }
-                };
-
-                if valid {
-                    any_valid_in_callback = true;
-                }
-
-                if !valid {
-                    for sample in frame.iter_mut() {
-                        *sample = zero;
-                    }
-                } else if output_channels == 1 {
-                    // Stereo->mono downmix or mono passthrough.
-                    let mono = if source_channels == 1 {
-                        left
-                    } else {
-                        (left + right) * 0.5
-                    };
-                    if let Some(s) = frame.get_mut(0) {
-                        *s = T::from_sample(mono * vol);
-                    }
-                } else {
-                    // Mono->stereo upmix or stereo passthrough.
-                    if let Some(s) = frame.get_mut(0) {
-                        *s = T::from_sample(left * vol);
-                    }
-                    if let Some(s) = frame.get_mut(1) {
-                        *s = T::from_sample(right * vol);
-                    }
-                }
-
-                if self.pending >= FLUSH_SAMPLES {
-                    self.flush_pending();
-                }
-            }
-            // Flush residual so position stays accurate across callbacks
-            self.flush_pending();
-            self.track_stall(any_valid_in_callback);
-        }
-
-        fn track_stall(&mut self, any_valid_in_callback: bool) {
-            // Stall detection: track consecutive empty callbacks
-            if !any_valid_in_callback {
-                self.empty_callback_count = self.empty_callback_count.saturating_add(1);
-                if self.empty_callback_count >= STALL_CALLBACK_THRESHOLD {
-                    self.handle.set_audio_stalled(true);
-                }
-            } else {
-                if self.empty_callback_count >= STALL_CALLBACK_THRESHOLD {
-                    self.handle.set_audio_stalled(false);
-                }
-                self.empty_callback_count = 0;
-            }
-        }
-
-        #[inline]
-        fn read_source_sample(&mut self) -> Option<f32> {
-            match self.consumer.read_sample() {
-                ReadSample::Sample(s) => {
-                    self.pending += 1;
-                    Some(s)
-                }
-                ReadSample::Flushed => {
-                    self.pending = 0;
-                    self.handle.reset_samples_played();
-                    None
-                }
-                ReadSample::Empty => None,
-            }
-        }
     }
 
     fn is_sample_rate_supported(
@@ -1072,9 +905,10 @@ mod cpal_impl {
 
 #[cfg(not(any(
     target_os = "macos",
-    target_os = "linux",
     target_os = "android",
-    target_os = "windows"
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio"),
+    all(target_os = "linux", feature = "pulse-audio")
 )))]
 mod placeholder_impl {
     use super::*;
@@ -1113,29 +947,25 @@ mod placeholder_impl {
 // Re-export the appropriate implementation
 #[cfg(any(
     target_os = "macos",
-    target_os = "linux",
     target_os = "android",
-    target_os = "windows"
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
 ))]
 pub use cpal_impl::AudioPlayer;
 
 #[cfg(all(
-    test,
-    feature = "ffmpeg",
-    any(
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "windows"
-    )
+    target_os = "linux",
+    feature = "pulse-audio",
+    not(feature = "device-audio")
 ))]
-pub(crate) use cpal_impl::OutputPump;
+pub use crate::pulse_audio::PulsePlayer as AudioPlayer;
 
 #[cfg(not(any(
     target_os = "macos",
-    target_os = "linux",
     target_os = "android",
-    target_os = "windows"
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio"),
+    all(target_os = "linux", feature = "pulse-audio")
 )))]
 pub use placeholder_impl::AudioPlayer;
 
