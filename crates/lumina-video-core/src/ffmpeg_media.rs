@@ -294,6 +294,20 @@ fn is_network_location(location: &str) -> bool {
         .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
 }
 
+const LIVE_ANALYZE_US: &str = "1000000";
+const LIVE_PROBE_BYTES: &str = "1000000";
+
+fn is_live_tuner_location(location: &str) -> bool {
+    let Some((scheme, rest)) = location.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    rest.split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|p| p.starts_with("freq=") || p.starts_with("msys=")))
+}
+
 impl DemuxerProvider for FfmpegDemuxerProvider {
     fn name(&self) -> &str {
         "ffmpeg"
@@ -320,6 +334,10 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         if is_network_location(location) {
             options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
             options.set("timeout", NETWORK_READ_TIMEOUT_US);
+        }
+        if is_live_tuner_location(location) {
+            options.set("analyzeduration", LIVE_ANALYZE_US);
+            options.set("probesize", LIVE_PROBE_BYTES);
         }
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
@@ -1127,6 +1145,16 @@ fn ass_text(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tuner_url_gets_the_short_live_probe_and_a_file_or_server_url_does_not() {
+        use super::is_live_tuner_location as live;
+        assert!(live("http://10.0.0.2:8875/?src=1&freq=10773&msys=dvbs2"));
+        assert!(!live("http://media.example/Videos/1/stream?static=true"));
+        assert!(!live("https://10.0.0.2/?freq=1&msys=dvbs2"));
+        assert!(!live("file:///a.ts"));
+        assert!(!live("/tmp/a.ts"));
+    }
+
     use super::*;
 
     #[test]
