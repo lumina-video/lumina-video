@@ -294,8 +294,17 @@ fn is_network_location(location: &str) -> bool {
         .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
 }
 
-const LIVE_ANALYZE_US: &str = "1000000";
-const LIVE_PROBE_BYTES: &str = "1000000";
+const LIVE_GOP_US: u64 = 960_000;
+const LIVE_PMT_REPEAT_US: u64 = 500_000;
+const LIVE_MAX_BYTES_PER_SEC: u64 = 2_000_000;
+
+fn live_analyze_us() -> u64 {
+    LIVE_GOP_US + LIVE_PMT_REPEAT_US
+}
+
+fn live_probe_bytes() -> u64 {
+    live_analyze_us() * LIVE_MAX_BYTES_PER_SEC / 1_000_000
+}
 
 fn is_live_tuner_location(location: &str) -> bool {
     let Some((scheme, rest)) = location.split_once("://") else {
@@ -336,8 +345,8 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
             options.set("timeout", NETWORK_READ_TIMEOUT_US);
         }
         if is_live_tuner_location(location) {
-            options.set("analyzeduration", LIVE_ANALYZE_US);
-            options.set("probesize", LIVE_PROBE_BYTES);
+            options.set("analyzeduration", &live_analyze_us().to_string());
+            options.set("probesize", &live_probe_bytes().to_string());
         }
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
@@ -1145,6 +1154,70 @@ fn ass_text(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn streams_with_parameters(file: &std::path::Path, analyze_us: u64, probe_bytes: u64) -> (usize, usize) {
+        let mut options = ffmpeg::Dictionary::new();
+        options.set("analyzeduration", &analyze_us.to_string());
+        options.set("probesize", &probe_bytes.to_string());
+        let input = ffmpeg::format::input_with_dictionary(file, options).expect("open");
+        let video = input
+            .streams()
+            .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+            .filter(|s| {
+                ffmpeg::codec::context::Context::from_parameters(s.parameters())
+                    .ok()
+                    .and_then(|c| c.decoder().video().ok())
+                    .is_some_and(|v| v.width() > 0)
+            })
+            .count();
+        let audio = input
+            .streams()
+            .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
+            .filter(|s| {
+                ffmpeg::codec::context::Context::from_parameters(s.parameters())
+                    .ok()
+                    .and_then(|c| c.decoder().audio().ok())
+                    .is_some_and(|a| a.rate() > 0)
+            })
+            .count();
+        (video, audio)
+    }
+
+    fn late_audio_ts(late_secs: f64) -> Option<std::path::PathBuf> {
+        let path = std::env::temp_dir().join(format!("lumina-live-probe-{}.ts", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=6"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+            .args(["-itsoffset", &late_secs.to_string(), "-f", "lavfi", "-i", "sine=frequency=880:duration=5"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "mp2", "-f", "mpegts"])
+            .arg(&path)
+            .status()
+            .ok()?
+            .success();
+        ok.then_some(path)
+    }
+
+    #[test]
+    fn the_live_probe_still_finds_a_second_audio_track_that_starts_a_pmt_repeat_after_the_first_key_frame() {
+        let Some(file) = late_audio_ts(1.2) else {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        };
+        ffmpeg::init().unwrap();
+        let found = streams_with_parameters(&file, super::live_analyze_us(), super::live_probe_bytes());
+        let too_short = streams_with_parameters(&file, 500_000, 500_000);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(found, (1, 2), "derived probe {} us", super::live_analyze_us());
+        assert!(too_short.1 < 2, "a 0.5 s probe should miss the late track: {too_short:?}");
+    }
+
+    #[test]
+    fn the_live_probe_is_one_gop_plus_the_longest_pmt_repeat() {
+        assert_eq!(super::live_analyze_us(), 1_460_000);
+        assert_eq!(super::live_probe_bytes(), 2_920_000);
+    }
+
     #[test]
     fn a_tuner_url_gets_the_short_live_probe_and_a_file_or_server_url_does_not() {
         use super::is_live_tuner_location as live;
