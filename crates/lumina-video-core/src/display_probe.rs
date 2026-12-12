@@ -23,7 +23,7 @@ fn luminance_code(cv: u8) -> f32 {
 pub fn parse_edid_hdr(edid: &[u8]) -> Option<EdidHdr> {
     let mut out = EdidHdr::default();
     let mut found = false;
-    for block in edid.chunks_exact(128).skip(1) {
+    for block in edid.as_chunks::<128>().0.iter().skip(1) {
         if block.first() != Some(&CTA_EXTENSION) {
             continue;
         }

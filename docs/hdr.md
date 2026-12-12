@@ -295,6 +295,7 @@ Read only checks on the box: the NVIDIA GeForce RTX 2060 reports a 3840x1080 des
 3. Colour accuracy of profile 5 against a Dolby reference, for lack of licensed streams.
 4. HDR output on Linux compositors other than Hyprland, on Mesa drivers, on X11, and on a display that lists HLG.
 5. The light that left the panel: no meter was used, so nits below are the signal sent, not measured luminance.
+6. HDR through eframe: egui-wgpu 0.36 always configures the surface with the `Auto` colour space and an 8 bit format, so an egui app that embeds lumina stays SDR. The example below creates its own swapchain.
 
 ## Real display check on Linux (Hyprland, NVIDIA)
 
@@ -308,6 +309,8 @@ Nothing in Hyprland's configuration was changed. The chain that switches the lin
 2. The NVIDIA Vulkan driver binds `wp_color_manager_v1` itself and sends a parametric image description for the surface: `set_primaries_named(bt2020)`, `set_tf_named(st2084_pq)`, and the mastering primaries, mastering luminance, MaxCLL and MaxFALL from `vkSetHdrMetadataEXT` when the app set it.
 3. With the surface fullscreen, `cm_auto_hdr` switches the connector to `Colorspace = BT2020_RGB` and an `HDR_OUTPUT_METADATA` blob with EOTF PQ. Hyprland fills that blob from the panel's EDID (400 nits, MaxCLL 400, MaxFALL 248), not from the client's metadata.
 4. When the window closes, the connector returns to `Colorspace = Default` and no metadata.
+
+The switch needs the surface to be fullscreen. Two later runs, made while another window was open on the same workspace, were placed tiled (1278x1394) instead of fullscreen; the swapchain and image description were the same, and the connector stayed `Default` with no metadata, so the PQ signal was shown through Hyprland's own SDR conversion. That is the `cm_auto_hdr` rule, not a lumina setting.
 
 So on this stack an app needs no Wayland code: the swapchain colour space is the whole request. Before this change lumina had no way to make that request (the `DisplayCaps` side existed, the swapchain side was left to the app with no helper), and with egui's default surface (`Auto` colour space, 8 bit) the output stays SDR.
 
@@ -328,7 +331,7 @@ The example copies the swapchain image back after one second and compares sample
 | step | 2000, 4000, 10000 nits | 668 | 401.5 |
 | red, green, blue | 203 nits, BT.2020 primaries | 594 on its channel, 2 or 0 on the others | 202.9 |
 
-Worst difference from the CPU reference over all samples: 0.8 codes of 1023. The same numbers came from the HDR10 clip (x265, with mastering display and content light SEI) decoded by FFmpeg.
+Worst difference from the CPU reference over all samples: 0.8 codes of 1023. The HDR10 clip (x265 at CRF 4, with mastering display and content light SEI) decoded by FFmpeg gave the same steps and clipped at the same 401.5 nits; its worst difference against the reference of the uncompressed chart was 2.6 codes, and 3.2 for the HLG clip, which is the encoder's loss.
 
 HLG chart on the same panel: the panel does not list HLG, so `display_caps` gives `hdr10(400)` and the plan applies the HLG OOTF for a 400 nit display (system gamma 1.03) and writes PQ. HLG signal 0.5 came out at 30.7 nits, 0.75 (reference white) at 101 nits and 1.0 at 401.5 nits, all within 0.8 codes of the CPU reference.
 
