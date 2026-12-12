@@ -88,6 +88,17 @@ Audio output is not connected on Windows yet: the decoder produces PCM through `
 - **Decode**: FFmpeg software decode through the provider traits. Hardware decode on Linux is the hwmedia work and is not part of this build.
 - **Audio**: cpal output (ALSA backend on desktop).
 
+### Linux HDR output on a real display (Hyprland, NVIDIA)
+
+Tested on 12 December 2026 on a Samsung Odyssey G95SD (DisplayPort, EDID: PQ and SDR, no HLG, 400 nit peak) driven by an NVIDIA RTX PRO 6000 Blackwell, driver 595.112.07, Hyprland 0.55.2 with `render:cm_auto_hdr = 1`, Vulkan through wgpu 30. The app is `crates/lumina-video-core/examples/hdr_display.rs`; details and numbers are in [hdr.md](hdr.md).
+
+| Check | Result |
+|---|---|
+| HDR10 chart and HDR10 clip | passed: the link switched to PQ and BT.2020 while the window was fullscreen and back to SDR after, samples within 0.8 codes of the CPU reference, highlights tone mapped to 400 nits |
+| HLG chart and HLG clip | passed: shown as PQ at 400 nits through the HLG OOTF, because the panel does not list HLG |
+| SDR | passed: 8 bit sRGB swapchain, the link stayed SDR, shader output bit identical to before |
+| Compared with mpv 0.40 (gpu-next) | same link state; mpv's curve adapts to the measured scene peak and leaves the mid tones darker than lumina's BT.2390, which keeps levels below its knee unchanged |
+
 ### Linux MoQ live streaming (local relay run)
 
 Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crates/lumina-video/Cargo.toml`, built with `cargo install --locked`), ffmpeg publishing fMP4 through `moq publish ... fmp4` (H.264 640x360 30fps plus 48 kHz mono audio), and `crates/lumina-video-demo/examples/play_url.rs` in a headless sway with a private PipeWire null sink and the software Vulkan renderer. Pause and resume are driven by `PLAY_URL_PAUSE_AT` and `PLAY_URL_RESUME_AT` (seconds). One 60 second run per codec, pause at 25 s and resume at 30 s, on one machine over loopback. Not tested on a real network or with jitter or loss.

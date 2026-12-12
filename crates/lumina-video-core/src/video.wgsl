@@ -76,7 +76,7 @@ fn bt2390(e: f32) -> f32 {
     let etw = params.tone.codes.z;
     let etb = params.tone.codes.w;
     let range = max(ew - eb, 0.000001);
-    let e1 = (e - eb) / range;
+    let e1 = min((e - eb) / range, 1.0);
     let max_lum = (etw - eb) / range;
     let min_lum = (etb - eb) / range;
     let ks = 1.5 * max_lum - 0.5;

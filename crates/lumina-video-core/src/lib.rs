@@ -24,6 +24,7 @@ pub mod audio_policy;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;
+pub mod display_probe;
 #[cfg(all(
     feature = "ffmpeg",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -122,3 +123,11 @@ pub mod zero_copy;
     target_os = "android"
 ))]
 pub mod gpu_video;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+pub mod hdr_surface;
