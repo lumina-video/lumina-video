@@ -96,6 +96,7 @@ struct AudioHandleInner {
     bitstream: AtomicBool,
     speed_bits: AtomicU32,
     media_elapsed_q16: AtomicU64,
+    output_delay_us: AtomicU64,
 }
 
 impl AudioHandle {
@@ -118,6 +119,7 @@ impl AudioHandle {
                 bitstream: AtomicBool::new(false),
                 speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 media_elapsed_q16: AtomicU64::new(0),
+                output_delay_us: AtomicU64::new(0),
             }),
         }
     }
@@ -366,6 +368,16 @@ impl AudioHandle {
     }
 
     /// Returns true when cpal callback detects sustained ring buffer underrun.
+    pub fn output_delay(&self) -> Duration {
+        Duration::from_micros(self.inner.output_delay_us.load(Ordering::Relaxed))
+    }
+
+    pub fn set_output_delay(&self, delay: Duration) {
+        self.inner
+            .output_delay_us
+            .store(delay.as_micros() as u64, Ordering::Relaxed);
+    }
+
     pub fn is_audio_stalled(&self) -> bool {
         self.inner.audio_stalled.load(Ordering::Acquire)
     }
@@ -872,7 +884,7 @@ mod cpal_impl {
                 move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                     let ts = info.timestamp();
                     let delay = ts.playback.saturating_duration_since(ts.callback);
-                    pump.set_device_delay_samples(device_delay_samples(delay, samples_per_sec));
+                    pump.set_device_delay(delay, device_delay_samples(delay, samples_per_sec));
                     pump.fill_with(data, playing.load(Ordering::Acquire), T::from_sample);
                 },
                 |err| tracing::error!("cpal audio error: {err}"),

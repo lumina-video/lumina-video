@@ -33,8 +33,9 @@ impl OutputPump {
         }
     }
 
-    pub(crate) fn set_device_delay_samples(&mut self, samples: u64) {
+    pub(crate) fn set_device_delay(&mut self, delay: std::time::Duration, samples: u64) {
         self.device_delay_samples = samples;
+        self.handle.set_output_delay(delay);
     }
 
     fn flush_pending(&mut self) {

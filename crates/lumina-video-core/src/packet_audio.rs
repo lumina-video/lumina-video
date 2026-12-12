@@ -159,6 +159,109 @@ impl PacketAudio {
     pub fn position(&self) -> Duration {
         self.handle.position()
     }
+
+    pub fn metrics(&self) -> crate::audio_ring_buffer::RingBufferMetrics {
+        self.producer.metrics()
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ))]
+    pub fn open_null(decoder: Box<dyn AudioDecode>, handle: AudioHandle, speed: f32) -> PacketAudio {
+        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(Self::ring_config());
+        let output = NullOutput::spawn(consumer, handle.clone(), speed);
+        PacketAudio::new(decoder, producer, handle, Box::new(output))
+    }
+}
+
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
+struct NullOutput {
+    playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
+impl NullOutput {
+    const TICK: Duration = Duration::from_millis(5);
+
+    fn spawn(
+        consumer: crate::audio_ring_buffer::RingBufferConsumer,
+        handle: AudioHandle,
+        speed: f32,
+    ) -> NullOutput {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let playing = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (p, s) = (playing.clone(), stop.clone());
+        let per_sec = f64::from(OUTPUT_RATE) * f64::from(speed.max(0.01));
+        let _ = std::thread::Builder::new()
+            .name("lumina-null-audio".into())
+            .spawn(move || {
+                let mut pump = crate::audio_pump::OutputPump::new(
+                    consumer,
+                    handle,
+                    usize::from(OUTPUT_CHANNELS),
+                );
+                let mut last = std::time::Instant::now();
+                let mut owed = 0.0f64;
+                let mut buffer = Vec::new();
+                while !s.load(Ordering::Acquire) {
+                    std::thread::sleep(Self::TICK);
+                    let now = std::time::Instant::now();
+                    owed += now.duration_since(last).as_secs_f64() * per_sec;
+                    last = now;
+                    let frames = owed.floor() as usize;
+                    owed -= frames as f64;
+                    buffer.resize(frames * usize::from(OUTPUT_CHANNELS), 0.0f32);
+                    pump.fill_with(&mut buffer, p.load(Ordering::Acquire), |v| v);
+                }
+            });
+        NullOutput { playing, stop }
+    }
+}
+
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
+impl Transport for NullOutput {
+    fn play(&mut self) {
+        self.playing
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn pause(&mut self) {
+        self.playing
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
+impl Drop for NullOutput {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +434,41 @@ mod tests {
         let (mut empty, _) = audio(Vec::new());
         empty.finish().unwrap();
         assert!(empty.is_drained());
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ))]
+    #[test]
+    fn the_null_output_plays_the_ring_at_the_output_rate_and_moves_the_clock() {
+        let decoder = Fake {
+            blocks: Arc::new(Mutex::new(
+                vec![Block {
+                    pts: Duration::from_secs(3),
+                    frames: 48_000,
+                }]
+                .into(),
+            )),
+            flushes: Arc::new(Mutex::new(0)),
+        };
+        let mut a = PacketAudio::open_null(Box::new(decoder), AudioHandle::new(), 1.0);
+        a.push(&packet()).unwrap();
+        a.start();
+        std::thread::sleep(Duration::from_millis(300));
+        let at = a.position();
+        assert!(
+            at > Duration::from_millis(3150) && at < Duration::from_millis(3600),
+            "{at:?}"
+        );
+        a.pause();
+        std::thread::sleep(Duration::from_millis(50));
+        let paused = a.position();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(a.position(), paused);
+        assert!(a.metrics().total_read > 0);
     }
 
     #[test]
