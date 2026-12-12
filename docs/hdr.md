@@ -22,6 +22,8 @@ Lumina does not:
 
 The app reads the display, switches it, and tells lumina the result with `DisplayCaps` and the current target.
 
+For apps that want help with that, `display_probe` and `hdr_surface` in `lumina-video-core` are optional helpers the app calls itself: `parse_edid_hdr` reads the CTA 861 HDR static metadata and colorimetry blocks, `display_caps` turns the EDID and the surface colour spaces into `DisplayCaps`, `surface_format_for` picks the swapchain format and colour space for those caps, `output_hdr_metadata` builds the static metadata for what lumina will write (after tone mapping, not the source's), and on Linux `open_device_with_hdr_metadata` and `set_hdr_metadata` enable `VK_EXT_hdr_metadata` and set it on the app's swapchain. The app still creates and owns the surface.
+
 ## ColourInfo
 
 One value per stream, plus a new value on a frame when anything in it changes. It is plain data in `lumina-video-core` (`colour.rs`), with no GPU or FFmpeg types in it.
@@ -258,7 +260,7 @@ Lumina renders into the target format the app created and the encoding in `Displ
 
 | Platform | App creates | `DisplayCaps` the app passes | Verified here |
 |---|---|---|---|
-| Linux | a PQ capable swapchain and the DRM link state, in the app | `hdr10(peak)` with target `Pq`, or `sdr()` | the render half with lavapipe; the DRM half is the app's and was not run |
+| Linux | a PQ capable swapchain (`Rgb10a2Unorm` with `Bt2100Pq`), in the app; on Wayland the driver and compositor switch the link | `hdr10(peak)` with target `Pq`, or `sdr()` | on a real HDR display, see below |
 | macOS | `CAMetalLayer` with `wantsExtendedDynamicRangeContent` and an extended linear colour space, format `Rgba16Float` | `scrgb(peak)` with `sdr_white_nits` | the `Rgba16Float` render on the Mac's Metal GPU; no window was opened, so the display EDR behaviour is unverified |
 | iOS | the same EDR layer on a `CAMetalLayer` | `scrgb(headroom_nits)` | code and compile check only: the iOS target check fails on main as well, in the audio modules, and is unchanged by this work |
 | Windows | a DXGI swapchain with `R10G10B10A2` and `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, or `R16G16B16A16_FLOAT` with `G10_NONE_P709` | `hdr10(peak)` or `scrgb(peak)` | code and compile check only: the crate hits the same audio module errors as main on the test box, and no HDR display is attached there (see below) |
@@ -279,7 +281,7 @@ Read only checks on the box: the NVIDIA GeForce RTX 2060 reports a 3840x1080 des
 | Platform | Status |
 |---|---|
 | Linux render path | verified with the lavapipe software renderer |
-| Linux DRM and compositor HDR output | not lumina's job, nothing run |
+| Linux DRM and compositor HDR output | verified on Hyprland with NVIDIA on a real display, see below |
 | macOS render path | verified on the Metal GPU, headless |
 | macOS EDR on a real window | code and compile check only |
 | iOS | code and compile check only, and the iOS target does not build on main for reasons in the audio modules |
@@ -291,4 +293,79 @@ Read only checks on the box: the NVIDIA GeForce RTX 2060 reports a 3840x1080 des
 1. True Dolby Vision output on any platform.
 2. The Dolby Vision enhancement layer (FEL reconstruction).
 3. Colour accuracy of profile 5 against a Dolby reference, for lack of licensed streams.
-4. HDR display output on Linux, which belongs to the app.
+4. HDR output on Linux compositors other than Hyprland, on Mesa drivers, on X11, and on a display that lists HLG.
+5. The light that left the panel: no meter was used, so nits below are the signal sent, not measured luminance.
+
+## Real display check on Linux (Hyprland, NVIDIA)
+
+Run on 12 December 2026. Display: Samsung Odyssey G95SD on DisplayPort, 5120x1440 at 120 Hz. Its EDID HDR static metadata block lists SDR and PQ (no HLG), a desired maximum of 400 nits and a frame average of 248 nits, and the colorimetry block lists BT.2020 RGB. GPU: NVIDIA RTX PRO 6000 Blackwell, driver 595.112.07, Vulkan 1.4. Compositor: Hyprland 0.55.2, output configured SDR, `render:cm_enabled = 1` and `render:cm_auto_hdr = 1`. Every run was fullscreen for 5 seconds, one at a time, decode on the CPU.
+
+### How the output reaches HDR
+
+Nothing in Hyprland's configuration was changed. The chain that switches the link, read from `WAYLAND_DEBUG=client` and from the kernel connector properties:
+
+1. The app creates a Vulkan swapchain with `VK_FORMAT_A2B10G10R10_UNORM_PACK32` (wgpu `Rgb10a2Unorm`) and `VK_COLOR_SPACE_HDR10_ST2084_EXT` (wgpu `SurfaceColorSpace::Bt2100Pq`, which enables `VK_EXT_swapchain_colorspace`).
+2. The NVIDIA Vulkan driver binds `wp_color_manager_v1` itself and sends a parametric image description for the surface: `set_primaries_named(bt2020)`, `set_tf_named(st2084_pq)`, and the mastering primaries, mastering luminance, MaxCLL and MaxFALL from `vkSetHdrMetadataEXT` when the app set it.
+3. With the surface fullscreen, `cm_auto_hdr` switches the connector to `Colorspace = BT2020_RGB` and an `HDR_OUTPUT_METADATA` blob with EOTF PQ. Hyprland fills that blob from the panel's EDID (400 nits, MaxCLL 400, MaxFALL 248), not from the client's metadata.
+4. When the window closes, the connector returns to `Colorspace = Default` and no metadata.
+
+So on this stack an app needs no Wayland code: the swapchain colour space is the whole request. Before this change lumina had no way to make that request (the `DisplayCaps` side existed, the swapchain side was left to the app with no helper), and with egui's default surface (`Auto` colour space, 8 bit) the output stays SDR.
+
+mpv 0.40 with libplacebo 7.349 and the user's `gpu-next`, `waylandvk`, `target-colorspace-hint` settings asks for the same thing: `Picked surface configuration 30: VK_FORMAT_A2R10G10B10_UNORM_PACK32 + VK_COLOR_SPACE_HDR10_ST2084_EXT`, with `VK_EXT_hdr_metadata` enabled. Its image description from the driver carries the source's values (`set_max_cll(1000)`, `set_mastering_luminance(0, 1000)`); lumina's carries the values after its tone mapping (`set_max_cll(400)`, `set_mastering_luminance(0, 400)`). The connector state was the same for both. The kernel log showed no Xid or DRM error during any run.
+
+### What lumina wrote, read back from the swapchain
+
+The example copies the swapchain image back after one second and compares sample points with the CPU reference in `tonemap.rs`. PQ chart mastered at 1000 nits (MaxCLL 1000), tone mapped by BT.2390 to the 400 nit panel:
+
+| Patch | Source | Written (10 bit PQ code) | As nits |
+|---|---|---|---|
+| step | 0.1 nits | 63 | 0.1 |
+| step | 10 nits | 307 | 10.1 |
+| step | 100 nits | 520 | 100.2 |
+| step | 203 nits (SDR white) | 594 | 202.9 |
+| step | 400 nits | 668 | 401.5 |
+| patch | 1000 nits | 668 | 401.5 |
+| step | 2000, 4000, 10000 nits | 668 | 401.5 |
+| red, green, blue | 203 nits, BT.2020 primaries | 594 on its channel, 2 or 0 on the others | 202.9 |
+
+Worst difference from the CPU reference over all samples: 0.8 codes of 1023. The same numbers came from the HDR10 clip (x265, with mastering display and content light SEI) decoded by FFmpeg.
+
+HLG chart on the same panel: the panel does not list HLG, so `display_caps` gives `hdr10(400)` and the plan applies the HLG OOTF for a 400 nit display (system gamma 1.03) and writes PQ. HLG signal 0.5 came out at 30.7 nits, 0.75 (reference white) at 101 nits and 1.0 at 401.5 nits, all within 0.8 codes of the CPU reference.
+
+mpv does it differently for HLG: it asks for `VK_COLOR_SPACE_HDR10_HLG_EXT` (`Picked surface configuration 31`), the driver sends `set_tf_named(hlg)`, and Hyprland converts HLG to PQ for the link itself. Lumina does the same when the app passes `DisplayCaps::hlg(400)` (`--caps hlg:400`): `Rgb10a2Unorm` with `Bt2100Hlg`, the plan is passthrough, the samples match the source codes within 0.8 codes, and the connector state is the same PQ link. Both routes worked; the probe picks the PQ route because the panel's EDID does not list HLG, so lumina's own OOTF for the panel's EDID peak decides the picture instead of the compositor's.
+
+SDR: with `DisplayCaps::sdr()` the example picks `Rgba8Unorm` with `Srgb`; the driver sends an sRGB image description and the connector stayed `Default` with no metadata.
+
+### What the real display showed, and the fix
+
+The first run wrote PQ code 674 (424 nits) for a 2000 nit step and 721 (649 nits) for 4000 nits on a 400 nit panel. The BT.2390 curve was evaluated past the mastering peak, where the Hermite spline rises again. The input is now clamped to the mastering peak before the curve, in `tonemap.rs` and `video.wgsl`. Tests: `bt2390_clips_signal_above_the_mastering_peak_to_the_target_peak` (CPU) and `pq_above_the_mastering_peak_never_exceeds_the_target_peak_on_a_pq_target` (GPU on lavapipe), both failing before the fix.
+
+Effect on SDR output: the SDR golden stills (`tonemapped` and `untonemapped` at 1280x720 and 390x844, and `hlg_to_sdr`) are byte identical to the previous revision on lavapipe. `pq_to_sdr` (a PQ source tone mapped to SDR) differs in 6 of 4096 pixels by at most 2 codes, at the brightest ramp pixels, which were above the 1000 nit mastering peak. SDR sources take the early return in the shader and are untouched.
+
+### Compared with mpv
+
+Both were captured with `grim`. On an HDR output Hyprland gives `grim` an 8 bit sRGB copy that it tone maps itself, so these numbers compare the two apps and are not what the panel showed.
+
+| Patch | lumina | mpv, default | mpv, `--target-peak=400` |
+|---|---|---|---|
+| 1 nit step | 25 | 11 | 7 |
+| 10 nit step | 93 | 62 | 53 |
+| 100 nit step | 208 | 161 | 143 |
+| 203 nit white patch | 241 255 255 | 199 223 211 | 179 197 188 |
+| 400 nit step and above | 255 | 255 from 1000 nits | 236 at 1000, 255 from 4000 |
+
+mpv computes the scene peak from the frame (`hdr-compute-peak`) and uses its own curve, so for this chart it maps more of the range below the panel peak and is darker in the mid tones in this capture. Lumina keeps every level below the BT.2390 knee (about 250 nits here) exactly where the source put it and rolls off only above it. Neither one clips below 400 nits. The two differ in tone curve choice; neither is wrong against the spec. `mpv` reported its target as `primaries bt.2020, gamma pq, max-luma 1000` for the PQ clip and `gamma hlg` for the HLG clip (`target-params` over IPC).
+
+What was not observed: the light from the panel (no meter), and whether the panel itself applies its own tone mapping on top (it receives 400 nit metadata from Hyprland in both cases).
+
+### Running it again
+
+```
+cargo run -p lumina-video-core --example hdr_display -- --chart pq --seconds 5
+cargo run -p lumina-video-core --example hdr_display -- --chart hlg --seconds 5
+cargo run -p lumina-video-core --example hdr_display -- --clip file.mp4 --seconds 5
+cargo run -p lumina-video-core --example hdr_display -- --chart pq --caps sdr
+python3 scripts/drm_hdr_state.py /dev/dri/card0 DP-1
+```
+
+The example prints the probed caps, the swapchain it asked for, the metadata it set, the plan and the sampled codes. `--caps hdr10:1000` or `--caps sdr` overrides the probe. `--connector` names the DRM connector whose EDID is read (default `DP-1`). `scripts/drm_hdr_state.py` prints the connector's `Colorspace` and `HDR_OUTPUT_METADATA` without taking DRM master, so it can run while the compositor owns the card.

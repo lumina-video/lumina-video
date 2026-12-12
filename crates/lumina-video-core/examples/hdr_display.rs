@@ -765,7 +765,7 @@ fn main() {
     let chart = match &opts.source {
         Source::PqChart => Some(false),
         Source::HlgChart => Some(true),
-        Source::Clip(_) => None,
+        Source::Clip(_) => Some(colour.transfer == Transfer::Hlg),
     };
     let mut app = App {
         opts,
