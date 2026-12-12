@@ -26,6 +26,54 @@ pub struct Headers {
     pub sets: Vec<Vec<u8>>,
     pub nal_length: usize,
     pub bit_depth: u8,
+    pub format: VideoFormat,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoFormat {
+    pub profile_idc: Option<u8>,
+    pub level_idc: Option<u8>,
+    pub chroma_format_idc: Option<u8>,
+    pub bit_depth: Option<u8>,
+}
+
+impl VideoFormat {
+    pub fn from_parameters(kind: NalCodec, profile: i32, level: i32) -> VideoFormat {
+        let profile_idc = match kind {
+            NalCodec::Avc => u8::try_from(profile & 0xff).ok(),
+            NalCodec::Hevc => u8::try_from(profile).ok(),
+        }
+        .filter(|p| *p > 0);
+        VideoFormat {
+            profile_idc,
+            level_idc: u8::try_from(level).ok().filter(|l| *l > 0),
+            chroma_format_idc: None,
+            bit_depth: None,
+        }
+    }
+
+    pub fn or(self, other: VideoFormat) -> VideoFormat {
+        VideoFormat {
+            profile_idc: self.profile_idc.or(other.profile_idc),
+            level_idc: self.level_idc.or(other.level_idc),
+            chroma_format_idc: self.chroma_format_idc.or(other.chroma_format_idc),
+            bit_depth: self.bit_depth.or(other.bit_depth),
+        }
+    }
+
+    pub fn with_profile_defaults(self, kind: NalCodec) -> VideoFormat {
+        let implied = match (kind, self.profile_idc) {
+            (NalCodec::Avc, Some(66 | 77 | 88 | 100)) => Some((1, 8)),
+            (NalCodec::Hevc, Some(1)) => Some((1, 8)),
+            (NalCodec::Hevc, Some(2)) => Some((1, 10)),
+            _ => None,
+        };
+        VideoFormat {
+            chroma_format_idc: self.chroma_format_idc.or(implied.map(|i| i.0)),
+            bit_depth: self.bit_depth.or(implied.map(|i| i.1)),
+            ..self
+        }
+    }
 }
 
 fn be16(data: &[u8], pos: usize) -> Option<usize> {
@@ -49,14 +97,21 @@ fn avcc_headers(private: &[u8]) -> Option<Headers> {
         pos += 2 + len;
     }
     let high_profile = matches!(private.get(1)?, 100 | 110 | 122 | 144);
-    let bit_depth = match private.get(pos + 1) {
-        Some(b) if high_profile => (b & 7) + 8,
-        _ => 8,
+    let tail = high_profile.then(|| private.get(pos..pos + 2)).flatten();
+    let bit_depth = match tail {
+        Some(t) => (t[1] & 7) + 8,
+        None => 8,
     };
     Some(Headers {
         sets,
         nal_length,
         bit_depth,
+        format: VideoFormat {
+            profile_idc: private.get(1).copied(),
+            level_idc: private.get(3).copied(),
+            chroma_format_idc: tail.map(|t| t[0] & 3),
+            bit_depth: tail.map(|_| bit_depth),
+        },
     })
 }
 
@@ -79,6 +134,12 @@ fn hvcc_headers(private: &[u8]) -> Option<Headers> {
         sets,
         nal_length,
         bit_depth,
+        format: VideoFormat {
+            profile_idc: Some(private.get(1)? & 0x1f),
+            level_idc: Some(*private.get(12)?),
+            chroma_format_idc: Some(private.get(16)? & 3),
+            bit_depth: Some(bit_depth),
+        },
     })
 }
 
@@ -90,6 +151,14 @@ pub fn headers_of(kind: NalCodec, extradata: &[u8]) -> Option<Headers> {
         NalCodec::Avc => avcc_headers(extradata),
         NalCodec::Hevc => hvcc_headers(extradata),
     }
+}
+
+pub fn format_of(kind: NalCodec, extradata: &[u8], profile: i32, level: i32) -> VideoFormat {
+    headers_of(kind, extradata)
+        .map(|h| h.format)
+        .unwrap_or_default()
+        .or(VideoFormat::from_parameters(kind, profile, level))
+        .with_profile_defaults(kind)
 }
 
 pub fn to_annex_b(data: &[u8], nal_length: usize, kind: NalCodec) -> Option<(Vec<u8>, bool)> {
@@ -161,6 +230,55 @@ mod tests {
         assert_eq!(h.nal_length, 4);
         assert_eq!(h.sets, vec![vec![0x67, 1, 2], vec![0x68, 9]]);
         assert_eq!(h.bit_depth, 12);
+        assert_eq!(
+            h.format,
+            VideoFormat {
+                profile_idc: Some(100),
+                level_idc: Some(31),
+                chroma_format_idc: Some(1),
+                bit_depth: Some(12),
+            }
+        );
+    }
+
+    #[test]
+    fn annex_b_extradata_falls_back_to_the_codec_parameters_and_the_profile() {
+        let ts_baseline = format_of(NalCodec::Avc, &[0, 0, 1, 0x67], 578, 10);
+        assert_eq!(
+            ts_baseline,
+            VideoFormat {
+                profile_idc: Some(66),
+                level_idc: Some(10),
+                chroma_format_idc: Some(1),
+                bit_depth: Some(8),
+            }
+        );
+        let ts_main = format_of(NalCodec::Hevc, &[0, 0, 1, 0x40], 1, 30);
+        assert_eq!(ts_main.chroma_format_idc, Some(1));
+        assert_eq!(ts_main.bit_depth, Some(8));
+        let unknown = format_of(NalCodec::Hevc, &[], -99, -99);
+        assert_eq!(unknown, VideoFormat::default());
+    }
+
+    #[test]
+    fn hvcc_headers_carry_profile_level_chroma_and_depth() {
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[1] = 2;
+        hvcc[12] = 153;
+        hvcc[16] = 0xfc | 2;
+        hvcc[17] = 0xf8 | 2;
+        hvcc[21] = 3;
+        let h = headers_of(NalCodec::Hevc, &hvcc).unwrap();
+        assert_eq!(
+            h.format,
+            VideoFormat {
+                profile_idc: Some(2),
+                level_idc: Some(153),
+                chroma_format_idc: Some(2),
+                bit_depth: Some(10),
+            }
+        );
     }
 
     #[test]

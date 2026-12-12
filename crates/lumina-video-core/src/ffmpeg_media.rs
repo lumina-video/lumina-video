@@ -242,6 +242,26 @@ fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
 
 pub struct FfmpegDemuxerProvider;
 
+pub fn video_format(stream: &StreamInfo) -> Option<crate::annexb::VideoFormat> {
+    let kind = crate::annexb::NalCodec::of(&stream.codec)?;
+    let (profile, level) = stream
+        .native
+        .get::<SharedParameters>()
+        .map(|shared| {
+            let params = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: params wraps an AVCodecParameters owned by the shared clone; profile and
+            // level are plain integers.
+            unsafe { ((*params.as_ptr()).profile, (*params.as_ptr()).level) }
+        })
+        .unwrap_or((-99, -99));
+    Some(crate::annexb::format_of(
+        kind,
+        &stream.extradata,
+        profile,
+        level,
+    ))
+}
+
 pub fn input_location(url: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     match url.strip_prefix("file://") {
@@ -1128,6 +1148,33 @@ fn ass_text(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_stream(file: &str) -> StreamInfo {
+        let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+        let demuxer = FfmpegDemuxerProvider.open(&path).expect("open");
+        let info = demuxer.info().clone();
+        info.best(StreamKind::Video).expect("video").clone()
+    }
+
+    #[test]
+    fn the_video_format_comes_from_the_container_without_a_video_decoder() {
+        use crate::annexb::VideoFormat;
+        let h264 = video_format(&video_stream("counter_h264.mkv")).unwrap();
+        assert_eq!(
+            h264,
+            VideoFormat {
+                profile_idc: Some(100),
+                level_idc: Some(20),
+                chroma_format_idc: Some(1),
+                bit_depth: Some(8),
+            }
+        );
+        let hevc = video_format(&video_stream("counter_hevc_10bit.mkv")).unwrap();
+        assert_eq!(hevc.profile_idc, Some(2));
+        assert_eq!(hevc.chroma_format_idc, Some(1));
+        assert_eq!(hevc.bit_depth, Some(10));
+        assert!(hevc.level_idc.is_some_and(|l| l > 0));
+    }
 
     #[test]
     fn file_urls_become_plain_paths() {
