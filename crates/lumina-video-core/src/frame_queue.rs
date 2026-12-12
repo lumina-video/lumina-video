@@ -2079,6 +2079,24 @@ impl FrameScheduler {
         }
     }
 
+    fn audio_master_due(
+        &self,
+        current_pos: Duration,
+        next_pts: Duration,
+        gap: Duration,
+    ) -> Option<bool> {
+        if !self.use_audio_as_sync_master || gap >= STALE_GAP_THRESHOLD {
+            return None;
+        }
+        let audio = self.audio_handle.as_ref()?;
+        if !audio.is_available() || audio.position_for_sync().is_zero() {
+            return None;
+        }
+        let current = self.current_frame.as_ref()?;
+        let half_step = next_pts.saturating_sub(current.pts) / 2;
+        Some(next_pts <= current_pos + half_step)
+    }
+
     fn audio_started_for_timing(&self) -> bool {
         self.audio_handle
             .as_ref()
@@ -2592,6 +2610,11 @@ impl FrameScheduler {
             // 3. We have no current frame (after seek) - accept ANY frame to restart clock.
             let audio_started = self.audio_started_for_timing();
             let gap = next_pts.abs_diff(current_pos);
+            if let Some(due) = self.audio_master_due(current_pos, next_pts, gap) {
+                if !due {
+                    return self.current_frame.clone();
+                }
+            }
             let ahead_tolerance = self.compute_ahead_tolerance(audio_started, gap, now);
             let accept_tolerance = ahead_tolerance.saturating_add(LIVE_ACCEPT_JITTER_TOLERANCE);
             let should_accept =
@@ -3549,6 +3572,94 @@ mod tests {
 
         assert_eq!(queue.len(), 2);
         assert!(!queue.is_full());
+    }
+
+    struct Rig {
+        scheduler: FrameScheduler,
+        queue: FrameQueue,
+        audio: crate::audio::AudioHandle,
+        next_pts: Duration,
+    }
+
+    const STEP: Duration = Duration::from_millis(40);
+
+    impl Rig {
+        fn new(first_video: Duration, audio_start: Duration) -> Rig {
+            let audio = crate::audio::AudioHandle::new();
+            audio.set_available(true);
+            audio.set_audio_format(48_000, 2);
+            audio.set_audio_base_pts(audio_start);
+            let mut scheduler = FrameScheduler::new();
+            scheduler.set_audio_handle(audio.clone());
+            scheduler.start();
+            Rig {
+                scheduler,
+                queue: FrameQueue::new(256),
+                audio,
+                next_pts: first_video,
+            }
+        }
+
+        fn decode(&mut self, frames: usize) {
+            for _ in 0..frames {
+                self.queue.push(make_test_frame(self.next_pts));
+                self.next_pts += STEP;
+            }
+        }
+
+        fn play_audio(&self, d: Duration) {
+            self.audio
+                .add_samples_played((d.as_secs_f64() * 48_000.0) as u64 * 2);
+        }
+
+        fn present(&mut self) -> Option<Duration> {
+            self.scheduler.get_next_frame(&self.queue).map(|f| f.pts)
+        }
+    }
+
+    #[test]
+    fn in_sync_frames_are_shown_within_one_step_of_the_audio_clock() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.decode(30);
+        assert_eq!(rig.present(), Some(Duration::ZERO));
+        let tick = Duration::from_micros(16_667);
+        let mut worst = Duration::ZERO;
+        for _ in 0..60 {
+            rig.play_audio(tick);
+            let shown = rig.present().unwrap();
+            let audio = rig.audio.position_for_sync();
+            worst = worst.max(shown.abs_diff(audio));
+        }
+        assert!(worst <= STEP, "worst offset {worst:?}");
+    }
+
+    #[test]
+    fn a_live_join_with_video_ahead_waits_for_the_audio_and_stays_in_sync() {
+        let lead = Duration::from_millis(6_700);
+        let mut rig = Rig::new(lead, Duration::ZERO);
+        rig.decode(8);
+        assert_eq!(rig.present(), Some(lead));
+        let tick = Duration::from_millis(20);
+        let mut waited = Duration::ZERO;
+        while rig.audio.position_for_sync() + STEP < lead {
+            rig.play_audio(tick);
+            waited += tick;
+            assert_eq!(rig.present(), Some(lead), "held at the first frame");
+            assert!(waited <= lead + STEP, "never caught up");
+        }
+        rig.decode(60);
+        let mut worst = Duration::ZERO;
+        for _ in 0..100 {
+            rig.play_audio(tick);
+            let shown = rig.present().unwrap();
+            worst = worst.max(shown.abs_diff(rig.audio.position_for_sync()));
+        }
+        assert!(worst <= STEP, "worst offset after the join {worst:?}");
+        assert!(
+            rig.scheduler.video_pts_bias.is_zero(),
+            "no rebase: {:?}",
+            rig.scheduler.video_pts_bias
+        );
     }
 
     #[test]
