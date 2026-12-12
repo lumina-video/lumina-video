@@ -37,130 +37,18 @@ const OUTPUT: OutputPreference = OutputPreference::Native;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 const OUTPUT: OutputPreference = OutputPreference::Cpu(HwFormat::Nv12);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Avc,
-    Hevc,
-}
+use crate::annexb::{headers_of, AnnexB, NalCodec as Kind};
 
-impl Kind {
-    fn of(codec: &str) -> Option<Kind> {
-        match codec {
-            "h264" => Some(Kind::Avc),
-            "hevc" | "h265" => Some(Kind::Hevc),
-            _ => None,
-        }
-    }
-
-    fn codec(self) -> Codec {
-        match self {
-            Kind::Avc => Codec::H264,
-            Kind::Hevc => Codec::Hevc,
-        }
-    }
-
-    fn is_key(self, nal_header: u8) -> bool {
-        match self {
-            Kind::Avc => nal_header & 0x1f == 5,
-            Kind::Hevc => (16..=23).contains(&((nal_header >> 1) & 0x3f)),
-        }
-    }
-}
-
-struct Headers {
-    sets: Vec<Vec<u8>>,
-    nal_length: usize,
-    bit_depth: u8,
-}
-
-fn be16(data: &[u8], pos: usize) -> Option<usize> {
-    Some(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize)
-}
-
-fn avcc_headers(private: &[u8]) -> Option<Headers> {
-    let nal_length = (private.get(4)? & 3) as usize + 1;
-    let mut sets = Vec::new();
-    let mut pos = 6;
-    for _ in 0..(private.get(5)? & 0x1f) {
-        let len = be16(private, pos)?;
-        sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
-        pos += 2 + len;
-    }
-    let pps = *private.get(pos)? as usize;
-    pos += 1;
-    for _ in 0..pps {
-        let len = be16(private, pos)?;
-        sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
-        pos += 2 + len;
-    }
-    let high_profile = matches!(private.get(1)?, 100 | 110 | 122 | 144);
-    let bit_depth = match private.get(pos + 1) {
-        Some(b) if high_profile => (b & 7) + 8,
-        _ => 8,
-    };
-    Some(Headers {
-        sets,
-        nal_length,
-        bit_depth,
-    })
-}
-
-fn hvcc_headers(private: &[u8]) -> Option<Headers> {
-    let nal_length = (private.get(21)? & 3) as usize + 1;
-    let arrays = *private.get(22)? as usize;
-    let mut sets = Vec::new();
-    let mut pos = 23;
-    for _ in 0..arrays {
-        let count = be16(private, pos + 1)?;
-        pos += 3;
-        for _ in 0..count {
-            let len = be16(private, pos)?;
-            sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
-            pos += 2 + len;
-        }
-    }
-    let bit_depth = (private.get(17)? & 7) + 8;
-    Some(Headers {
-        sets,
-        nal_length,
-        bit_depth,
-    })
-}
-
-fn headers_of(kind: Kind, extradata: &[u8]) -> Option<Headers> {
-    if extradata.first() != Some(&1) {
-        return None;
-    }
+fn hw_codec(kind: Kind) -> Codec {
     match kind {
-        Kind::Avc => avcc_headers(extradata),
-        Kind::Hevc => hvcc_headers(extradata),
+        Kind::Avc => Codec::H264,
+        Kind::Hevc => Codec::Hevc,
     }
-}
-
-fn to_annex_b(data: &[u8], nal_length: usize, kind: Kind) -> Option<(Vec<u8>, bool)> {
-    let mut out = Vec::with_capacity(data.len() + data.len() / 16 + 8);
-    let mut pos = 0;
-    let mut key = false;
-    while pos < data.len() {
-        let mut len = 0usize;
-        for byte in data.get(pos..pos + nal_length)? {
-            len = (len << 8) | *byte as usize;
-        }
-        pos += nal_length;
-        let nal = data.get(pos..pos + len)?;
-        key |= nal.first().is_some_and(|h| kind.is_key(*h));
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
-        pos += len;
-    }
-    Some((out, key))
 }
 
 struct Plan {
-    kind: Kind,
     config: VideoDecoderConfig,
-    nal_length: Option<usize>,
-    parameter_sets: Vec<u8>,
+    annex_b: AnnexB,
 }
 
 fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
@@ -177,12 +65,8 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         ));
     }
     let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
-    let parameter_sets = sets
-        .iter()
-        .flat_map(|set| [&[0u8, 0, 0, 1][..], set.as_slice()].concat())
-        .collect();
     let config = VideoDecoderConfig {
-        codec: kind.codec(),
+        codec: hw_codec(kind),
         width: stream.width,
         height: stream.height,
         bit_depth: 8,
@@ -197,10 +81,8 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         ..Default::default()
     };
     Ok(Plan {
-        kind,
         config,
-        nal_length: headers.map(|h| h.nal_length),
-        parameter_sets,
+        annex_b: AnnexB::new(kind, headers.as_ref()),
     })
 }
 
@@ -450,9 +332,7 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
             pending: VecDeque::new(),
             flush: None,
             draining: false,
-            kind: plan.kind,
-            nal_length: plan.nal_length,
-            parameter_sets: plan.parameter_sets,
+            annex_b: plan.annex_b,
             time_base: stream.time_base,
         }))
     }
@@ -463,9 +343,7 @@ struct HwmediaVideoDecode {
     pending: VecDeque<Chunk>,
     flush: Option<FlushId>,
     draining: bool,
-    kind: Kind,
-    nal_length: Option<usize>,
-    parameter_sets: Vec<u8>,
+    annex_b: AnnexB,
     time_base: (i32, i32),
 }
 
@@ -474,18 +352,10 @@ impl HwmediaVideoDecode {
         let ticks = packet.pts.or(packet.dts).unwrap_or(0);
         let pts_us = ticks_to_duration(ticks, self.time_base)
             .map_or(0, |d| d.as_micros().min(i64::MAX as u128) as i64);
-        let (data, key) = match self.nal_length {
-            Some(nal_length) => {
-                let (mut data, scanned) = to_annex_b(packet.bytes(), nal_length, self.kind)
-                    .ok_or_else(|| MediaError::Decode("malformed length prefixed sample".into()))?;
-                let key = scanned || packet.keyframe;
-                if key {
-                    data.splice(0..0, self.parameter_sets.iter().copied());
-                }
-                (data, key)
-            }
-            None => (packet.bytes().to_vec(), packet.keyframe),
-        };
+        let (data, key) = self
+            .annex_b
+            .access_unit(packet.bytes(), packet.keyframe)
+            .map_err(MediaError::Decode)?;
         Ok(Chunk::new(data, pts_us, key))
     }
 
