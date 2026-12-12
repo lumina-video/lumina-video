@@ -581,7 +581,9 @@ impl SyncMetrics {
         self.inner.decode_stall_count.store(0, Ordering::Relaxed);
         self.inner.network_stall_count.store(0, Ordering::Relaxed);
         self.inner.underruns_reported.store(0, Ordering::Relaxed);
-        self.inner.decode_stalls_reported.store(0, Ordering::Relaxed);
+        self.inner
+            .decode_stalls_reported
+            .store(0, Ordering::Relaxed);
         self.inner
             .network_stalls_reported
             .store(0, Ordering::Relaxed);
@@ -944,8 +946,13 @@ mod tests {
             m.inner.decode_stall_count.fetch_add(1, Ordering::Relaxed);
         }
         assert!(m.report_events(t0 + 400_000).is_none());
-        let line = m.report_events(t0 + 1_000_000).expect("a report after a second");
-        assert!(line.contains("Buffer underruns: 25, decode stalls: 25"), "{line}");
+        let line = m
+            .report_events(t0 + 1_000_000)
+            .expect("a report after a second");
+        assert!(
+            line.contains("Buffer underruns: 25, decode stalls: 25"),
+            "{line}"
+        );
         assert!(m.report_events(t0 + 1_500_000).is_none());
         m.inner.underrun_count.fetch_add(1, Ordering::Relaxed);
         let line = m.report_events(t0 + 2_100_000).unwrap();
