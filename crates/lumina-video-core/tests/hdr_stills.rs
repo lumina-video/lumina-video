@@ -282,6 +282,61 @@ fn pq_to_scrgb_float_target_matches_the_cpu_reference_at_known_nits() {
     }
 }
 
+#[test]
+fn pq_above_the_mastering_peak_never_exceeds_the_target_peak_on_a_pq_target() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter with 16 bit textures, skipping");
+        return;
+    };
+    let (w, h) = (64u32, 16u32);
+    let tone = ToneParams {
+        source: Transfer::Pq,
+        output: OutputEncoding::Pq,
+        tone_map: true,
+        gamut: false,
+        source_peak: 1000.0,
+        source_min: 0.0001,
+        target_peak: 400.0,
+        target_min: 0.0,
+        sdr_white: 203.0,
+        hlg_gamma: 1.2,
+    };
+    let levels = [1000.0f32, 2000.0, 4000.0, 10000.0];
+    let mut luma = vec![0u16; (w * h) as usize];
+    let uv = vec![512u16 << 6; ((w / 2) * (h / 2) * 2) as usize];
+    for x in 0..w {
+        let code = pq_inverse_eotf(levels[(x as usize * levels.len()) / w as usize]);
+        for y in 0..h {
+            luma[(y * w + x) as usize] = ((64.0 + 876.0 * code).round() as u16) << 6;
+        }
+    }
+    let frame = CpuFrame::new(
+        PixelFormat::P010,
+        w,
+        h,
+        vec![plane16(&luma, w as usize), plane16(&uv, w as usize)],
+    );
+    let data = render_to(
+        &device,
+        &queue,
+        &frame,
+        Some(tone),
+        wgpu::TextureFormat::Rgba16Float,
+        8,
+    );
+    let ceiling = pq_inverse_eotf(400.0) + 0.002;
+    for (i, nits) in levels.iter().enumerate() {
+        let x = (i as u32 * w) / levels.len() as u32 + 4;
+        let at = ((h / 2 * w + x) * 8) as usize;
+        let got = f16_to_f32(u16::from_le_bytes([data[at], data[at + 1]]));
+        assert!(
+            got <= ceiling,
+            "{nits} nits came out at PQ {got} ({} nits), above the 400 nit target",
+            lumina_video_core::tonemap::pq_eotf(got)
+        );
+    }
+}
+
 fn code10(plane: &Plane, index: usize) -> u16 {
     let at = index * 2;
     u16::from_le_bytes([plane.data[at], plane.data[at + 1]])

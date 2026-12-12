@@ -31,7 +31,7 @@ pub fn bt2390(e: f32, source_peak: f32, source_min: f32, target_peak: f32, targe
     let etw = pq_inverse_eotf(target_peak);
     let etb = pq_inverse_eotf(target_min);
     let range = (ew - eb).max(1e-6);
-    let e1 = (e - eb) / range;
+    let e1 = ((e - eb) / range).min(1.0);
     let max_lum = (etw - eb) / range;
     let min_lum = (etb - eb) / range;
     let ks = 1.5 * max_lum - 0.5;
@@ -292,6 +292,23 @@ mod tests {
         }
         assert!(close(pq_eotf(1.0), 10000.0, 1.0));
         assert_eq!(pq_eotf(0.0), 0.0);
+    }
+
+    #[test]
+    fn bt2390_clips_signal_above_the_mastering_peak_to_the_target_peak() {
+        let (sp, sm, tp, tm) = (1000.0, 0.0001, 400.0, 0.0);
+        let target = pq_inverse_eotf(tp);
+        let mut last = 0.0;
+        for nits in [1000.0f32, 1500.0, 2000.0, 4000.0, 10000.0] {
+            let m = bt2390(pq_inverse_eotf(nits), sp, sm, tp, tm);
+            assert!(
+                m <= target + 1e-4,
+                "{nits} nits mapped to {} nits, above the {tp} nit target",
+                pq_eotf(m)
+            );
+            assert!(m >= last - 1e-6, "not monotonic at {nits} nits");
+            last = m;
+        }
     }
 
     #[test]
