@@ -123,3 +123,11 @@ pub mod zero_copy;
     target_os = "android"
 ))]
 pub mod gpu_video;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+pub mod hdr_surface;
