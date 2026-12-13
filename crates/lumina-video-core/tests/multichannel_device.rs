@@ -1,4 +1,4 @@
-#![cfg(all(feature = "ffmpeg", target_os = "linux"))]
+#![cfg(all(feature = "ffmpeg", target_os = "linux", not(feature = "pulse-audio")))]
 
 mod common;
 

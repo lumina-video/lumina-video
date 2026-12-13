@@ -900,18 +900,6 @@ mod cpal_impl {
         (delay.as_micros() as u64).saturating_mul(samples_per_sec) / 1_000_000
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn the_device_delay_counts_interleaved_samples_still_queued_in_the_server() {
-            assert_eq!(device_delay_samples(Duration::from_millis(250), 96_000), 24_000);
-            assert_eq!(device_delay_samples(Duration::ZERO, 96_000), 0);
-            assert_eq!(device_delay_samples(Duration::from_micros(10), 2), 0);
-        }
-    }
-
     fn is_sample_rate_supported(
         device: &cpal::Device,
         channels: u16,
@@ -928,6 +916,18 @@ mod cpal_impl {
                 && sample_rate >= cfg.min_sample_rate()
                 && sample_rate <= cfg.max_sample_rate()
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_device_delay_counts_interleaved_samples_still_queued_in_the_server() {
+            assert_eq!(device_delay_samples(Duration::from_millis(250), 96_000), 24_000);
+            assert_eq!(device_delay_samples(Duration::ZERO, 96_000), 0);
+            assert_eq!(device_delay_samples(Duration::from_micros(10), 2), 0);
+        }
     }
 }
 
