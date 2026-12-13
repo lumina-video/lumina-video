@@ -40,6 +40,7 @@ pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;
 pub mod capabilities;
+pub mod present_meter;
 #[cfg(all(target_os = "linux", feature = "ffmpeg"))]
 pub mod probe;
 #[cfg(not(target_arch = "wasm32"))]

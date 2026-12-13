@@ -41,16 +41,6 @@ pub struct AudioConfig {
     pub buffer_size: u32,
 }
 
-impl Default for AudioConfig {
-    fn default() -> Self {
-        Self {
-            sample_rate: 48000,
-            channels: 2,
-            buffer_size: 1024,
-        }
-    }
-}
-
 /// Audio player handle for volume and mute control.
 ///
 /// This is a lightweight handle that can be cloned and shared
@@ -140,8 +130,8 @@ impl AudioHandle {
                 available: AtomicBool::new(false),
                 playback_epoch_us: AtomicU64::new(0),
                 samples_played: AtomicU64::new(0),
-                sample_rate: AtomicU32::new(48000), // Default, updated when audio starts
-                channels: AtomicU32::new(2),        // Default stereo
+                sample_rate: AtomicU32::new(0),
+                channels: AtomicU32::new(0),
                 audio_base_pts_us_plus1: AtomicU64::new(0),
                 stream_pts_offset_us: AtomicI64::new(0),
                 video_start_time_us_plus1: AtomicU64::new(0),

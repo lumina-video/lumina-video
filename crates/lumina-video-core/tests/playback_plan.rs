@@ -118,12 +118,13 @@ fn displays() -> Vec<DisplayModes> {
         for refresh in [vec![], vec![60000, 50000, 120000, 24000]] {
             for deep in [vec![8], vec![8, 10, 12]] {
                 for surface in [
-                    SurfaceHdr::default(),
-                    SurfaceHdr {
+                    None,
+                    Some(SurfaceHdr::default()),
+                    Some(SurfaceHdr {
                         pq: true,
                         hlg: true,
                         scrgb: false,
-                    },
+                    }),
                 ] {
                     out.push(DisplayModes {
                         caps,
@@ -155,6 +156,7 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
         gpu: gpus().remove(0),
         display: displays().remove(0),
         sink: sink_for_audio(),
+        sink_unread: None,
         preference: OutputPreference::Auto,
         preferred_language: None,
         wanted_buffer_frames: 128,
@@ -224,7 +226,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                             }
                             if matches!(p.render.output, OutputEncoding::Pq | OutputEncoding::Hlg) {
                                 assert!(gpu.rgb10a2_surface);
-                                assert!(display.surface.pq || display.surface.hlg);
+                                assert!(display.surface.is_some_and(|s| s.pq || s.hlg));
                                 assert!(display.link_bit_depths.iter().any(|d| *d >= 10));
                                 assert_ne!(display.caps.kind, DisplayKind::Sdr);
                             }
@@ -252,7 +254,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
             }
         }
     }
-    assert_eq!(cells, 5 * 8 * 24 * 486);
+    assert_eq!(cells, 5 * 8 * 36 * 486);
     assert!(refused > 0);
 }
 
@@ -287,6 +289,56 @@ fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_on_half_float_
     assert_eq!(p.colour_path, ColourPath::TenBitInHalfFloat);
     assert!(matches!(p.render.tone_map, ToneMap::Bt2390 { .. }));
     assert_eq!(p.planes, [PlaneFormat::R16Float, PlaneFormat::Rg16Float]);
+}
+
+#[test]
+fn an_unread_sink_is_named_in_the_plan_and_keeps_the_source_format() {
+    let mut inputs = base(None);
+    inputs.sink_unread = Some("the device lists no output configs".into());
+    inputs.audio_decoders = vec![AudioCodec::Aac];
+    inputs.audio = Some(AudioSource {
+        tracks: vec![track_of(AudioCodec::Aac, 6)],
+        sample_rate: 44100,
+    });
+    let full = plan(&inputs, &[]);
+    let a = full.audio.unwrap().unwrap();
+    assert_eq!((a.rate, a.channels, a.buffer_frames), (44100, 6, None));
+    assert!(full
+        .rejected
+        .iter()
+        .any(|r| r.stage == "audio sink" && r.reason.contains("could not read the sink")));
+}
+
+#[test]
+fn an_unread_surface_never_promises_hdr_output() {
+    let v = sources()
+        .into_iter()
+        .find(|v| v.colour.transfer == Transfer::Pq && v.colour.bit_depth == 10)
+        .unwrap();
+    let mut inputs = base(Some(v));
+    inputs.video_decoders = software_all();
+    inputs.display = DisplayModes {
+        caps: DisplayCaps::hdr10(600.0),
+        surface: None,
+        refresh_mhz: vec![],
+        link_bit_depths: vec![10],
+    };
+    let full = plan(&inputs, &[]);
+    assert_eq!(full.video.unwrap().unwrap().render.output, OutputEncoding::Srgb);
+    assert!(full
+        .rejected
+        .iter()
+        .any(|r| r.stage == "output" && r.reason.contains("not read")));
+}
+
+fn track_of(codec: AudioCodec, channels: u32) -> TrackDesc {
+    TrackDesc {
+        index: 0,
+        codec,
+        channels,
+        language: None,
+        default: true,
+    }
 }
 
 fn tracks() -> Vec<TrackDesc> {

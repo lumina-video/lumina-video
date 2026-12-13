@@ -3336,6 +3336,10 @@ impl FrameScheduler {
         self.current_frame.as_deref()
     }
 
+    pub fn frame_serial(&self) -> u64 {
+        self.frame_serial
+    }
+
     pub fn next_new_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
         let frame = self.get_next_frame(queue)?;
         if self.frame_serial == self.delivered_serial {

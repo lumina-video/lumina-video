@@ -58,7 +58,7 @@ impl DecoderCaps {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayModes {
     pub caps: DisplayCaps,
-    pub surface: SurfaceHdr,
+    pub surface: Option<SurfaceHdr>,
     pub refresh_mhz: Vec<u32>,
     pub link_bit_depths: Vec<u8>,
 }
@@ -95,6 +95,7 @@ pub struct PlaybackInputs {
     pub gpu: GpuCaps,
     pub display: DisplayModes,
     pub sink: SinkRange,
+    pub sink_unread: Option<String>,
     pub preference: OutputPreference,
     pub preferred_language: Option<String>,
     pub wanted_buffer_frames: u32,
@@ -162,11 +163,52 @@ pub fn plan(inputs: &PlaybackInputs, removed: &[String]) -> PlaybackPlan {
     }
 }
 
+fn unknown_peak_from_source(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> DisplayCaps {
+    let mut caps = inputs.display.caps;
+    if caps.kind == DisplayKind::Sdr || caps.peak_nits > 0.0 {
+        return caps;
+    }
+    let source_peak = inputs
+        .video
+        .as_ref()
+        .map(|v| v.colour.source_peak_nits())
+        .filter(|p| *p > 0.0);
+    match source_peak {
+        Some(peak) => {
+            rejected.push(Rejected {
+                stage: "output",
+                option: "display peak luminance".into(),
+                reason: format!("the display reports none, using the source peak {peak} nits so nothing is tone mapped away"),
+            });
+            caps.peak_nits = peak;
+        }
+        None => {
+            rejected.push(Rejected {
+                stage: "output",
+                option: "display peak luminance".into(),
+                reason: "neither the display nor the source reports a peak, HDR output is not promised".into(),
+            });
+            return DisplayCaps::sdr();
+        }
+    }
+    caps
+}
+
 fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> DisplayCaps {
-    let caps = inputs.display.caps;
+    let caps = unknown_peak_from_source(inputs, rejected);
     let needs_deep = matches!(caps.target, OutputEncoding::Pq | OutputEncoding::Hlg);
     let deep_link = inputs.display.link_bit_depths.iter().any(|d| *d >= 10);
-    let surface = inputs.display.surface;
+    let Some(surface) = inputs.display.surface else {
+        if caps.kind != DisplayKind::Sdr {
+            rejected.push(Rejected {
+                stage: "output",
+                option: format!("{:?} output", caps.target),
+                reason: "the window surface was not read, so no HDR output is promised".to_string(),
+            });
+            return DisplayCaps::sdr();
+        }
+        return caps;
+    };
     let surface_offers = match caps.target {
         OutputEncoding::Pq => surface.pq,
         OutputEncoding::Hlg => surface.hlg,
@@ -334,9 +376,25 @@ fn plan_audio_stage(
         native: &native,
         other: &other,
     };
+    let sink = match &inputs.sink_unread {
+        Some(why) => {
+            rejected.push(Rejected {
+                stage: "audio sink",
+                option: "sink ranges".into(),
+                reason: format!("could not read the sink ({why}); the source rate and channels are kept and passthrough is not considered"),
+            });
+            let widest = a.tracks.iter().map(|t| t.channels).max().unwrap_or_default();
+            SinkRange {
+                caps: SinkCaps::pcm(widest),
+                rates: None,
+                buffer_frames: None,
+            }
+        }
+        None => inputs.sink.clone(),
+    };
     let candidates = plan_audio(
         &a.tracks,
-        &inputs.sink.caps,
+        &sink.caps,
         &decoders,
         inputs.preference,
         inputs.preferred_language.as_deref(),
@@ -354,7 +412,7 @@ fn plan_audio_stage(
             reason: "ranked below the chosen route".into(),
         });
     }
-    let rate = match inputs.sink.rates {
+    let rate = match sink.rates {
         Some((lo, hi)) => {
             let r = a.sample_rate.clamp(lo, hi.max(lo));
             if r != a.sample_rate {
@@ -368,7 +426,7 @@ fn plan_audio_stage(
         }
         None => a.sample_rate,
     };
-    let channels = inputs.sink.caps.output_channels(choice.channels);
+    let channels = sink.caps.output_channels(choice.channels);
     if channels != choice.channels {
         rejected.push(Rejected {
             stage: "audio channels",
@@ -376,8 +434,8 @@ fn plan_audio_stage(
             reason: format!("sink takes {channels}, downmixing"),
         });
     }
-    let buffer_frames = clamp_buffer(inputs.sink.buffer_frames, inputs.wanted_buffer_frames);
-    if let (Some(b), Some((lo, hi))) = (buffer_frames, inputs.sink.buffer_frames) {
+    let buffer_frames = clamp_buffer(sink.buffer_frames, inputs.wanted_buffer_frames);
+    if let (Some(b), Some((lo, hi))) = (buffer_frames, sink.buffer_frames) {
         if b != inputs.wanted_buffer_frames {
             rejected.push(Rejected {
                 stage: "audio buffer",

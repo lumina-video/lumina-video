@@ -167,21 +167,25 @@ pub fn video_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
 }
 
 #[cfg(feature = "device-audio")]
-pub fn sink_range(device: &cpal::Device) -> Option<crate::playback_plan::SinkRange> {
+pub fn sink_range(device: &cpal::Device) -> Result<crate::playback_plan::SinkRange, String> {
     use cpal::traits::DeviceTrait;
-    let configs: Vec<_> = device.supported_output_configs().ok()?.collect();
+    let configs: Vec<_> = device
+        .supported_output_configs()
+        .map_err(|e| format!("{e}"))?
+        .collect();
     if configs.is_empty() {
-        return None;
+        return Err("the device lists no output configs".into());
     }
-    let min_rate = configs.iter().map(|c| c.min_sample_rate()).min()?;
-    let max_rate = configs.iter().map(|c| c.max_sample_rate()).max()?;
-    let max_channels = configs.iter().map(|c| c.channels()).max()?;
+    let range = |v: Option<u32>| v.ok_or_else(|| "the configs carry no range".to_string());
+    let min_rate = range(configs.iter().map(|c| c.min_sample_rate()).min())?;
+    let max_rate = range(configs.iter().map(|c| c.max_sample_rate()).max())?;
+    let max_channels = range(configs.iter().map(|c| u32::from(c.channels())).max())?;
     let buffer_frames = configs.iter().find_map(|c| match c.buffer_size() {
         cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
         cpal::SupportedBufferSize::Unknown => None,
     });
-    Some(crate::playback_plan::SinkRange {
-        caps: crate::audio_policy::SinkCaps::pcm(u32::from(max_channels)),
+    Ok(crate::playback_plan::SinkRange {
+        caps: crate::audio_policy::SinkCaps::pcm(max_channels),
         rates: Some((min_rate, max_rate)),
         buffer_frames,
     })
@@ -256,7 +260,7 @@ mod tests {
             },
             display: DisplayModes {
                 caps: crate::colour::DisplayCaps::sdr(),
-                surface: Default::default(),
+                surface: Some(Default::default()),
                 refresh_mhz: vec![],
                 link_bit_depths: vec![8],
             },
@@ -265,6 +269,7 @@ mod tests {
                 rates: None,
                 buffer_frames: None,
             },
+            sink_unread: None,
             preference: Default::default(),
             preferred_language: None,
             wanted_buffer_frames: 128,

@@ -80,13 +80,11 @@ pub struct SurfaceHdr {
     pub scrgb: bool,
 }
 
-pub const UNKNOWN_PEAK_NITS: f32 = 1000.0;
-
 pub fn display_caps(edid: Option<&EdidHdr>, surface: SurfaceHdr) -> DisplayCaps {
     let Some(edid) = edid else {
         return DisplayCaps::sdr();
     };
-    let peak = edid.max_nits.unwrap_or(UNKNOWN_PEAK_NITS);
+    let peak = edid.max_nits.unwrap_or(0.0);
     let mut caps = if surface.pq && edid.eotf_pq {
         DisplayCaps::hdr10(peak)
     } else if surface.hlg && edid.eotf_hlg {

@@ -12,10 +12,9 @@ use crate::colour::{DisplayCaps, DisplayKind};
 use crate::display_probe::{connected_displays, display_caps, ConnectedDisplay, SurfaceHdr};
 use crate::media_backend::{default_providers, StreamKind};
 use crate::playback_plan::{
-    plan as negotiate, AudioSource, DecoderCaps, DisplayModes, GpuCaps, PlaybackInputs,
+    plan as negotiate, AudioSource, DecoderCaps, DisplayModes, PlaybackInputs,
     PlaybackPlan, SinkRange, VideoSource,
 };
-use crate::video::VideoDecoderBackend;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions {
@@ -206,7 +205,7 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
         .map(|d| {
             let name = crate::audio_output::device_name_of(&d);
             match crate::capabilities::sink_range(&d) {
-                Some(r) => json!({
+                Ok(r) => json!({
                     "name": name,
                     "channels_max": r.caps.max_channels,
                     "rate_min": r.rates.map(|x| x.0),
@@ -214,9 +213,9 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
                     "buffer_min_frames": r.buffer_frames.map(|x| x.0),
                     "buffer_max_frames": r.buffer_frames.map(|x| x.1),
                 }),
-                None => {
-                    unread.push(format!("audio sink {name}: no supported output configs"));
-                    json!({ "name": name })
+                Err(why) => {
+                    unread.push(format!("audio sink {name}: {why}"));
+                    json!({ "name": name, "unread": why })
                 }
             }
         })
@@ -301,31 +300,19 @@ fn url_of(source: &str) -> String {
     }
 }
 
-fn pick_display(
-    options: &ProbeOptions,
-    gpu: &GpuCaps,
-    notes: &mut Vec<String>,
-) -> DisplayModes {
+fn pick_display(options: &ProbeOptions, notes: &mut Vec<String>) -> DisplayModes {
     let drm = options
         .drm_dir
         .clone()
         .unwrap_or_else(|| "/sys/class/drm".into());
     let shown = connected_displays(&drm).into_iter().next();
-    let surface = SurfaceHdr {
-        pq: gpu.rgb10a2_surface,
-        hlg: gpu.rgb10a2_surface,
-        scrgb: false,
-    };
-    notes.push(
-        "window surface: not opened headless, a 10 bit target is assumed to be offered when the adapter can render to one"
-            .into(),
-    );
+    notes.push("window surface: not opened headless, reported as unread".into());
     match shown {
         Some(d) => {
             notes.push(format!("display: {}", d.connector));
             DisplayModes {
-                caps: display_caps(d.hdr.as_ref(), surface),
-                surface,
+                caps: display_caps(d.hdr.as_ref(), SurfaceHdr { pq: true, hlg: true, scrgb: false }),
+                surface: None,
                 refresh_mhz: d.refresh_mhz.clone(),
                 link_bit_depths: Vec::new(),
             }
@@ -334,7 +321,7 @@ fn pick_display(
             notes.push("display: none connected, planning for SDR".into());
             DisplayModes {
                 caps: DisplayCaps::sdr(),
-                surface,
+                surface: None,
                 refresh_mhz: Vec::new(),
                 link_bit_depths: Vec::new(),
             }
@@ -342,22 +329,21 @@ fn pick_display(
     }
 }
 
-fn pick_sink(notes: &mut Vec<String>) -> SinkRange {
+fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
     #[cfg(feature = "device-audio")]
     {
         let host = cpal::default_host();
-        if let Some(r) = crate::audio_output::open_output_device(&host)
-            .ok()
-            .and_then(|d| crate::capabilities::sink_range(&d))
-        {
-            return r;
-        }
+        let device = crate::audio_output::open_output_device(&host)?;
+        crate::capabilities::sink_range(&device).map_err(|why| {
+            let name = crate::audio_output::device_name_of(&device);
+            notes.push(format!("audio sink {name}: could not read it, {why}"));
+            format!("could not read the audio sink {name}: {why}")
+        })
     }
-    notes.push("audio sink: none readable, planning for stereo PCM with no range limits".into());
-    SinkRange {
-        caps: SinkCaps::pcm(2),
-        rates: None,
-        buffer_frames: None,
+    #[cfg(not(feature = "device-audio"))]
+    {
+        let _ = notes;
+        Err("built without device audio".into())
     }
 }
 
@@ -404,8 +390,18 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let (adapter, device, _queue) = open_gpu(&instance, None, &options.selection)
         .map_err(|e| format!("gpu: {e}"))?;
     let gpu = gpu_caps(&adapter, &device);
-    let display = pick_display(options, &gpu, &mut notes);
-    let sink = pick_sink(&mut notes);
+    let display = pick_display(options, &mut notes);
+    let (sink, sink_unread) = match pick_sink(&mut notes) {
+        Ok(r) => (r, None),
+        Err(why) => (
+            SinkRange {
+                caps: SinkCaps::pcm(2),
+                rates: None,
+                buffer_frames: None,
+            },
+            Some(why),
+        ),
+    };
     #[cfg(feature = "hwmedia")]
     let decoders = crate::capabilities::video_decoders(&hwmedia::default_backend().capabilities());
     #[cfg(not(feature = "hwmedia"))]
@@ -441,6 +437,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             gpu,
             display,
             sink,
+            sink_unread,
             preference: options.preference,
             preferred_language: options.preferred_language.clone(),
             wanted_buffer_frames: 1,
@@ -535,6 +532,7 @@ fn display_kind_label(k: DisplayKind) -> String {
 
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     use crate::gpu_video::{ColorParams, VideoRenderer};
+    use crate::present_meter::VideoPresentMeter;
     let probed = probe_source(source, &options.probe)?;
     let planned = negotiate(&probed.inputs, &[]);
     let instance = wgpu::Instance::default();
@@ -545,17 +543,26 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
         sink.lock().unwrap_or_else(|p| p.into_inner()).push(e.to_string());
     }));
-    let providers = Arc::new(default_providers().ok_or("this build has no media backend")?);
-    let started = Instant::now();
     let hardware_disabled = options.software
         || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware);
-    let mut decoder = crate::media_decoder::MediaVideoDecoder::open_with(
-        &url_of(source),
-        providers,
-        hardware_disabled,
-    )
-    .map_err(|e| format!("open: {e:?}"))?;
-    let path = decoder.decode_path();
+    if hardware_disabled {
+        std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
+    }
+    crate::audio_output::set_null_output(options.null_audio);
+    let started = Instant::now();
+    let mut player = crate::player::CorePlayer::new(url_of(source));
+    player.init_decoder();
+    let init_deadline = Instant::now() + Duration::from_secs(60);
+    while !player.check_init_complete() {
+        if Instant::now() > init_deadline {
+            return Err("open: the decoder did not finish opening in 60 s".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if let crate::video::VideoState::Error(e) = player.state() {
+        return Err(format!("open: {e:?}"));
+    }
+    let path = player.decode_path();
     let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
     let renderer =
         VideoRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).map_err(|e| e.to_string())?;
@@ -588,113 +595,142 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
+    let mut meter = VideoPresentMeter::default();
+    meter.set_source_fps(player.frame_rate());
     let limit = Duration::from_secs_f64(options.seconds);
-    let deadline = Instant::now() + limit + Duration::from_secs(30);
-    let (mut decoded, mut shown, mut last_pts, mut max_gap) =
-        (0u64, 0u64, Duration::ZERO, Duration::ZERO);
+    player.play_with_muted(false);
+    let play_start = Instant::now();
+    let deadline = play_start + limit + Duration::from_secs(30);
     let mut first_frame_ms: Option<f64> = None;
     let mut failure: Option<String> = None;
     let mut centre: Option<[u8; 4]> = None;
     let mut reuse = None;
-    loop {
+    let mut last_pts = Duration::ZERO;
+    while play_start.elapsed() < limit && !player.is_eos() {
         if Instant::now() > deadline {
             failure = Some("deadline passed before the clip ended".into());
             break;
         }
-        match decoder.decode_next() {
-            Ok(Some(frame)) => {
-                decoded += 1;
-                if first_frame_ms.is_none() {
-                    first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-                }
-                max_gap = max_gap.max(frame.pts.saturating_sub(last_pts));
-                last_pts = frame.pts;
-                match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
-                    Ok(tex) => {
-                        let mut enc = device.create_command_encoder(&Default::default());
-                        {
-                            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: None,
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                })],
-                                depth_stencil_attachment: None,
-                                timestamp_writes: None,
-                                occlusion_query_set: None,
-                                multiview_mask: None,
-                            });
-                            renderer.draw(&mut pass, &tex);
-                        }
-                        enc.copy_texture_to_buffer(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &target,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
+        if let crate::video::VideoState::Error(e) = player.state() {
+            failure = Some(format!("playback: {e:?}"));
+            break;
+        }
+        let Some(frame) = player.poll_new_frame() else {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        if first_frame_ms.is_none() {
+            first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        last_pts = frame.pts;
+        match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
+            Ok(tex) => {
+                let mut enc = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
                             },
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &readback,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some(64 * 4),
-                                    rows_per_image: Some(64),
-                                },
-                            },
-                            wgpu::Extent3d {
-                                width: 64,
-                                height: 64,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        queue.submit([enc.finish()]);
-                        shown += 1;
-                        centre = read_centre(&device, &readback);
-                        reuse = Some(tex);
-                    }
-                    Err(e) => {
-                        failure = Some(format!("render: {e}"));
-                        break;
-                    }
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    renderer.draw(&mut pass, &tex);
                 }
-                if frame.pts >= limit {
-                    break;
-                }
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &target,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(64 * 4),
+                            rows_per_image: Some(64),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit([enc.finish()]);
+                meter.drawn(player.scheduler().frame_serial(), play_start.elapsed().as_secs_f64());
+                centre = read_centre(&device, &readback);
+                reuse = Some(tex);
             }
-            Ok(None) => break,
             Err(e) => {
-                failure = Some(format!("decode: {e:?}"));
+                failure = Some(format!("render: {e}"));
                 break;
             }
         }
     }
-    let audio = audio_check(source, options);
+    let decoded = player.scheduler().frame_serial();
+    let sync = player.sync_metrics_snapshot();
+    let handle = player.audio_handle().clone();
+    let output = handle.output_report();
+    let status = handle.status();
     let validation = errors.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let shown = meter.reading(decoded);
     Ok(Report {
         json: json!({
             "source": source,
             "plan": plan_json(&planned),
             "opened_ms": opened_ms,
             "hardware_disabled": hardware_disabled,
-            "decode_path": format!("{:?}", path.path),
-            "decode_path_reason": format!("{:?}", path.reason),
-            "frames_decoded": decoded,
-            "frames_rendered": shown,
+            "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
+            "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
             "first_frame_ms": first_frame_ms,
-            "max_pts_gap_ms": max_gap.as_secs_f64() * 1000.0,
             "last_pts_s": last_pts.as_secs_f64(),
+            "video": shown.map(|s| json!({
+                "frames_decoded": s.decoded,
+                "frames_shown": s.shown,
+                "frames_never_shown": s.unseen,
+                "frames_held": s.held,
+                "shown_fps": s.shown_fps,
+                "interval_p50_ms": s.interval_p50_ms,
+                "interval_p95_ms": s.interval_p95_ms,
+                "interval_max_ms": s.interval_max_ms,
+                "source_fps": s.source_fps,
+            })),
+            "av_sync": {
+                "using_audio_clock": sync.using_audio_clock,
+                "offset_now_ms": sync.current_drift_us as f64 / 1000.0,
+                "offset_avg_abs_ms": sync.avg_drift_us as f64 / 1000.0,
+                "offset_max_ahead_ms": sync.max_drift_ahead_us as f64 / 1000.0,
+                "offset_max_behind_ms": sync.max_drift_behind_us as f64 / 1000.0,
+                "out_of_sync_frames": sync.out_of_sync_count,
+                "samples": sync.sample_count,
+            },
+            "audio": {
+                "null_output": options.null_audio,
+                "available": handle.is_available(),
+                "device": output.as_ref().map(|o| o.device.clone()),
+                "underruns": output.as_ref().map(|o| o.underruns).unwrap_or(sync.underrun_count),
+                "queued_ms": output.as_ref().map(|o| o.queued_ms),
+                "error": status.error,
+                "codec": status.codec,
+                "source_rate": status.source_rate,
+                "source_channels": status.source_channels,
+            },
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "tone_mapped": params.and_then(|p| p.tone).map(|t| t.tone_map),
             "display": display_kind_label(display.kind),
             "centre_pixel_rgba": centre,
             "gpu_validation_errors": validation,
             "failure": failure,
-            "audio": audio,
             "notes": probed.notes,
         }),
     })
@@ -716,44 +752,3 @@ fn read_centre(device: &wgpu::Device, readback: &wgpu::Buffer) -> Option<[u8; 4]
     Some(px)
 }
 
-fn audio_check(source: &str, options: &CheckOptions) -> Value {
-    use crate::media_backend::AudioOutput;
-    let Some(providers) = default_providers() else {
-        return json!({ "error": "no media backend" });
-    };
-    let sink_note = if options.null_audio {
-        "null sink, samples decoded and dropped"
-    } else {
-        "no sink opened, samples decoded and dropped"
-    };
-    let opened = crate::media_decoder::MediaAudioDecoder::open(
-        &url_of(source),
-        Arc::new(providers),
-        AudioOutput {
-            sample_rate: 48_000,
-            channels: 2,
-        },
-        false,
-    );
-    let mut decoder = match opened {
-        Ok(d) => d,
-        Err(e) => return json!({ "opened": false, "reason": format!("{e:?}"), "sink": sink_note }),
-    };
-    let limit = Duration::from_secs_f64(options.seconds);
-    let (mut blocks, mut samples, mut last) = (0u64, 0u64, Duration::ZERO);
-    while let Ok(Some(s)) = decoder.decode_next() {
-        blocks += 1;
-        samples += s.data.len() as u64 / u64::from(s.channels.max(1));
-        last = s.pts;
-        if s.pts >= limit {
-            break;
-        }
-    }
-    json!({
-        "opened": true,
-        "sink": sink_note,
-        "blocks": blocks,
-        "frames": samples,
-        "last_pts_s": last.as_secs_f64(),
-    })
-}
