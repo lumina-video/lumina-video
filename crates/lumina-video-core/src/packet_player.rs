@@ -739,6 +739,12 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
     #[test]
     fn the_audio_clock_is_withheld_until_the_output_has_applied_a_seek() {
         let (producer, consumer) =

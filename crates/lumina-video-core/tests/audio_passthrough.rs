@@ -397,6 +397,11 @@ impl PassthroughSink for SharedSink {
     }
 }
 
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows"
+))]
 #[test]
 fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
     use lumina_video_core::audio_passthrough::PassthroughOutput;
