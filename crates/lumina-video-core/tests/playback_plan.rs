@@ -198,14 +198,14 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                                         && d.max_height >= v.height
                                 }));
                             }
-                            if p.texture_bit_depth == 16 {
-                                assert!(gpu.texture_format_16bit_norm);
-                                assert_eq!(p.planes, [PlaneFormat::R16, PlaneFormat::Rg16]);
-                            } else {
+                            if depth == 8 {
                                 assert_eq!(p.planes, [PlaneFormat::R8, PlaneFormat::Rg8]);
-                            }
-                            if depth > 8 && !gpu.texture_format_16bit_norm {
-                                assert_ne!(p.colour_path, ColourPath::PassThrough);
+                            } else if gpu.texture_format_16bit_norm {
+                                assert_eq!(p.colour_path, ColourPath::PassThrough);
+                                assert_eq!(p.planes, [PlaneFormat::R16Unorm, PlaneFormat::Rg16Unorm]);
+                            } else {
+                                assert_eq!(p.colour_path, ColourPath::TenBitInHalfFloat);
+                                assert_eq!(p.planes, [PlaneFormat::R16Float, PlaneFormat::Rg16Float]);
                                 assert!(full.rejected.iter().any(|r| r.stage == "texture"));
                             }
                             if matches!(p.render.output, OutputEncoding::Pq | OutputEncoding::Hlg) {
@@ -259,7 +259,7 @@ fn a_decoder_that_failed_at_open_is_removed_and_the_next_is_chosen() {
 }
 
 #[test]
-fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_before_quantising() {
+fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_on_half_float_planes() {
     let v = sources()
         .into_iter()
         .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10 && v.colour.transfer == Transfer::Pq && !v.interlaced && v.width == 3840)
@@ -267,9 +267,9 @@ fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_before_quantis
     let mut inputs = base(Some(v));
     inputs.video_decoders = software_all();
     let p = plan(&inputs, &[]).video.unwrap().unwrap();
-    assert_eq!(p.colour_path, ColourPath::ToneMapThenQuantiseTo8Bit);
+    assert_eq!(p.colour_path, ColourPath::TenBitInHalfFloat);
     assert!(matches!(p.render.tone_map, ToneMap::Bt2390 { .. }));
-    assert_eq!(p.planes, [PlaneFormat::R8, PlaneFormat::Rg8]);
+    assert_eq!(p.planes, [PlaneFormat::R16Float, PlaneFormat::Rg16Float]);
 }
 
 fn tracks() -> Vec<TrackDesc> {

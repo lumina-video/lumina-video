@@ -2,15 +2,17 @@ use crate::audio_policy::{
     plan_audio, AudioCodec, Candidate, Decoders, OutputPreference, SinkCaps, TrackDesc,
 };
 use crate::colour::{
-    plan as plan_colour, ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, RenderPlan, Transfer,
+    plan as plan_colour, ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, RenderPlan,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneFormat {
     R8,
     Rg8,
-    R16,
-    Rg16,
+    R16Unorm,
+    Rg16Unorm,
+    R16Float,
+    Rg16Float,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,8 +81,7 @@ pub struct PlaybackInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColourPath {
     PassThrough,
-    QuantiseTo8Bit,
-    ToneMapThenQuantiseTo8Bit,
+    TenBitInHalfFloat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +161,24 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
     caps
 }
 
+pub fn clamp_buffer(range: Option<(u32, u32)>, wanted: u32) -> Option<u32> {
+    range.map(|(lo, hi)| wanted.clamp(lo, hi.max(lo)))
+}
+
+pub fn ten_bit_layout(texture_format_16bit_norm: bool) -> (ColourPath, [PlaneFormat; 2]) {
+    if texture_format_16bit_norm {
+        (
+            ColourPath::PassThrough,
+            [PlaneFormat::R16Unorm, PlaneFormat::Rg16Unorm],
+        )
+    } else {
+        (
+            ColourPath::TenBitInHalfFloat,
+            [PlaneFormat::R16Float, PlaneFormat::Rg16Float],
+        )
+    }
+}
+
 fn plan_video(
     v: &VideoSource,
     inputs: &PlaybackInputs,
@@ -170,28 +189,18 @@ fn plan_video(
     let decoder = pick_decoder(v, depth, inputs, removed, rejected)?;
     let display = effective_display(inputs, rejected);
     let render = plan_colour(&v.colour, &display);
-    let sdr_target = render.output == OutputEncoding::Srgb;
-    let hdr_source = matches!(v.colour.resolved().transfer, Transfer::Pq | Transfer::Hlg);
-    let (texture_bit_depth, colour_path) = if depth <= 8 {
-        (8, ColourPath::PassThrough)
-    } else if inputs.gpu.texture_format_16bit_norm {
-        (16, ColourPath::PassThrough)
+    let (texture_bit_depth, colour_path, planes) = if depth <= 8 {
+        (8, ColourPath::PassThrough, [PlaneFormat::R8, PlaneFormat::Rg8])
     } else {
-        rejected.push(Rejected {
-            stage: "texture",
-            option: "16 bit planes".into(),
-            reason: format!("{} lacks 16 bit normalised textures", inputs.gpu.name),
-        });
-        if hdr_source && sdr_target {
-            (8, ColourPath::ToneMapThenQuantiseTo8Bit)
-        } else {
-            (8, ColourPath::QuantiseTo8Bit)
+        let (path, planes) = ten_bit_layout(inputs.gpu.texture_format_16bit_norm);
+        if path == ColourPath::TenBitInHalfFloat {
+            rejected.push(Rejected {
+                stage: "texture",
+                option: "16 bit normalised planes".into(),
+                reason: format!("{} lacks 16 bit normalised textures", inputs.gpu.name),
+            });
         }
-    };
-    let planes = if texture_bit_depth == 16 {
-        [PlaneFormat::R16, PlaneFormat::Rg16]
-    } else {
-        [PlaneFormat::R8, PlaneFormat::Rg8]
+        (16, path, planes)
     };
     let limit = inputs.gpu.max_texture_dimension;
     let scale_to = if v.width > limit || v.height > limit {
@@ -344,8 +353,8 @@ fn plan_audio_stage(
             reason: format!("sink takes {channels}, downmixing"),
         });
     }
-    let buffer_frames = inputs.sink.buffer_frames.map(|(lo, hi)| {
-        let b = inputs.wanted_buffer_frames.clamp(lo, hi.max(lo));
+    let buffer_frames = clamp_buffer(inputs.sink.buffer_frames, inputs.wanted_buffer_frames);
+    if let (Some(b), Some((lo, hi))) = (buffer_frames, inputs.sink.buffer_frames) {
         if b != inputs.wanted_buffer_frames {
             rejected.push(Rejected {
                 stage: "audio buffer",
@@ -353,8 +362,7 @@ fn plan_audio_stage(
                 reason: format!("outside the sink range {lo} to {hi}, using {b}"),
             });
         }
-        b
-    });
+    }
     Ok(AudioPlan {
         choice,
         rate,

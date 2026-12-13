@@ -938,7 +938,10 @@ mod cpal_impl {
     ) -> cpal::BufferSize {
         match supported {
             cpal::SupportedBufferSize::Range { min, max } => {
-                cpal::BufferSize::Fixed(wanted.clamp(*min, (*max).max(*min)))
+                match crate::playback_plan::clamp_buffer(Some((*min, *max)), wanted) {
+                    Some(frames) => cpal::BufferSize::Fixed(frames),
+                    None => cpal::BufferSize::Default,
+                }
             }
             cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Default,
         }

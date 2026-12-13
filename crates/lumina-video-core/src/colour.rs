@@ -419,7 +419,7 @@ pub struct RenderPlan {
     pub sdr_white_nits: f32,
 }
 
-pub fn plan(colour: &ColourInfo, caps: &DisplayCaps) -> RenderPlan {
+pub(crate) fn plan(colour: &ColourInfo, caps: &DisplayCaps) -> RenderPlan {
     let mut c = colour.resolved();
     let mut status = PlanStatus::Render;
     if let Some(dv) = &colour.dolby_vision {

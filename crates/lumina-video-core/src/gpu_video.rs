@@ -188,14 +188,22 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
 }
 
 fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
+    use crate::playback_plan::{ten_bit_layout, PlaneFormat as P};
     use wgpu::TextureFormat as F;
+    let wgpu_of = |p: P| match p {
+        P::R8 => F::R8Unorm,
+        P::Rg8 => F::Rg8Unorm,
+        P::R16Unorm => F::R16Unorm,
+        P::Rg16Unorm => F::Rg16Unorm,
+        P::R16Float => F::R16Float,
+        P::Rg16Float => F::Rg16Float,
+    };
+    let [luma, chroma] = ten_bit_layout(!float_planes).1.map(wgpu_of);
     match format {
         PixelFormat::Yuv420p => [F::R8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Nv12 => [F::R8Unorm, F::Rg8Unorm, F::R8Unorm],
-        PixelFormat::Yuv420p10 if float_planes => [F::R16Float, F::R16Float, F::R16Float],
-        PixelFormat::P010 if float_planes => [F::R16Float, F::Rg16Float, F::R16Float],
-        PixelFormat::Yuv420p10 => [F::R16Unorm, F::R16Unorm, F::R16Unorm],
-        PixelFormat::P010 => [F::R16Unorm, F::Rg16Unorm, F::R16Unorm],
+        PixelFormat::Yuv420p10 => [luma, luma, luma],
+        PixelFormat::P010 => [luma, chroma, luma],
         PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Rgba | PixelFormat::Rgb24 => [F::Rgba8Unorm, F::R8Unorm, F::R8Unorm],
     }
