@@ -189,6 +189,72 @@ pub fn read_connector_edid(connector: &str) -> Option<Vec<u8>> {
     None
 }
 
+pub fn refresh_mhz_from_edid(edid: &[u8]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut take = |d: &[u8]| {
+        let clock = u32::from(u16::from_le_bytes([d[0], d[1]]));
+        if clock == 0 || d[17] & 0x80 != 0 {
+            return;
+        }
+        let h = (u32::from(d[4] & 0xf0) << 4 | u32::from(d[2]))
+            + (u32::from(d[4] & 0x0f) << 8 | u32::from(d[3]));
+        let v = (u32::from(d[7] & 0xf0) << 4 | u32::from(d[5]))
+            + (u32::from(d[7] & 0x0f) << 8 | u32::from(d[6]));
+        if h > 0 && v > 0 {
+            let mhz = u64::from(clock) * 10_000_000 / (u64::from(h) * u64::from(v));
+            let mhz = mhz as u32;
+            if !out.contains(&mhz) {
+                out.push(mhz);
+            }
+        }
+    };
+    for (i, block) in edid.as_chunks::<128>().0.iter().enumerate() {
+        if i == 0 {
+            for at in [54usize, 72, 90, 108] {
+                if let Some(d) = block.get(at..at + 18) {
+                    take(d);
+                }
+            }
+        } else if block[0] == CTA_EXTENSION {
+            let mut at = usize::from(block[2]);
+            while at >= 4 && at + 18 <= 127 {
+                take(&block[at..at + 18]);
+                at += 18;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectedDisplay {
+    pub connector: String,
+    pub edid_bytes: usize,
+    pub hdr: Option<EdidHdr>,
+    pub refresh_mhz: Vec<u32>,
+}
+
+pub fn connected_displays(drm_dir: &std::path::Path) -> Vec<ConnectedDisplay> {
+    let Ok(entries) = std::fs::read_dir(drm_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<ConnectedDisplay> = entries
+        .flatten()
+        .filter_map(|e| {
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let bytes = std::fs::read(e.path().join("edid")).ok()?;
+            (status.trim() == "connected" && !bytes.is_empty()).then(|| ConnectedDisplay {
+                connector: e.file_name().to_string_lossy().into_owned(),
+                edid_bytes: bytes.len(),
+                hdr: parse_edid_hdr(&bytes),
+                refresh_mhz: refresh_mhz_from_edid(&bytes),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.connector.cmp(&b.connector));
+    out
+}
+
 pub fn read_window_display(
     drm_dir: &std::path::Path,
     monitor: Option<&str>,
@@ -483,6 +549,33 @@ mod tests {
         assert_eq!(parse_edid_hdr(&edid), None);
         assert_eq!(parse_edid_hdr(&[]), None);
         assert_eq!(parse_edid_hdr(&[1; 256]), None);
+    }
+
+    #[test]
+    fn the_detailed_timings_of_real_edids_give_their_refresh_rates() {
+        let odyssey = refresh_mhz_from_edid(&parse_hex(ODYSSEY));
+        let monitor = refresh_mhz_from_edid(&parse_hex(MONITOR));
+        for set in [&odyssey, &monitor] {
+            assert!(!set.is_empty());
+            assert!(set.iter().all(|m| (23_000..=500_000).contains(m)), "{set:?}");
+        }
+        assert!(refresh_mhz_from_edid(&[0u8; 128]).is_empty());
+        assert!(refresh_mhz_from_edid(&[]).is_empty());
+    }
+
+    #[test]
+    fn connected_displays_lists_every_connected_output_with_its_refresh_rates() {
+        let dir = std::env::temp_dir().join(format!("lumina-displays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        connector(&dir, "card0-DP-1", "connected", &parse_hex(ODYSSEY));
+        connector(&dir, "card0-DP-2", "disconnected", &[]);
+        connector(&dir, "card1-HDMI-A-1", "connected", &parse_hex(MONITOR));
+        let found = connected_displays(&dir);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].connector, "card0-DP-1");
+        assert!(found[0].hdr.unwrap().eotf_pq);
+        assert!(!found[1].refresh_mhz.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

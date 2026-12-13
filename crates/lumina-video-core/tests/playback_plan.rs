@@ -279,6 +279,10 @@ fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_on_half_float_
         .unwrap();
     let mut inputs = base(Some(v));
     inputs.video_decoders = software_all();
+    inputs.gpu = gpus()
+        .into_iter()
+        .find(|g| !g.texture_format_16bit_norm && g.max_texture_dimension >= 16384)
+        .unwrap();
     let p = plan(&inputs, &[]).video.unwrap().unwrap();
     assert_eq!(p.colour_path, ColourPath::TenBitInHalfFloat);
     assert!(matches!(p.render.tone_map, ToneMap::Bt2390 { .. }));
