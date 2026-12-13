@@ -65,7 +65,7 @@ else
     configure_args+=(
         --enable-protocol=file,http,https,tcp,tls,crypto,hls
         --enable-demuxer=mov,matroska,mpegts,hls,dash,ogg,flv,mp3,aac,wav,flac,avi,ac3,eac3,webvtt,srt,ass
-        --enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,aac,aac_latm,mp3,mp3float,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le,ac3,eac3,mov_text,subrip,webvtt,ass,ssa,srt,dvdsub,pgssub
+        --enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,aac,aac_latm,mp3,mp3float,mp2,mp2float,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le,ac3,eac3,mov_text,subrip,webvtt,ass,ssa,srt,dvdsub,pgssub
         --enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,mpeg4video
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata
         --enable-libdav1d

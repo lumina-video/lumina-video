@@ -40,7 +40,16 @@ flatpak_manifest_matches_the_build_script() {
     local manifest="$root/flatpak/io.github.lumina_video.Demo.yml"
     grep -q -- '--enable-libdav1d' "$manifest" &&
         grep -q -- '--enable-libxml2' "$manifest" &&
-        grep -Eq -- '--enable-decoder=[^ ]*libdav1d' "$manifest"
+        grep -Eq -- '--enable-decoder=[^ ]*libdav1d' "$manifest" &&
+        grep -Eq -- '--enable-decoder=[^ ]*mp2,mp2float' "$manifest"
+}
+
+every_build_line_decodes_mpeg_layer_two_tuner_audio() {
+    local lines
+    lines=$(config_line | grep -c -- '--enable-decoder=')
+    [ "$lines" -ge 2 ] &&
+        [ "$(config_line | grep -- '--enable-decoder=' | grep -c 'mp2,mp2float')" -eq "$lines" ] &&
+        [ "$(config_line | grep -- '--enable-parser=' | grep -c 'mpegaudio')" -eq "$lines" ]
 }
 
 guard_scans_cargo_manifests_for_gpl_ffmpeg_features() {
@@ -273,6 +282,7 @@ check build_script_enables_a_software_av1_decoder build_script_enables_a_softwar
 check build_script_enables_libxml2_for_dash build_script_enables_libxml2_for_dash
 check build_script_checks_dash_and_av1_are_compiled_in build_script_checks_dash_and_av1_are_compiled_in
 check flatpak_manifest_matches_the_build_script flatpak_manifest_matches_the_build_script
+check every_build_line_decodes_mpeg_layer_two_tuner_audio every_build_line_decodes_mpeg_layer_two_tuner_audio
 check guard_passes_on_the_clean_tree guard_passes_on_the_clean_tree
 check guard_scans_cargo_manifests_for_gpl_ffmpeg_features guard_scans_cargo_manifests_for_gpl_ffmpeg_features
 check licence_text_is_copied_next_to_the_third_party_notice licence_text_is_copied_next_to_the_third_party_notice
