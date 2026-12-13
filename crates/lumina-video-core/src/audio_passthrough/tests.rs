@@ -97,6 +97,19 @@ fn ac3_at_44100_uses_the_odd_frame_size_bit() {
 }
 
 #[test]
+fn reduced_rate_ac3_reports_the_shifted_sample_rate() {
+    for (bsid, rate) in [(8u8, 48_000), (9, 24_000), (10, 12_000)] {
+        let mut f = ac3_frame(0, 0);
+        f[5] = bsid << 3;
+        let DolbyFrame::Ac3(info) = parse_dolby(&f).unwrap() else {
+            panic!("not AC-3");
+        };
+        assert_eq!(info.sample_rate, rate, "bsid {bsid}");
+        assert_eq!(info.bytes, 128, "bsid {bsid}");
+    }
+}
+
+#[test]
 fn ac3_burst_is_preamble_swapped_payload_and_zero_fill_to_1536_frames() {
     let frame = ac3_frame(2, 0xa5);
     let mut packer = Iec61937Packer::new(BitstreamCodec::Ac3, 48_000).unwrap();
