@@ -860,12 +860,6 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
         output: AudioOutput,
     ) -> Result<Box<dyn AudioDecode>, MediaError> {
         init()?;
-        if !matches!(output.channels, 1 | 2) {
-            return Err(MediaError::Unsupported(format!(
-                "the FFmpeg audio decoder outputs mono or stereo, not {} channels",
-                output.channels
-            )));
-        }
         let context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
             .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
         let decoder = context

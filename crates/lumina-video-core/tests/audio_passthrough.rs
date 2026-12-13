@@ -524,6 +524,39 @@ fn surround_51_decodes_to_six_channels_in_order() {
 }
 
 #[test]
+fn a_track_change_keeps_six_channel_output() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pcm-51-switch");
+    let file = levels_file(&dir, "5.1", 6);
+    let mut a = AudioDecoder::new(file.to_str().unwrap(), 48_000).unwrap();
+    a.set_output_channels(6);
+    a.select_track(0).expect("a 5.1 track change keeps the 5.1 output");
+    assert_eq!(a.decode_next().unwrap().unwrap().channels, 6);
+}
+
+#[test]
+fn the_resampler_tail_of_a_six_channel_decode_is_not_dropped() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pcm-51-tail");
+    let file = levels_file(&dir, "5.1", 6);
+    let frames = |channels: u16| {
+        let mut a = AudioDecoder::new(file.to_str().unwrap(), 44_100).unwrap();
+        a.set_output_channels(channels);
+        let mut frames = 0;
+        while let Some(s) = a.decode_next().unwrap() {
+            assert_eq!(s.channels, channels);
+            frames += s.data.len() / usize::from(channels);
+        }
+        frames
+    };
+    assert_eq!(frames(6), frames(2));
+}
+
+#[test]
 fn surround_71_decodes_to_eight_channels_in_order() {
     if !common::ffmpeg_available() {
         return;
