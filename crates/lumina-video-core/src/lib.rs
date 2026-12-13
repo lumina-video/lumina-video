@@ -42,10 +42,28 @@ pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_decoder;
 pub mod media_info;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod packet_audio;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod packet_player;
 pub mod presented_pacing;
 pub mod read_ahead;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod ring_feed;
 pub mod subtitles;
 pub mod tonemap;
