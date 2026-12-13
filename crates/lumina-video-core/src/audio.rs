@@ -714,14 +714,11 @@ mod cpal_impl {
             // Build stream config: use device channels (clamped to 1-2).
             // Sample rate is either the caller's override (MoQ content rate) or device native.
             // cpal/OS audio handles resampling if stream rate != device native rate.
-            let mut stream_config = cpal::StreamConfig {
-                channels: device_channels,
-                sample_rate: stream_sample_rate,
-                buffer_size: choose_buffer_size(
-                    supported_config.buffer_size(),
-                    wanted_buffer_frames(stream_sample_rate),
-                ),
-            };
+            let mut stream_config = output_stream_config(
+                device_channels,
+                stream_sample_rate,
+                supported_config.buffer_size(),
+            );
             tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
 
             let handle = external_handle.unwrap_or_default();
@@ -917,8 +914,22 @@ mod cpal_impl {
         Ok(stream)
     }
 
-    pub(crate) fn wanted_buffer_frames(sample_rate: u32) -> u32 {
-        (sample_rate / 50).max(1)
+    const LOWEST_LATENCY_FRAMES: u32 = 128;
+
+    pub(crate) fn output_stream_config(
+        channels: u16,
+        sample_rate: u32,
+        supported: &cpal::SupportedBufferSize,
+    ) -> cpal::StreamConfig {
+        cpal::StreamConfig {
+            channels,
+            sample_rate,
+            buffer_size: device_buffer_size(supported),
+        }
+    }
+
+    pub(crate) fn device_buffer_size(supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
+        choose_buffer_size(supported, LOWEST_LATENCY_FRAMES)
     }
 
     pub(crate) fn choose_buffer_size(
@@ -983,9 +994,23 @@ mod cpal_impl {
         }
 
         #[test]
-        fn wanted_frames_are_twenty_milliseconds() {
-            assert_eq!(wanted_buffer_frames(48_000), 960);
-            assert_eq!(wanted_buffer_frames(44_100), 882);
+        fn the_stream_config_for_a_128_to_256_device_is_not_fixed_1024() {
+            let config = output_stream_config(2, 48_000, &range(128, 256));
+            assert_ne!(config.buffer_size, cpal::BufferSize::Fixed(1024));
+            assert_eq!(config.buffer_size, cpal::BufferSize::Fixed(128));
+        }
+
+        #[test]
+        fn a_range_device_gets_its_own_minimum_never_the_old_fixed_1024() {
+            let chosen = device_buffer_size(&range(128, 256));
+            assert_ne!(chosen, cpal::BufferSize::Fixed(1024));
+            assert_eq!(chosen, cpal::BufferSize::Fixed(128));
+            assert_eq!(device_buffer_size(&range(1, 8192)), cpal::BufferSize::Fixed(128));
+            assert_eq!(device_buffer_size(&range(512, 2048)), cpal::BufferSize::Fixed(512));
+            assert_eq!(
+                device_buffer_size(&cpal::SupportedBufferSize::Unknown),
+                cpal::BufferSize::Default
+            );
         }
 
         #[test]
