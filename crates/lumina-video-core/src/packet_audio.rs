@@ -3,6 +3,7 @@ use std::time::Duration;
 use crate::audio::AudioHandle;
 use crate::audio_ring_buffer::{RingBufferConfig, RingBufferProducer};
 use crate::media_backend::{AudioDecode, MediaError, Packet, Receive};
+use crate::ring_feed::RingFeed;
 
 pub const OUTPUT_RATE: u32 = 48_000;
 pub const OUTPUT_CHANNELS: u16 = 2;
@@ -31,10 +32,8 @@ impl Transport for crate::audio::AudioPlayer {
 
 pub struct PacketAudio {
     decoder: Box<dyn AudioDecode>,
-    producer: RingBufferProducer,
-    handle: AudioHandle,
+    feed: RingFeed,
     transport: Box<dyn Transport>,
-    first_samples: bool,
     ended: bool,
 }
 
@@ -48,10 +47,8 @@ impl PacketAudio {
         handle.set_available(true);
         PacketAudio {
             decoder,
-            producer,
-            handle,
+            feed: RingFeed::new(producer, handle, OUTPUT_RATE),
             transport,
-            first_samples: true,
             ended: false,
         }
     }
@@ -75,23 +72,23 @@ impl PacketAudio {
     }
 
     pub fn handle(&self) -> &AudioHandle {
-        &self.handle
+        self.feed.handle()
     }
 
     pub fn has_room(&self) -> bool {
-        self.producer.fill_level() < self.producer.capacity() / 2
+        self.feed.fill_level() < self.feed.capacity() / 2
     }
 
     pub fn fill_level(&self) -> usize {
-        self.producer.fill_level()
+        self.feed.fill_level()
     }
 
     pub fn capacity(&self) -> usize {
-        self.producer.capacity()
+        self.feed.capacity()
     }
 
     pub fn start(&mut self) {
-        self.handle.start_playback_epoch();
+        self.feed.handle().start_playback_epoch();
         self.transport.play();
     }
 
@@ -114,17 +111,8 @@ impl PacketAudio {
     fn drain_decoder(&mut self) -> Result<(), MediaError> {
         loop {
             match self.decoder.receive()? {
-                Receive::Item(samples) => {
-                    if self.first_samples {
-                        self.first_samples = false;
-                        self.handle
-                            .set_audio_format(OUTPUT_RATE, u32::from(samples.channels));
-                        self.handle.set_audio_base_pts(samples.pts);
-                    }
-                    self.producer.write(&samples.data);
-                }
-                Receive::NeedInput => return Ok(()),
-                Receive::Finished => return Ok(()),
+                Receive::Item(samples) => self.feed.write(&samples),
+                Receive::NeedInput | Receive::Finished => return Ok(()),
             }
         }
     }
@@ -137,31 +125,26 @@ impl PacketAudio {
     }
 
     pub fn is_drained(&self) -> bool {
-        self.ended && self.producer.fill_level() == 0
+        self.ended && self.feed.fill_level() == 0
     }
 
     pub fn flush(&mut self) {
-        self.producer.request_flush();
+        self.feed.flush();
         self.decoder.flush();
         self.transport.flush();
-        self.first_samples = true;
         self.ended = false;
     }
 
     pub fn set_speed(&mut self, speed: f32) {
-        let rate = (OUTPUT_RATE as f32 / speed).round().max(1.0) as u32;
-        self.decoder.set_output_rate(rate);
-        if !self.producer.queue_rate(speed) {
-            self.handle.set_speed(speed);
-        }
+        self.decoder.set_output_rate(self.feed.set_speed(speed));
     }
 
     pub fn position(&self) -> Duration {
-        self.handle.position()
+        self.feed.handle().position()
     }
 
     pub fn metrics(&self) -> crate::audio_ring_buffer::RingBufferMetrics {
-        self.producer.metrics()
+        self.feed.metrics()
     }
 
     #[cfg(any(

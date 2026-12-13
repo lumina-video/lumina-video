@@ -947,7 +947,6 @@ impl Drop for AudioThread {
     any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
 ))]
 struct AudioCommandContext<'a> {
-    base_rate: u32,
     media: &'a Option<crate::media_info::MediaInfoHandle>,
     player_channels: u16,
 }
@@ -1024,7 +1023,6 @@ const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
     any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
 ))]
 struct AudioWorkerState {
-    first_samples: bool,
     resume_at: Option<Duration>,
     playing: bool,
     transport_playing: bool,
@@ -1039,7 +1037,6 @@ struct AudioWorkerState {
 impl AudioWorkerState {
     fn new() -> Self {
         Self {
-            first_samples: true,
             resume_at: None,
             playing: false,
             transport_playing: false,
@@ -1083,8 +1080,8 @@ impl AudioWorkerState {
         false
     }
 
-    fn position(&mut self, handle: &crate::audio::AudioHandle) -> Duration {
-        let clock_valid = !self.first_samples
+    fn position(&mut self, handle: &crate::audio::AudioHandle, awaiting_first: bool) -> Duration {
+        let clock_valid = !awaiting_first
             && handle.playback_epoch().is_some()
             && handle.audio_base_pts().is_some();
         if clock_valid {
@@ -1104,12 +1101,11 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
     cmd: DecodeCommand,
     player: &mut P,
     decoder: &mut D,
-    producer: &crate::audio_ring_buffer::RingBufferProducer,
+    feed: &mut crate::ring_feed::RingFeed,
     state: &mut AudioWorkerState,
     handle: &crate::audio::AudioHandle,
     context: &AudioCommandContext<'_>,
 ) -> CommandResult {
-    let base_rate = &context.base_rate;
     let media = context.media;
     match cmd {
         DecodeCommand::Stop => CommandResult::Stop,
@@ -1122,8 +1118,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Continue(Some(false))
         }
         DecodeCommand::Seek(position) => {
-            producer.request_flush();
-            state.first_samples = true;
+            feed.flush();
             state.resume_at = Some(position);
             if let Err(e) = decoder.seek(position) {
                 tracing::error!("Audio seek failed: {}", e);
@@ -1136,7 +1131,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
         | DecodeCommand::SelectSubtitle(_)
         | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
         DecodeCommand::SelectAudio(track) => {
-            let resume = state.position(handle);
+            let resume = state.position(handle, feed.awaiting_first());
             let selected = decoder.select_track(track);
             if let Err(e) = &selected {
                 tracing::warn!("Audio track selection failed: {e}");
@@ -1145,8 +1140,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
                 return CommandResult::Continue(None);
             }
             decoder.set_output_channels(context.player_channels);
-            producer.request_flush();
-            state.first_samples = true;
+            feed.flush();
             state.resume_at = Some(resume);
             if let Err(e) = decoder.seek(resume) {
                 tracing::debug!("Audio reseek after track change: {e}");
@@ -1154,11 +1148,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Seeking
         }
         DecodeCommand::SetSpeed(speed) => {
-            let rate = (*base_rate as f32 / speed).round().max(1.0) as u32;
-            decoder.set_output_rate(rate);
-            if !producer.queue_rate(speed) {
-                handle.set_speed(speed);
-            }
+            decoder.set_output_rate(feed.set_speed(speed));
             CommandResult::Continue(None)
         }
     }
@@ -1179,19 +1169,6 @@ fn publish_accepted_audio_track(
         }
     }
     accepted
-}
-
-#[cfg(all(
-    feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
-))]
-fn reseed_audio_clock(
-    handle: &crate::audio::AudioHandle,
-    device_rate: u32,
-    samples: &crate::audio::AudioSamples,
-) {
-    handle.set_audio_format(device_rate, samples.channels as u32);
-    handle.set_audio_base_pts(samples.pts);
 }
 
 /// The main audio thread function - creates player and runs decode loop.
@@ -1304,10 +1281,10 @@ fn audio_thread_main(
     // (video start time was set by video_player before audio thread started)
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
+    let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), device_sample_rate);
     let mut state = AudioWorkerState::new();
     if let Some(resume) = resume {
         let context = AudioCommandContext {
-            base_rate: device_sample_rate,
             media: &media,
             player_channels,
         };
@@ -1327,7 +1304,7 @@ fn audio_thread_main(
                 cmd,
                 &mut player,
                 &mut decoder,
-                &producer,
+                &mut feed,
                 &mut state,
                 &handle,
                 &context,
@@ -1347,11 +1324,10 @@ fn audio_thread_main(
                 cmd,
                 &mut player,
                 &mut decoder,
-                &producer,
+                &mut feed,
                 &mut state,
                 &handle,
                 &AudioCommandContext {
-                    base_rate: device_sample_rate,
                     media: &media,
                     player_channels,
                 },
@@ -1371,11 +1347,10 @@ fn audio_thread_main(
                 cmd,
                 &mut player,
                 &mut decoder,
-                &producer,
+                &mut feed,
                 &mut state,
                 &handle,
                 &AudioCommandContext {
-                    base_rate: device_sample_rate,
                     media: &media,
                     player_channels,
                 },
@@ -1409,17 +1384,13 @@ fn audio_thread_main(
         };
 
         // Write decoded samples to ring buffer
-        if state.first_samples {
-            state.first_samples = false;
-            reseed_audio_clock(&handle, device_sample_rate, &samples);
-        }
-        producer.write(&samples.data);
+        feed.write(&samples);
 
         // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
         // so we must throttle the decode thread. When the buffer is comfortably full,
         // sleep for roughly one audio frame duration. When low, decode at max speed.
-        let fill = producer.fill_level();
-        let cap = producer.capacity();
+        let fill = feed.fill_level();
+        let cap = feed.capacity();
         if fill > cap / 2 {
             thread::sleep(Duration::from_millis(20));
         } else if fill > cap / 4 {
@@ -3214,7 +3185,8 @@ mod tests {
         use super::super::*;
         use crate::audio::AudioHandle;
         use crate::audio_pump::OutputPump;
-        use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig, RingBufferProducer};
+        use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig};
+        use crate::ring_feed::RingFeed;
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -3276,7 +3248,7 @@ mod tests {
 
         struct Rig {
             handle: AudioHandle,
-            producer: RingBufferProducer,
+            feed: RingFeed,
             pump: Rc<RefCell<OutputPump>>,
             state: AudioWorkerState,
             source: FakeSource,
@@ -3293,8 +3265,8 @@ mod tests {
                 });
                 let pump = Rc::new(RefCell::new(OutputPump::new(consumer, handle.clone(), 2)));
                 Self {
+                    feed: RingFeed::new(producer, handle.clone(), RATE),
                     handle,
-                    producer,
                     pump,
                     state: AudioWorkerState::new(),
                     source: FakeSource::new(),
@@ -3305,12 +3277,12 @@ mod tests {
             fn start_at(&mut self, base: Duration) {
                 self.handle.set_audio_base_pts(base);
                 self.handle.start_playback_epoch();
-                self.state.first_samples = false;
+                self.feed.mark_seeded();
             }
 
             fn write_seconds(&self, seconds: f32) {
                 let samples = (seconds * PER_SECOND as f32) as usize;
-                self.producer.write(&vec![0.5f32; samples]);
+                self.feed.producer().write(&vec![0.5f32; samples]);
             }
 
             fn play_seconds(&self, seconds: f32) {
@@ -3325,11 +3297,10 @@ mod tests {
                     cmd,
                     &mut FakeTransport,
                     &mut self.source,
-                    &self.producer,
+                    &mut self.feed,
                     &mut self.state,
                     &self.handle,
                     &AudioCommandContext {
-                        base_rate: RATE,
                         media: &self.media,
                         player_channels: 6,
                     },
@@ -3400,12 +3371,12 @@ mod tests {
             rig.write_seconds(2.0);
             rig.play_seconds(0.5);
             rig.source.reject_tracks = true;
-            let queued = rig.producer.fill_level();
+            let queued = rig.feed.fill_level();
             let result = rig.send(DecodeCommand::SelectAudio(9));
             assert!(matches!(result, CommandResult::Continue(None)));
-            assert_eq!(rig.producer.fill_level(), queued);
+            assert_eq!(rig.feed.fill_level(), queued);
             assert!(rig.source.seeks.is_empty());
-            assert!(!rig.state.first_samples);
+            assert!(!rig.feed.awaiting_first());
             rig.play_seconds(0.5);
             assert_eq!(rig.handle.position(), Duration::from_secs(11));
             assert_eq!(
@@ -3524,7 +3495,16 @@ mod tests {
             channels: 2,
             pts: Duration::from_secs(10),
         };
-        super::reseed_audio_clock(&handle, device_rate, &decoded);
+        let mut feed = crate::ring_feed::RingFeed::new(
+            crate::audio_ring_buffer::audio_ring_buffer(crate::audio_ring_buffer::RingBufferConfig {
+                capacity_samples: 1 << 10,
+                prefill_samples: 0,
+            })
+            .0,
+            handle.clone(),
+            device_rate,
+        );
+        feed.write(&decoded);
         handle.enable_playback_epoch();
         handle.add_samples_played(u64::from(device_rate) * 2);
         assert_ne!(resampled_rate, device_rate);
