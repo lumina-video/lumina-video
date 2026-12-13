@@ -448,6 +448,49 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
     assert!(!sink.0.lock().unwrap().open);
 }
 
+#[test]
+fn a_speed_change_after_a_paused_seek_resumes_pcm_at_the_seek_target() {
+    use lumina_video_core::audio::AudioHandle;
+    use lumina_video_core::audio_passthrough::{
+        PassthroughExit, PassthroughOutput, PassthroughThread,
+    };
+    use lumina_video_core::frame_queue::DecodeCommand;
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-paused-seek");
+    let file = single(&dir, "ac3", "mkv");
+    let providers = default_providers().expect("providers");
+    let handle = AudioHandle::new();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let caps = receiver();
+    tx.send(DecodeCommand::Seek(Duration::from_millis(600)))
+        .unwrap();
+    tx.send(DecodeCommand::SetSpeed(1.5)).unwrap();
+    let exit = PassthroughThread {
+        url: file.to_str().unwrap(),
+        providers: &providers,
+        caps: &caps,
+        handle: &handle,
+        commands: &rx,
+        stop: &stop,
+    }
+    .run(PassthroughOutput {
+        sink: Box::new(SharedSink::default()),
+        lip_sync_offset: Duration::ZERO,
+    });
+    assert_eq!(
+        exit,
+        PassthroughExit::Pcm {
+            track: None,
+            position: Duration::from_millis(600),
+            speed: 1.5,
+            playing: false,
+        }
+    );
+}
+
 fn levels_file(dir: &Path, layout: &str, channels: usize) -> PathBuf {
     let out = dir.join(format!("levels-{channels}.mkv"));
     let exprs: Vec<String> = (0..channels)
