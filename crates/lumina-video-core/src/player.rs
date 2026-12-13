@@ -61,6 +61,7 @@ pub(crate) fn audio_selection_route(
 fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
     to.set_volume(from.volume());
     to.set_muted(from.is_muted());
+    to.set_user_delay_ms(from.user_delay_ms());
 }
 
 pub(crate) fn ffmpeg_requested(value: Option<&str>) -> bool {

@@ -1249,6 +1249,7 @@ fn audio_thread_main(
         Ok(d) => d,
         Err(e) => {
             tracing::error!("Failed to create audio decoder: {}", e);
+            handle.update_status(|s| s.error = Some(e.to_string()));
             handle.set_available(false);
             return;
         }
@@ -1276,6 +1277,7 @@ fn audio_thread_main(
         Ok(pair) => pair,
         Err(e) => {
             tracing::error!("Failed to create audio player: {}", e);
+            handle.update_status(|s| s.error = Some(e.clone()));
             handle.set_available(false);
             return;
         }
