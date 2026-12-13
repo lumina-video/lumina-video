@@ -378,11 +378,18 @@ pub fn default_providers() -> Option<MediaProviders> {
 }
 
 pub fn ticks_to_duration(ticks: i64, time_base: (i32, i32)) -> Option<Duration> {
-    if ticks < 0 || time_base.1 <= 0 || time_base.0 <= 0 {
+    if ticks < 0 {
+        return None;
+    }
+    ticks_to_us(ticks, time_base).map(|us| Duration::from_micros(us as u64))
+}
+
+pub fn ticks_to_us(ticks: i64, time_base: (i32, i32)) -> Option<i64> {
+    if time_base.1 <= 0 || time_base.0 <= 0 {
         return None;
     }
     let us = ticks as i128 * time_base.0 as i128 * 1_000_000 / time_base.1 as i128;
-    u64::try_from(us).ok().map(Duration::from_micros)
+    i64::try_from(us).ok()
 }
 
 pub fn duration_to_ticks(d: Duration, time_base: (i32, i32)) -> i64 {
@@ -396,6 +403,13 @@ pub fn duration_to_ticks(d: Duration, time_base: (i32, i32)) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_ticks_keep_a_negative_priming_offset() {
+        assert_eq!(ticks_to_us(-1024, (1, 44_100)), Some(-23_219));
+        assert_eq!(ticks_to_us(90_000, (1, 90_000)), Some(1_000_000));
+        assert_eq!(ticks_to_us(5, (0, 1)), None);
+    }
 
     fn stream(index: usize, kind: StreamKind, default: bool) -> StreamInfo {
         StreamInfo {
