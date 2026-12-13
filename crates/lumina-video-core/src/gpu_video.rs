@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::video::{CpuFrame, DecodedFrame, PixelFormat};
+use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 const COPY_ALIGN: u32 = 256;
 
@@ -164,6 +164,7 @@ impl VideoTexture {
 
 pub struct VideoRenderer {
     device: wgpu::Device,
+    sixteen_bit_planes: bool,
     pipeline_yuv420p: wgpu::RenderPipeline,
     pipeline_nv12: wgpu::RenderPipeline,
     pipeline_yuv420p10: wgpu::RenderPipeline,
@@ -196,6 +197,46 @@ fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
         PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Rgba | PixelFormat::Rgb24 => [F::Rgba8Unorm, F::R8Unorm, F::R8Unorm],
     }
+}
+
+fn narrow_ten_bit(frame: &CpuFrame) -> Option<CpuFrame> {
+    let (format, shift) = match frame.format {
+        PixelFormat::Yuv420p10 => (PixelFormat::Yuv420p, 2),
+        PixelFormat::P010 => (PixelFormat::Nv12, 8),
+        _ => return None,
+    };
+    let sizes = plane_sizes(frame.format, frame.width, frame.height);
+    let samples_per_texel = |i: usize| {
+        if frame.format == PixelFormat::P010 && i == 1 {
+            2
+        } else {
+            1
+        }
+    };
+    let planes = frame
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(i, plane)| {
+            let row_samples = sizes[i].0 as usize * samples_per_texel(i);
+            let rows = sizes[i].1 as usize;
+            let mut data = vec![0u8; row_samples * rows];
+            for r in 0..rows {
+                let Some(row) = plane.data.get(r * plane.stride..) else {
+                    break;
+                };
+                for (x, pair) in row.chunks_exact(2).take(row_samples).enumerate() {
+                    data[r * row_samples + x] =
+                        (u16::from_le_bytes([pair[0], pair[1]]) >> shift) as u8;
+                }
+            }
+            Plane {
+                data,
+                stride: row_samples,
+            }
+        })
+        .collect();
+    Some(CpuFrame::new(format, frame.width, frame.height, planes))
 }
 
 fn pad_rows(data: &[u8], stride: usize, row_bytes: usize, rows: u32) -> (u32, Cow<'_, [u8]>) {
@@ -363,8 +404,18 @@ impl VideoRenderer {
             sampler,
             params,
             dummy,
+            sixteen_bit_planes: device
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         })
     }
+
+    pub fn ten_bit_shown_as_eight(&self) -> bool {
+        !self.sixteen_bit_planes
+    }
+
+    pub const TEN_BIT_AS_EIGHT_REASON: &'static str =
+        "10 bit shown as 8 bit: this GPU has no 16 bit textures";
 
     pub fn set_color_params(&self, queue: &wgpu::Queue, params: ColorParams) {
         queue.write_buffer(&self.params, 0, &params.bytes());
@@ -471,6 +522,10 @@ impl VideoRenderer {
         frame: &CpuFrame,
         reuse: Option<VideoTexture>,
     ) -> VideoTexture {
+        let narrowed = (!self.sixteen_bit_planes)
+            .then(|| narrow_ten_bit(frame))
+            .flatten();
+        let frame = narrowed.as_ref().unwrap_or(frame);
         let reusable = reuse.filter(|t| {
             !t.zero_copy
                 && t.width == frame.width

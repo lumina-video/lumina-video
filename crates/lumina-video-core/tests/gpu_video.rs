@@ -138,6 +138,53 @@ fn close(a: [u8; 4], want: [u8; 3], tol: i32) -> bool {
     (0..3).all(|i| (a[i] as i32 - want[i] as i32).abs() <= tol)
 }
 
+fn device_without_sixteen_bit_textures() -> Option<(wgpu::Device, wgpu::Queue)> {
+    std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()?;
+    assert!(adapter.get_info().name.to_lowercase().contains("llvmpipe"));
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    assert!(!device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+    Some((device, queue))
+}
+
+#[test]
+fn a_device_without_sixteen_bit_textures_shows_ten_bit_as_eight_bit_without_validation_errors() {
+    let Some((device, queue)) = device_without_sixteen_bit_textures() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    assert!(renderer.ten_bit_shown_as_eight());
+    let cases: [([u16; 3], [u8; 3]); 4] = [
+        ([940, 512, 512], [255, 255, 255]),
+        ([64, 512, 512], [0, 0, 0]),
+        ([252, 409, 960], [255, 0, 0]),
+        ([502, 512, 512], [128, 128, 128]),
+    ];
+    for format in [PixelFormat::Yuv420p10, PixelFormat::P010] {
+        for (yuv, want) in cases {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let frame = DecodedFrame::Cpu(ten_bit_frame(format, yuv[0], yuv[1], yuv[2], 64, 64));
+            let tex = renderer
+                .import_frame(&device, &queue, &frame, None)
+                .expect("import");
+            let px = render_pixel(&device, &queue, &renderer, &tex);
+            let error = pollster::block_on(scope.pop());
+            assert!(error.is_none(), "{format:?} {yuv:?}: {error:?}");
+            assert!(close(px, want, 6), "{format:?} {yuv:?} got {px:?}");
+        }
+    }
+}
+
 fn plane16(values: &[u16], width: usize) -> Plane {
     Plane {
         data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
