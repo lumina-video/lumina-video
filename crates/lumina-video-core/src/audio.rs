@@ -1118,11 +1118,11 @@ mod cpal_impl {
         }
 
         #[test]
-        fn a_device_with_no_measured_history_gets_its_default_buffer_never_a_literal() {
+        fn a_device_with_no_measured_history_starts_at_the_smallest_size_it_reports_and_a_rangeless_one_gets_its_default() {
             let policy = crate::audio_buffer::AudioBufferPolicy::default();
             let config =
                 output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink", &policy);
-            assert_eq!(config.buffer_size, cpal::BufferSize::Default);
+            assert_eq!(config.buffer_size, cpal::BufferSize::Fixed(128));
             assert_eq!(
                 device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink", &policy),
                 cpal::BufferSize::Default

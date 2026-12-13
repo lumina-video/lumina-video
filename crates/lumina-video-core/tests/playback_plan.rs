@@ -489,15 +489,25 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
                     match (a.buffer, sink.buffer_frames) {
                         (BufferChoice::Fixed(b), Some((lo, hi))) => {
                             assert!(b >= lo && b <= hi);
-                            let measured = history.devices.get("matrix sink").unwrap();
-                            assert!(measured.iter().any(|t| t.frames == b && t.underruns == 0));
-                            assert!(measured
-                                .iter()
-                                .filter(|t| t.underruns == 0 && t.frames >= lo && t.frames <= hi)
-                                .all(|t| t.frames >= b));
+                            let clean: Vec<u32> = history
+                                .devices
+                                .get("matrix sink")
+                                .map(|m| {
+                                    m.iter()
+                                        .filter(|t| t.underruns == 0 && t.frames >= lo && t.frames <= hi)
+                                        .map(|t| t.frames)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if clean.is_empty() {
+                                assert_eq!(b, lo.max(1));
+                            } else {
+                                assert!(clean.contains(&b));
+                                assert!(clean.iter().all(|f| *f >= b));
+                            }
                         }
                         (BufferChoice::Fixed(_), None) => panic!("a size picked with no range"),
-                        (BufferChoice::DeviceDefault, _) => {}
+                        (BufferChoice::DeviceDefault, range) => assert_eq!(range, None),
                     }
                     assert!(full.rejected.iter().any(|r| r.stage == "audio buffer"));
                     for r in &full.rejected {

@@ -72,6 +72,10 @@ impl AudioBufferPolicy {
     }
 }
 
+pub fn output_accepted(written: usize, still_queued: usize) -> bool {
+    written > 0 && still_queued < written
+}
+
 pub fn ladder(min: u32, max: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut frames = min.max(1);
@@ -99,9 +103,10 @@ pub fn decide(
     };
     let Some(trials) = history.devices.get(device) else {
         return BufferDecision {
-            choice: BufferChoice::DeviceDefault,
+            choice: BufferChoice::Fixed(min.max(1)),
             reason: format!(
-                "{device} has no measured history, using its default buffer until it is measured"
+                "{device} has no measured history, starting at the smallest size it reports ({}) because its default buffer can hold seconds of audio",
+                min.max(1)
             ),
         };
     };
@@ -116,9 +121,10 @@ pub fn decide(
             reason: format!("{device}: the smallest measured size with no underruns is {frames} frames"),
         },
         None => BufferDecision {
-            choice: BufferChoice::DeviceDefault,
+            choice: BufferChoice::Fixed(min.max(1)),
             reason: format!(
-                "{device}: no measured size in {min} to {max} frames ran without underruns, using its default buffer"
+                "{device}: no measured size in {min} to {max} frames ran without underruns, starting at the smallest size it reports ({}) because its default buffer can hold seconds of audio",
+                min.max(1)
             ),
         },
     }
@@ -263,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn a_device_with_no_history_starts_at_the_smallest_size_it_reports_and_says_so() {
+        let d = decide("fresh", Some((1, 4096)), &BufferHistory::default());
+        assert_eq!(d.choice, BufferChoice::Fixed(1));
+        assert!(d.reason.contains("smallest size it reports"), "{}", d.reason);
+        let d = decide("fresh", Some((128, 256)), &BufferHistory::default());
+        assert_eq!(d.choice, BufferChoice::Fixed(128));
+        let none_clean = history("sink", &[(64, 5), (128, 2)]);
+        let d = decide("sink", Some((1, 4096)), &none_clean);
+        assert_eq!(d.choice, BufferChoice::Fixed(1));
+    }
+
+    #[test]
+    fn output_accepts_samples_when_the_ring_drained_even_if_none_are_audible_yet() {
+        assert!(output_accepted(96_000, 0));
+        assert!(output_accepted(96_000, 40_000));
+        assert!(!output_accepted(96_000, 96_000));
+        assert!(!output_accepted(0, 0));
+    }
+
+    #[test]
     fn the_ladder_doubles_from_the_device_minimum_inside_its_range() {
         assert_eq!(ladder(1, 2097152).len(), 22);
         assert_eq!(ladder(128, 256), vec![128, 256]);
@@ -282,11 +308,11 @@ mod tests {
     fn a_device_with_no_clean_size_or_no_history_or_no_range_uses_its_default_and_says_why() {
         let none_clean = history("sink", &[(64, 5), (128, 2)]);
         let d = decide("sink", Some((1, 4096)), &none_clean);
-        assert_eq!(d.choice, BufferChoice::DeviceDefault);
+        assert_eq!(d.choice, BufferChoice::Fixed(1));
         assert!(d.reason.contains("without underruns"));
         let d = decide("other", Some((1, 4096)), &none_clean);
-        assert_eq!(d.choice, BufferChoice::DeviceDefault);
-        assert!(d.reason.contains("no measured history"));
+        assert_eq!(d.choice, BufferChoice::Fixed(1));
+        assert!(d.reason.contains("smallest size it reports"));
         let d = decide("sink", None, &none_clean);
         assert_eq!(d.choice, BufferChoice::DeviceDefault);
         assert!(d.reason.contains("no buffer range"));
@@ -296,7 +322,8 @@ mod tests {
     fn a_measured_size_outside_the_current_range_is_ignored() {
         let h = history("sink", &[(64, 0)]);
         let d = decide("sink", Some((128, 256)), &h);
-        assert_eq!(d.choice, BufferChoice::DeviceDefault);
+        assert_eq!(d.choice, BufferChoice::Fixed(128));
+        assert!(d.reason.contains("without underruns"), "{}", d.reason);
     }
 
     #[test]
@@ -316,7 +343,7 @@ mod tests {
         let plain = AudioBufferPolicy::default();
         assert_eq!(forced.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(384));
         assert_eq!(measured.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(256));
-        assert_eq!(plain.choose("sink", Some((1, 8192))).choice, BufferChoice::DeviceDefault);
+        assert_eq!(plain.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(1));
     }
 
     #[test]

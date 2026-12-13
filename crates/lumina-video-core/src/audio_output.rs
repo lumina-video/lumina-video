@@ -151,7 +151,9 @@ pub fn play_test_tone(
     while handle.samples_played() < samples.len() as u64 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    if handle.samples_played() == 0 {
+    if handle.samples_played() == 0
+        && !crate::audio_buffer::output_accepted(samples.len(), producer.fill_level())
+    {
         return Err("the output accepted no samples".to_string());
     }
     Ok(())

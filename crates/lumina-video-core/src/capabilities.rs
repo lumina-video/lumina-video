@@ -336,10 +336,10 @@ mod tests {
     }
 
     #[test]
-    fn a_sink_with_no_buffer_history_is_planned_with_its_default_buffer_and_says_so() {
+    fn a_sink_with_no_buffer_history_is_planned_at_its_smallest_reported_size_and_says_so() {
         let d = crate::audio_buffer::decide("x", Some((128, 256)), &Default::default());
-        assert_eq!(d.choice, crate::audio_buffer::BufferChoice::DeviceDefault);
-        assert!(d.reason.contains("default buffer"));
+        assert_eq!(d.choice, crate::audio_buffer::BufferChoice::Fixed(128));
+        assert!(d.reason.contains("smallest size it reports"));
     }
 
     #[test]
