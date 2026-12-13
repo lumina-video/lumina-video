@@ -278,6 +278,32 @@ impl OutputPreference {
         OutputPreference::PreferPassthrough,
     ];
 
+    pub fn label(self) -> &'static str {
+        match self {
+            OutputPreference::Auto => "Auto",
+            OutputPreference::PreferPcm => "Prefer decoded PCM",
+            OutputPreference::PreferPassthrough => "Prefer passthrough",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        OutputPreference::ALL
+            .iter()
+            .position(|p| *p == self)
+            .unwrap_or(0)
+    }
+
+    pub fn from_label(label: &str) -> Option<OutputPreference> {
+        OutputPreference::ALL
+            .iter()
+            .copied()
+            .find(|p| p.label() == label)
+    }
+
+    pub fn from_index(i: usize) -> OutputPreference {
+        OutputPreference::ALL.get(i).copied().unwrap_or_default()
+    }
+
     pub fn tier_order(self) -> [Tier; 5] {
         TIER_ORDER
             .iter()
@@ -842,6 +868,17 @@ mod tests {
             }
         }
         assert_eq!(TIER_ORDER.len(), OutputPreference::ALL.len());
+    }
+
+    #[test]
+    fn every_preference_has_a_label_and_round_trips_its_index() {
+        for (i, pref) in OutputPreference::ALL.iter().enumerate() {
+            assert_eq!(pref.index(), i);
+            assert_eq!(OutputPreference::from_index(i), *pref);
+            assert!(!pref.label().is_empty());
+            assert_eq!(OutputPreference::from_label(pref.label()), Some(*pref));
+        }
+        assert_eq!(OutputPreference::from_index(99), OutputPreference::Auto);
     }
 
     #[test]
