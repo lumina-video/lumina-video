@@ -38,6 +38,7 @@ pub fn open_gpu(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
     pci_bus: Option<&str>,
+    masked: wgpu::Features,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
     let adapter = match pci_bus.filter(|b| !b.is_empty()) {
         Some(bus) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
@@ -55,11 +56,32 @@ pub fn open_gpu(
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("lumina"),
         required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-        required_features: wanted_features(&adapter),
+        required_features: wanted_features(&adapter) - masked,
         ..Default::default()
     }))
     .map_err(|e| format!("no device: {e}"))?;
+    note_opened(&adapter, &device);
     Ok((adapter, device, queue))
+}
+
+static OPENED: std::sync::Mutex<Option<crate::playback_plan::GpuCaps>> = std::sync::Mutex::new(None);
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn note_opened(adapter: &wgpu::Adapter, device: &wgpu::Device) {
+    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(gpu_caps(adapter, device));
+}
+
+pub fn opened_gpu() -> Option<crate::playback_plan::GpuCaps> {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn ten_bit_native() -> bool {
+    opened_gpu().is_none_or(|g| g.texture_format_16bit_norm)
 }
 
 #[cfg(feature = "hwmedia")]
@@ -158,7 +180,7 @@ mod tests {
     #[test]
     fn a_device_opened_by_lumina_reports_its_own_features_in_the_gpu_caps() {
         let instance = wgpu::Instance::default();
-        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, None) else {
+        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, None, wgpu::Features::empty()) else {
             return;
         };
         let caps = gpu_caps(&adapter, &device);
@@ -171,6 +193,30 @@ mod tests {
             device.limits().max_texture_dimension_2d
         );
         assert_eq!(wanted_features(&adapter) & !adapter.features(), wgpu::Features::empty());
+    }
+
+    #[test]
+    fn a_masked_device_reports_no_16_bit_textures_and_the_plan_takes_half_float_planes() {
+        let instance = wgpu::Instance::default();
+        let Ok((adapter, device, _queue)) = open_gpu(
+            &instance,
+            None,
+            None,
+            wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+        ) else {
+            return;
+        };
+        let caps = gpu_caps(&adapter, &device);
+        assert!(!caps.texture_format_16bit_norm);
+        let (path, planes) = crate::playback_plan::ten_bit_layout(caps.texture_format_16bit_norm);
+        assert_eq!(path, crate::playback_plan::ColourPath::TenBitInHalfFloat);
+        assert_eq!(
+            planes,
+            [
+                crate::playback_plan::PlaneFormat::R16Float,
+                crate::playback_plan::PlaneFormat::Rg16Float
+            ]
+        );
     }
 
     #[test]
