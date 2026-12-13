@@ -89,8 +89,15 @@ impl<S: PacketSink> PacketPlayer<S> {
             .chain(audio_stream)
             .collect();
         let _ = inner.set_active_streams(&active);
+        let mut start_us = 0;
+        let mut events = VecDeque::new();
         if start_secs > 0 {
-            let _ = inner.seek(origin + Duration::from_secs(u64::from(start_secs)));
+            match inner.seek(origin + Duration::from_secs(u64::from(start_secs))) {
+                Ok(()) => start_us = i64::from(start_secs) * 1_000_000,
+                Err(e) => events.push_back(PacketEvent::Note(format!(
+                    "start at {start_secs} s refused, playing from 0: {e}"
+                ))),
+            }
         }
         let audio_time_base = audio_stream
             .and_then(|i| info.streams.get(i))
@@ -110,10 +117,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             audio_started: false,
             held: None,
             demux_done: false,
-            position_us: i64::from(start_secs) * 1_000_000,
+            position_us: start_us,
             paused: false,
             finished: false,
-            events: VecDeque::new(),
+            events,
         }
     }
 
@@ -440,6 +447,7 @@ mod tests {
         queue: VecDeque<(usize, i64, bool)>,
         count: usize,
         seeks: Arc<Mutex<Vec<Duration>>>,
+        refuse_seek: bool,
     }
 
     fn script(start: i64, count: usize) -> VecDeque<(usize, i64, bool)> {
@@ -459,6 +467,9 @@ mod tests {
             Ok(self.queue.pop_front().map(|(s, p, k)| packet(s, p, k)))
         }
         fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+            if self.refuse_seek {
+                return Err(MediaError::Unsupported("no seeking".into()));
+            }
             self.seeks.lock().unwrap().push(position);
             self.queue = script(position.as_micros() as i64, self.count.min(5));
             Ok(())
@@ -481,6 +492,7 @@ mod tests {
                 queue: script(0, count),
                 count,
                 seeks: seeks.clone(),
+                refuse_seek: false,
             }),
             seeks,
         )
@@ -696,6 +708,32 @@ mod tests {
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let _p = PacketPlayer::new(d, 30, Some(FakeSink(log)), None);
         assert_eq!(seeks.lock().unwrap().as_slice(), &[Duration::from_secs(30)]);
+    }
+
+    #[test]
+    fn a_start_offset_the_container_refuses_starts_at_zero_and_says_so() {
+        let seeks = Arc::new(Mutex::new(Vec::new()));
+        let d = Box::new(Source {
+            info: ContainerInfo {
+                duration: Some(Duration::from_secs(600)),
+                streams: vec![stream(0, StreamKind::Video), stream(1, StreamKind::Audio)],
+                ..ContainerInfo::default()
+            },
+            queue: script(0, 2),
+            count: 2,
+            seeks,
+            refuse_seek: true,
+        });
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 30, Some(FakeSink(log)), None);
+        assert_eq!(p.position_secs(), 0.0);
+        let events = p.poll().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PacketEvent::Note(n) if n.contains("start at 30 s refused"))),
+            "{events:?}"
+        );
     }
 
     #[test]
