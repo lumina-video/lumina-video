@@ -739,8 +739,15 @@ mod cpal_impl {
             ring_config: RingBufferConfig,
             external_handle: Option<AudioHandle>,
             output_sample_rate: Option<u32>,
+            policy: &crate::audio_buffer::AudioBufferPolicy,
         ) -> Result<(Self, RingBufferProducer), String> {
-            Self::new_ring_buffer_with_channels(ring_config, external_handle, output_sample_rate, 2)
+            Self::new_ring_buffer_with_channels(
+                ring_config,
+                external_handle,
+                output_sample_rate,
+                2,
+                policy,
+            )
         }
 
         pub fn device_max_channels() -> Result<u16, String> {
@@ -767,6 +774,7 @@ mod cpal_impl {
             external_handle: Option<AudioHandle>,
             output_sample_rate: Option<u32>,
             wanted_channels: u16,
+            policy: &crate::audio_buffer::AudioBufferPolicy,
         ) -> Result<(Self, RingBufferProducer), String> {
             let host = cpal::default_host();
             let device = crate::audio_output::open_output_device(&host)?;
@@ -776,6 +784,7 @@ mod cpal_impl {
                 external_handle,
                 output_sample_rate,
                 wanted_channels,
+                policy,
             )
         }
 
@@ -785,6 +794,7 @@ mod cpal_impl {
             external_handle: Option<AudioHandle>,
             output_sample_rate: Option<u32>,
             wanted_channels: u16,
+            policy: &crate::audio_buffer::AudioBufferPolicy,
         ) -> Result<(Self, RingBufferProducer), String> {
             let supported_config = device
                 .default_output_config()
@@ -838,6 +848,7 @@ mod cpal_impl {
                 stream_sample_rate,
                 supported_config.buffer_size(),
                 &crate::audio_output::device_name_of(&device),
+                policy,
             );
             tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
 
@@ -855,6 +866,7 @@ mod cpal_impl {
                 consumer,
                 handle.clone(),
                 playing.clone(),
+                policy,
             ) {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -877,6 +889,7 @@ mod cpal_impl {
                         retry_consumer,
                         handle.clone(),
                         playing.clone(),
+                        policy,
                     )?
                 }
             };
@@ -963,40 +976,41 @@ mod cpal_impl {
         consumer: RingBufferConsumer,
         handle: AudioHandle,
         playing: Arc<AtomicBool>,
+        policy: &crate::audio_buffer::AudioBufferPolicy,
     ) -> Result<cpal::Stream, String> {
         match sample_format {
             SampleFormat::I8 => {
-                build_cpal_stream_typed::<i8>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<i8>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::I16 => {
-                build_cpal_stream_typed::<i16>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<i16>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::I24 => {
-                build_cpal_stream_typed::<I24>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<I24>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::I32 => {
-                build_cpal_stream_typed::<i32>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<i32>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::I64 => {
-                build_cpal_stream_typed::<i64>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<i64>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::U8 => {
-                build_cpal_stream_typed::<u8>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<u8>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::U16 => {
-                build_cpal_stream_typed::<u16>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<u16>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::U32 => {
-                build_cpal_stream_typed::<u32>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<u32>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::U64 => {
-                build_cpal_stream_typed::<u64>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<u64>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::F32 => {
-                build_cpal_stream_typed::<f32>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<f32>(device, config, consumer, handle, playing, policy)
             }
             SampleFormat::F64 => {
-                build_cpal_stream_typed::<f64>(device, config, consumer, handle, playing)
+                build_cpal_stream_typed::<f64>(device, config, consumer, handle, playing, policy)
             }
             other => Err(format!("Unsupported output sample format: {other:?}")),
         }
@@ -1008,19 +1022,21 @@ mod cpal_impl {
         consumer: RingBufferConsumer,
         handle: AudioHandle,
         playing: Arc<AtomicBool>,
+        policy: &crate::audio_buffer::AudioBufferPolicy,
     ) -> Result<cpal::Stream, String>
     where
         T: SizedSample + FromSample<f32>,
     {
         let mut pump = OutputPump::new(consumer, handle, config.channels as usize);
         let config_channels = config.channels;
+        let callback_policy = policy.clone();
         let samples_per_sec = u64::from(config.sample_rate) * u64::from(config.channels);
 
         let stream = device
             .build_output_stream(
                 *config,
                 move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-                    crate::audio_buffer::note_callback_frames(data.len() / usize::from(config_channels.max(1)));
+                    callback_policy.note_callback_frames(data.len() / usize::from(config_channels.max(1)));
                     let ts = info.timestamp();
                     let delay = ts.playback.saturating_duration_since(ts.callback);
                     pump.set_device_delay(delay, device_delay_samples(delay, samples_per_sec));
@@ -1040,32 +1056,28 @@ mod cpal_impl {
         sample_rate: u32,
         supported: &cpal::SupportedBufferSize,
         device_name: &str,
+        policy: &crate::audio_buffer::AudioBufferPolicy,
     ) -> cpal::StreamConfig {
         cpal::StreamConfig {
             channels,
             sample_rate,
-            buffer_size: device_buffer_size(supported, device_name),
+            buffer_size: device_buffer_size(supported, device_name, policy),
         }
     }
 
     pub(crate) fn device_buffer_size(
         supported: &cpal::SupportedBufferSize,
         device_name: &str,
+        policy: &crate::audio_buffer::AudioBufferPolicy,
     ) -> cpal::BufferSize {
-        use crate::audio_buffer::{decide, forced_choice, load_history, BufferChoice};
+        use crate::audio_buffer::BufferChoice;
         let range = match supported {
             cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
             cpal::SupportedBufferSize::Unknown => None,
         };
-        let choice = match forced_choice() {
-            Some(c) => c,
-            None => {
-                let decision = decide(device_name, range, &load_history());
-                tracing::info!("Audio buffer: {}", decision.reason);
-                decision.choice
-            }
-        };
-        match choice {
+        let decision = policy.choose(device_name, range);
+        tracing::info!("Audio buffer: {}", decision.reason);
+        match decision.choice {
             BufferChoice::Fixed(frames) => cpal::BufferSize::Fixed(frames),
             BufferChoice::DeviceDefault => cpal::BufferSize::Default,
         }
@@ -1107,24 +1119,25 @@ mod cpal_impl {
 
         #[test]
         fn a_device_with_no_measured_history_gets_its_default_buffer_never_a_literal() {
-            crate::audio_buffer::set_forced_choice(None);
-            crate::audio_buffer::set_history_path(None);
-            let config = output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink");
+            let policy = crate::audio_buffer::AudioBufferPolicy::default();
+            let config =
+                output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink", &policy);
             assert_eq!(config.buffer_size, cpal::BufferSize::Default);
             assert_eq!(
-                device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink"),
+                device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink", &policy),
                 cpal::BufferSize::Default
             );
         }
 
         #[test]
         fn a_forced_size_from_the_measurement_is_used_as_given() {
-            crate::audio_buffer::set_forced_choice(Some(crate::audio_buffer::BufferChoice::Fixed(384)));
+            let policy = crate::audio_buffer::AudioBufferPolicy::forcing(
+                crate::audio_buffer::BufferChoice::Fixed(384),
+            );
             assert_eq!(
-                device_buffer_size(&range(1, 8192), "sink"),
+                device_buffer_size(&range(1, 8192), "sink", &policy),
                 cpal::BufferSize::Fixed(384)
             );
-            crate::audio_buffer::set_forced_choice(None);
         }
 
         #[test]

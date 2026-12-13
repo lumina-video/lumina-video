@@ -61,12 +61,14 @@ impl PacketAudio {
     pub fn open_device(
         decoder: Box<dyn AudioDecode>,
         handle: AudioHandle,
+        policy: &crate::audio_buffer::AudioBufferPolicy,
     ) -> Result<PacketAudio, String> {
         let (player, producer) = crate::audio::AudioPlayer::new_ring_buffer_with_channels(
             Self::ring_config(),
             Some(handle.clone()),
             Some(OUTPUT_RATE),
             OUTPUT_CHANNELS,
+            policy,
         )?;
         Ok(PacketAudio::new(
             decoder,

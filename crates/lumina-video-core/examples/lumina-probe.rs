@@ -80,19 +80,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    lumina_video_core::audio_buffer::set_history_path(
-        p.history
-            .clone()
-            .or_else(|| std::env::var_os("LUMINA_AUDIO_HISTORY").map(Into::into)),
-    );
+    let history = p
+        .history
+        .clone()
+        .or_else(|| std::env::var_os("LUMINA_AUDIO_HISTORY").map(Into::into));
     let probe = ProbeOptions {
+        audio_history: history.clone(),
         selection: p.selection.clone(),
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();
     let result = match p.command.as_str() {
         "caps" => Ok(caps(&probe)),
-        "measure-audio" => measure_audio(p.seconds as u64, p.history.is_some()),
+        "measure-audio" => measure_audio(p.seconds as u64, history.as_deref()),
         "plan" => plan(&source, &probe),
         _ => check(
             &source,

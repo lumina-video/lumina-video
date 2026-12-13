@@ -205,6 +205,14 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
     let caps = unknown_peak_from_source(inputs, rejected);
     let needs_deep = matches!(caps.target, OutputEncoding::Pq | OutputEncoding::Hlg);
     let deep_link = inputs.display.link_bit_depths.iter().any(|d| *d >= 10);
+    if caps.kind != DisplayKind::Sdr && needs_deep && !deep_link {
+        rejected.push(Rejected {
+            stage: "output",
+            option: format!("{:?} output", caps.target),
+            reason: "the display link carries no more than 8 bits".to_string(),
+        });
+        return DisplayCaps::sdr();
+    }
     let Some(offer) = inputs.display.surface.as_ref() else {
         if caps.kind != DisplayKind::Sdr {
             rejected.push(Rejected {
@@ -216,6 +224,18 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
         }
         return caps;
     };
+    output_for_surface(caps, offer, &inputs.gpu, rejected)
+}
+
+pub fn output_for_surface(
+    caps: DisplayCaps,
+    offer: &SurfaceOffer,
+    gpu: &GpuCaps,
+    rejected: &mut Vec<Rejected>,
+) -> DisplayCaps {
+    if caps.kind == DisplayKind::Sdr {
+        return caps;
+    }
     let surface = offer.hdr;
     let surface_offers = match caps.target {
         OutputEncoding::Pq => surface.pq,
@@ -223,7 +243,7 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
         OutputEncoding::ScrgbLinear => surface.scrgb,
         OutputEncoding::Srgb => true,
     };
-    if caps.kind != DisplayKind::Sdr && !surface_offers {
+    if !surface_offers {
         rejected.push(Rejected {
             stage: "output",
             option: format!("{:?} output", caps.target),
@@ -234,16 +254,12 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
         });
         return DisplayCaps::sdr();
     }
-    if caps.kind != DisplayKind::Sdr && needs_deep && !(inputs.gpu.rgb10a2_surface && deep_link) {
-        let reason = if !inputs.gpu.rgb10a2_surface {
-            format!("{} offers no 10 bit surface", inputs.gpu.name)
-        } else {
-            "the display link carries no more than 8 bits".to_string()
-        };
+    let needs_deep = matches!(caps.target, OutputEncoding::Pq | OutputEncoding::Hlg);
+    if needs_deep && !gpu.rgb10a2_surface {
         rejected.push(Rejected {
             stage: "output",
             option: format!("{:?} output", caps.target),
-            reason,
+            reason: format!("{} offers no 10 bit surface", gpu.name),
         });
         return DisplayCaps::sdr();
     }

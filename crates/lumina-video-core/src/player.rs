@@ -148,6 +148,7 @@ pub struct CorePlayer {
     ))]
     audio_thread: Option<AudioThread>,
     audio_output: crate::audio_passthrough::AudioOutputCaps,
+    audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     #[cfg(all(
         feature = "ffmpeg",
         any(
@@ -203,6 +204,7 @@ impl CorePlayer {
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
+            audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
             #[cfg(all(
                 feature = "ffmpeg",
                 any(
@@ -263,6 +265,7 @@ impl CorePlayer {
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
+            audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
             #[cfg(all(
                 feature = "ffmpeg",
                 any(
@@ -286,6 +289,10 @@ impl CorePlayer {
 
     pub fn set_audio_output(&mut self, caps: crate::audio_passthrough::AudioOutputCaps) {
         self.audio_output = caps;
+    }
+
+    pub fn set_audio_buffer_policy(&mut self, policy: crate::audio_buffer::AudioBufferPolicy) {
+        self.audio_buffer_policy = policy;
     }
 
     #[cfg(all(
@@ -324,6 +331,7 @@ impl CorePlayer {
             self.media_info.clone(),
             self.audio_output.clone(),
             self.passthrough.take(),
+            self.audio_buffer_policy.clone(),
         ) else {
             return false;
         };
@@ -552,6 +560,7 @@ impl CorePlayer {
                         self.media_info.clone(),
                         self.audio_output.clone(),
                         self.passthrough.take(),
+                        self.audio_buffer_policy.clone(),
                     ) {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();

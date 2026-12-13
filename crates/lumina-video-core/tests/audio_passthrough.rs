@@ -421,6 +421,7 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
             sink: Box::new(sink.clone()),
             lip_sync_offset: Duration::ZERO,
         }),
+        lumina_video_core::audio_buffer::AudioBufferPolicy::default(),
     )
     .unwrap();
     let handle = thread.handle();

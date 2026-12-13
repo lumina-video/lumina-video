@@ -839,7 +839,14 @@ impl AudioThread {
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
     ) -> Option<Self> {
-        Self::with_passthrough(url, video_start_time, media, caps, None)
+        Self::with_passthrough(
+            url,
+            video_start_time,
+            media,
+            caps,
+            None,
+            crate::audio_buffer::AudioBufferPolicy::from_environment(),
+        )
     }
 
     pub fn with_passthrough(
@@ -848,6 +855,7 @@ impl AudioThread {
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
         passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -892,7 +900,10 @@ impl AudioThread {
                 command_rx,
                 stop,
                 media,
-                caps,
+                PcmOutput {
+                    caps,
+                    buffer_policy,
+                },
                 resume,
             );
         });
@@ -1319,15 +1330,32 @@ fn run_passthrough(
         target_os = "windows"
     )
 ))]
+struct PcmOutput {
+    caps: crate::audio_passthrough::AudioOutputCaps,
+    buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,
     command_rx: crossbeam_channel::Receiver<DecodeCommand>,
     stop_flag: Arc<AtomicBool>,
     media: Option<crate::media_info::MediaInfoHandle>,
-    caps: crate::audio_passthrough::AudioOutputCaps,
+    output: PcmOutput,
     resume: Option<PcmResume>,
 ) {
+    let PcmOutput {
+        caps,
+        buffer_policy,
+    } = output;
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
 
@@ -1391,6 +1419,7 @@ fn audio_thread_main(
             Some(handle.clone()),
             None,
             channels,
+            &buffer_policy,
         ) {
             Ok((player, producer)) => {
                 let player_channels = player.channels();

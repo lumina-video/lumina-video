@@ -22,6 +22,7 @@ pub struct ProbeOptions {
     pub preference: OutputPreference,
     pub preferred_language: Option<String>,
     pub drm_dir: Option<std::path::PathBuf>,
+    pub audio_history: Option<std::path::PathBuf>,
 }
 
 pub struct Report {
@@ -426,7 +427,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             sink_unread,
             preference: options.preference,
             preferred_language: options.preferred_language.clone(),
-            buffer_history: crate::audio_buffer::load_history(),
+            buffer_history: crate::audio_buffer::load_history(options.audio_history.as_deref()),
         },
         colour,
         notes,
@@ -696,16 +697,19 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     })
 }
 
-pub fn measure_audio(seconds_per_size: u64, save: bool) -> Result<Report, String> {
+pub fn measure_audio(
+    seconds_per_size: u64,
+    history_file: Option<&std::path::Path>,
+) -> Result<Report, String> {
     use cpal::traits::HostTrait;
     let host = cpal::default_host();
     let device = crate::audio_output::open_output_device(&host)?;
     let name = crate::audio_output::device_name_of(&device);
     let trials = crate::audio_buffer::measure_device(device, seconds_per_size, |_| {})?;
-    let mut history = crate::audio_buffer::load_history();
+    let mut history = crate::audio_buffer::load_history(history_file);
     history.devices.insert(name.clone(), trials.clone());
-    if save {
-        crate::audio_buffer::save_history(&history)?;
+    if let Some(path) = history_file {
+        crate::audio_buffer::save_history(path, &history)?;
     }
     let range = host
         .default_output_device()
@@ -719,7 +723,7 @@ pub fn measure_audio(seconds_per_size: u64, save: bool) -> Result<Report, String
             "trials": trials.iter().map(|t| json!({"frames": t.frames, "underruns": t.underruns})).collect::<Vec<_>>(),
             "decision": format!("{:?}", decision.choice),
             "reason": decision.reason,
-            "saved": save,
+            "saved": history_file.is_some(),
         }),
     })
 }

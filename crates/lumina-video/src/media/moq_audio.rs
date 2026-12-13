@@ -397,6 +397,7 @@ fn moq_audio_thread_main(
         ring_config,
         Some(audio_handle.clone()),
         Some(sample_rate),
+        &lumina_video_core::audio_buffer::AudioBufferPolicy::from_environment(),
     ) {
         Ok(pair) => pair,
         Err(e) => {

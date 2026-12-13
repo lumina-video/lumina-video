@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferChoice {
@@ -25,36 +26,50 @@ pub struct BufferHistory {
     pub devices: BTreeMap<String, Vec<Trial>>,
 }
 
-static FORCED: Mutex<Option<BufferChoice>> = Mutex::new(None);
-static CALLBACK_FRAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-pub fn note_callback_frames(frames: usize) {
-    CALLBACK_FRAMES.fetch_max(frames, std::sync::atomic::Ordering::Relaxed);
+#[derive(Debug, Clone, Default)]
+pub struct AudioBufferPolicy {
+    pub history: BufferHistory,
+    pub forced: Option<BufferChoice>,
+    pub callback_frames: Arc<AtomicUsize>,
 }
 
-pub fn take_callback_frames() -> usize {
-    CALLBACK_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-static HISTORY_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+impl AudioBufferPolicy {
+    pub fn from_history_file(path: Option<&Path>) -> Self {
+        Self {
+            history: load_history(path),
+            ..Self::default()
+        }
+    }
 
-pub fn set_forced_choice(choice: Option<BufferChoice>) {
-    *FORCED.lock().unwrap_or_else(|e| e.into_inner()) = choice;
-}
+    pub fn from_environment() -> Self {
+        let path = std::env::var_os("LUMINA_AUDIO_HISTORY").map(PathBuf::from);
+        Self::from_history_file(path.as_deref())
+    }
 
-pub fn forced_choice() -> Option<BufferChoice> {
-    *FORCED.lock().unwrap_or_else(|e| e.into_inner())
-}
+    pub fn forcing(choice: BufferChoice) -> Self {
+        Self {
+            forced: Some(choice),
+            ..Self::default()
+        }
+    }
 
-pub fn set_history_path(path: Option<PathBuf>) {
-    *HISTORY_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
-}
+    pub fn choose(&self, device: &str, range: Option<(u32, u32)>) -> BufferDecision {
+        match self.forced {
+            Some(choice) => BufferDecision {
+                choice,
+                reason: format!("{device}: the size was set by the caller"),
+            },
+            None => decide(device, range, &self.history),
+        }
+    }
 
-pub fn history_path() -> Option<PathBuf> {
-    HISTORY_PATH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .or_else(|| std::env::var_os("LUMINA_AUDIO_HISTORY").map(PathBuf::from))
+    pub fn note_callback_frames(&self, frames: usize) {
+        self.callback_frames.fetch_max(frames, Ordering::Relaxed);
+    }
+
+    pub fn take_callback_frames(&self) -> usize {
+        self.callback_frames.swap(0, Ordering::Relaxed)
+    }
 }
 
 pub fn ladder(min: u32, max: u32) -> Vec<u32> {
@@ -139,15 +154,13 @@ pub fn render_history(history: &BufferHistory) -> String {
     out
 }
 
-pub fn load_history() -> BufferHistory {
-    history_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
+pub fn load_history(path: Option<&Path>) -> BufferHistory {
+    path.and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| parse_history(&t))
         .unwrap_or_default()
 }
 
-pub fn save_history(history: &BufferHistory) -> Result<(), String> {
-    let path = history_path().ok_or("no history file is set")?;
+pub fn save_history(path: &Path, history: &BufferHistory) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -173,10 +186,7 @@ pub fn measure_device(
     };
     let mut trials = Vec::new();
     for frames in ladder(min, max) {
-        set_forced_choice(Some(BufferChoice::Fixed(frames)));
-        let trial = run_trial(device.clone(), frames, seconds_per_size);
-        set_forced_choice(None);
-        if let Ok(t) = trial {
+        if let Ok(t) = run_trial(device.clone(), frames, seconds_per_size) {
             progress(t);
             trials.push(t);
         }
@@ -190,13 +200,14 @@ fn run_trial(device: cpal::Device, frames: u32, seconds: u64) -> Result<Trial, S
     use crate::audio_ring_buffer::RingBufferConfig;
     use std::time::{Duration, Instant};
     let handle = AudioHandle::new();
-    take_callback_frames();
+    let policy = AudioBufferPolicy::forcing(BufferChoice::Fixed(frames));
     let (mut player, producer) = AudioPlayer::new_ring_buffer_on_device(
         device,
         RingBufferConfig::for_vod(48_000, 2),
         Some(handle.clone()),
         None,
         2,
+        &policy,
     )?;
     let rate = player.device_sample_rate();
     let channels = player.channels();
@@ -220,7 +231,7 @@ fn run_trial(device: cpal::Device, frames: u32, seconds: u64) -> Result<Trial, S
         }
     }
     player.pause();
-    let delivered = take_callback_frames();
+    let delivered = policy.take_callback_frames();
     if delivered > (frames as usize).saturating_mul(2).max(frames as usize + 64) {
         return Err(format!(
             "asked for {frames} frames but the device delivered {delivered} per callback, the request was not honoured"
@@ -293,5 +304,30 @@ mod tests {
         let h = history("Focusrite Scarlett 2i2, Pro", &[(128, 0), (256, 1)]);
         assert_eq!(parse_history(&render_history(&h)), h);
         assert_eq!(parse_history("garbage\n\t\t\nx\t1"), BufferHistory::default());
+    }
+
+    #[test]
+    fn two_policies_never_see_each_others_forced_size_or_history() {
+        let forced = AudioBufferPolicy::forcing(BufferChoice::Fixed(384));
+        let measured = AudioBufferPolicy {
+            history: history("sink", &[(256, 0)]),
+            ..AudioBufferPolicy::default()
+        };
+        let plain = AudioBufferPolicy::default();
+        assert_eq!(forced.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(384));
+        assert_eq!(measured.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(256));
+        assert_eq!(plain.choose("sink", Some((1, 8192))).choice, BufferChoice::DeviceDefault);
+    }
+
+    #[test]
+    fn a_history_file_is_loaded_from_the_path_it_is_given_and_a_missing_one_is_empty() {
+        let dir = std::env::temp_dir().join(format!("lumina-hist-{}", std::process::id()));
+        let file = dir.join("h.tsv");
+        let h = history("sink", &[(512, 0)]);
+        save_history(&file, &h).unwrap();
+        assert_eq!(load_history(Some(&file)), h);
+        assert_eq!(load_history(Some(&dir.join("absent.tsv"))), BufferHistory::default());
+        assert_eq!(load_history(None), BufferHistory::default());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -109,7 +109,10 @@ pub fn tone(seconds: f32, hz: f32, level: f32, rate: u32, channels: u16) -> Vec<
         .collect()
 }
 
-pub fn play_test_tone(device_id: Option<&str>) -> Result<(), String> {
+pub fn play_test_tone(
+    device_id: Option<&str>,
+    policy: &crate::audio_buffer::AudioBufferPolicy,
+) -> Result<(), String> {
     use crate::audio::AudioHandle;
     use crate::audio_ring_buffer::RingBufferConfig;
 
@@ -129,6 +132,7 @@ pub fn play_test_tone(device_id: Option<&str>) -> Result<(), String> {
         Some(handle.clone()),
         None,
         2,
+        policy,
     )?;
     let rate = player.device_sample_rate();
     let channels = player.channels();
