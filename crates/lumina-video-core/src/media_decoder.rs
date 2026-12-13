@@ -624,6 +624,8 @@ impl MediaVideoDecoder {
         if let Some(a) = self.adaptive.as_mut() {
             a.active = variant;
         }
+        self.last_side = Default::default();
+        self.hdr10_plus_by_pts.clear();
         self.path_handle.set(self.path.clone());
         self.hardware_errors = 0;
         self.hardware_silent_packets = 0;
@@ -728,6 +730,7 @@ impl MediaVideoDecoder {
         self.discard_until = Some(position);
         self.last_pts = None;
         self.hdr10_plus_by_pts.clear();
+        self.last_side.hdr10_plus = None;
         self.media.clear_cues();
         Ok(())
     }
@@ -865,9 +868,13 @@ impl MediaVideoDecoder {
                         self.discard_until = None;
                     }
                     self.last_pts = Some(pts);
-                    if !frame.side.is_empty() {
-                        self.last_side = frame.side.clone();
-                    }
+                    let carried = std::mem::take(&mut self.last_side);
+                    self.last_side = crate::colour::FrameColour {
+                        mastering: frame.side.mastering.or(carried.mastering),
+                        content_light: frame.side.content_light.or(carried.content_light),
+                        dolby_vision_rpu: frame.side.dolby_vision_rpu.or(carried.dolby_vision_rpu),
+                        hdr10_plus: frame.side.hdr10_plus.clone(),
+                    };
                     return Ok(Some(VideoFrame::new(pts, frame.frame)));
                 }
                 Receive::Finished => {
@@ -2199,6 +2206,26 @@ mod tests {
         decoder.select_variant(Some(0)).expect("switch");
         assert_eq!(decoder.active_variant(), Some(0));
         assert_eq!(decoder.metadata().height, 360);
+    }
+
+    #[test]
+    fn a_variant_switch_drops_the_old_stream_metadata_only_when_it_succeeds() {
+        let mastering = Some(crate::colour::MasteringDisplay::default());
+        let mut decoder =
+            MediaVideoDecoder::open("fake://live", fake_providers(two_variant_info(), false))
+                .expect("open");
+        pull_frames(&mut decoder, 2);
+        decoder.last_side.mastering = mastering;
+        assert!(decoder.switch_variant(0).is_err());
+        assert_eq!(decoder.last_side.mastering, mastering);
+
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", fake_providers(two_variant_info(), true))
+                .expect("open");
+        pull_frames(&mut decoder, 3);
+        decoder.last_side.mastering = mastering;
+        decoder.select_variant(Some(0)).expect("switch");
+        assert_eq!(decoder.last_side.mastering, None);
     }
 
     #[test]
