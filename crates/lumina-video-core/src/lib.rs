@@ -32,6 +32,11 @@ pub mod audio_policy;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;
+pub mod capabilities;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod decode_attempts;
+#[cfg(target_os = "linux")]
+pub mod gpu_memory;
 pub mod display_probe;
 #[cfg(all(
     feature = "ffmpeg",

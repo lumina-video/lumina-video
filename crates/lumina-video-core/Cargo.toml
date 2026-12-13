@@ -37,6 +37,7 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 ash = { version = "0.38" }
 cpal = { workspace = true, optional = true }
 libc = { version = "0.2" }
+libloading = "0.8"
 wgpu = { version = "30" }
 
 # macOS native AVFoundation/VideoToolbox decoder + zero-copy
