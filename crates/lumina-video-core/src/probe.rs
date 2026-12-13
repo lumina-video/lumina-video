@@ -406,28 +406,13 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let decoders = crate::capabilities::video_decoders(&hwmedia::default_backend().capabilities());
     #[cfg(not(feature = "hwmedia"))]
     let decoders = software_decoders();
-    let audio_decoders = [
-        AudioCodec::Aac,
-        AudioCodec::Ac3,
-        AudioCodec::Eac3,
-        AudioCodec::Dts,
-        AudioCodec::DtsHd,
-        AudioCodec::TrueHd,
-        AudioCodec::Opus,
-        AudioCodec::Flac,
-        AudioCodec::Mp3,
-        AudioCodec::Vorbis,
-        AudioCodec::Pcm,
-    ]
-    .into_iter()
-    .filter(|c| {
-        providers.audio.supports(&crate::media_backend::StreamInfo {
-            codec: format!("{c:?}").to_lowercase(),
-            ..audio_probe_stream()
-        })
-        .is_ok()
-    })
-    .collect();
+    let mut audio_decoders: Vec<AudioCodec> = Vec::new();
+    for stream in info.streams_of(StreamKind::Audio) {
+        let codec = AudioCodec::classify(&stream.codec);
+        if providers.audio.supports(stream).is_ok() && !audio_decoders.contains(&codec) {
+            audio_decoders.push(codec);
+        }
+    }
     Ok(Probed {
         inputs: PlaybackInputs {
             video,
@@ -447,32 +432,6 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     })
 }
 
-fn audio_probe_stream() -> crate::media_backend::StreamInfo {
-    crate::media_backend::StreamInfo {
-        index: 0,
-        kind: StreamKind::Audio,
-        codec: String::new(),
-        extradata: Vec::new(),
-        native: Default::default(),
-        profile: None,
-        bit_depth: None,
-        language: None,
-        title: None,
-        default: false,
-        forced: false,
-        hearing_impaired: false,
-        bitmap_subtitle: false,
-        width: 0,
-        height: 0,
-        frame_rate: None,
-        pixel_aspect_ratio: None,
-        channels: 2,
-        sample_rate: 48_000,
-        bit_rate: 0,
-        time_base: (1, 1000),
-        start_time: None,
-    }
-}
 
 fn plan_json(p: &PlaybackPlan) -> Value {
     json!({
