@@ -1,4 +1,4 @@
-use crate::colour::{plan, ColourInfo, DisplayCaps, OutputEncoding, ToneMap, Transfer};
+use crate::colour::{plan, ColourInfo, DisplayCaps, OutputEncoding, PlanStatus, ToneMap, Transfer};
 
 const CTA_EXTENSION: u8 = 0x02;
 const EXTENDED_TAG: u8 = 7;
@@ -110,6 +110,12 @@ pub fn output_hdr_metadata(colour: &ColourInfo, caps: &DisplayCaps) -> Option<Ou
         return None;
     }
     let p = plan(colour, caps);
+    if !matches!(
+        p.status,
+        PlanStatus::Render | PlanStatus::RenderAfterProfile5Reshaping
+    ) {
+        return None;
+    }
     let mastering = colour.mastering;
     let (red, green, blue, white) = match mastering {
         Some(m) if m.has_primaries() => (m.red, m.green, m.blue, m.white),
@@ -323,6 +329,29 @@ mod tests {
         assert_eq!(m.max_cll, 400.0);
         assert_eq!(m.max_fall, 400.0);
         assert_eq!(m.red, (0.68, 0.32));
+    }
+
+    #[test]
+    fn a_plan_the_renderer_refuses_sends_no_hdr_metadata() {
+        use crate::colour::{DolbyVisionInfo, DolbyVisionProfile};
+        let profile5 = |compat: u8, profile: DolbyVisionProfile| ColourInfo {
+            dolby_vision: Some(DolbyVisionInfo {
+                profile,
+                level: 6,
+                rpu_present: true,
+                el_present: false,
+                bl_present: true,
+                bl_compatibility_id: compat,
+                inferred: false,
+            }),
+            ..hdr10_source(1000.0)
+        };
+        let caps = DisplayCaps::hdr10(1000.0);
+        assert_eq!(
+            output_hdr_metadata(&profile5(0, DolbyVisionProfile::P5), &caps),
+            None
+        );
+        assert!(output_hdr_metadata(&profile5(1, DolbyVisionProfile::P8), &caps).is_some());
     }
 
     #[test]
