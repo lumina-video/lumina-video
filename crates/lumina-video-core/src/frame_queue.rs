@@ -3802,6 +3802,57 @@ mod tests {
     }
 
     #[test]
+    fn a_lead_that_grows_during_play_is_followed_without_a_rebase() {
+        let mut rig = Rig::new(LOG_RESUME, LOG_RESUME);
+        rig.decode(1);
+        rig.audio.start_playback_epoch();
+        assert_eq!(rig.present(), Some(LOG_RESUME));
+        rig.next_pts = LOG_RESUME + STEP;
+        let mut worst_ahead = Duration::ZERO;
+        for n in 0..400u32 {
+            if n % 50 == 49 {
+                rig.queue.flush();
+                rig.next_pts += Duration::from_millis(500);
+            }
+            rig.decode(60usize.saturating_sub(rig.queue.len()));
+            rig.play_audio(STEP);
+            let shown = rig.present().unwrap();
+            let audio = rig.audio.position_for_sync();
+            worst_ahead = worst_ahead.max(shown.saturating_sub(audio));
+        }
+        assert!(worst_ahead <= LOG_TOLERANCE, "ahead by {worst_ahead:?}");
+        assert_eq!(rig.scheduler.offset_rebases_total, 0);
+    }
+
+    #[test]
+    fn a_stream_discontinuity_back_to_zero_recovers_to_the_audio_clock() {
+        let mut rig = Rig::new(LOG_RESUME, LOG_RESUME);
+        rig.decode(1);
+        rig.audio.start_playback_epoch();
+        assert_eq!(rig.present(), Some(LOG_RESUME));
+        rig.next_pts = LOG_RESUME + STEP;
+        for _ in 0..50 {
+            rig.decode(60usize.saturating_sub(rig.queue.len()));
+            rig.play_audio(STEP);
+            rig.present();
+        }
+        rig.queue.flush();
+        rig.next_pts = Duration::ZERO;
+        let mut recovered_after = None;
+        for n in 1..=1000u32 {
+            rig.decode(60usize.saturating_sub(rig.queue.len()));
+            rig.play_audio(STEP);
+            let shown = rig.present().unwrap();
+            if shown.abs_diff(rig.audio.position_for_sync()) <= LOG_TOLERANCE {
+                recovered_after = Some(STEP * n);
+                break;
+            }
+        }
+        assert!(recovered_after.is_some(), "never recovered from the pts reset");
+        assert!(rig.scheduler.offset_rebases_total <= 1);
+    }
+
+    #[test]
     fn test_frame_queue_flush() {
         let queue = FrameQueue::new(5);
 
