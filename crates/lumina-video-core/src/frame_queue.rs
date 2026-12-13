@@ -1911,10 +1911,13 @@ impl FrameScheduler {
     /// Snaps forward if the deadline fell behind by more than one interval
     /// (e.g., after a stall) to prevent burst catch-up.
     fn advance_frame_pacing(&mut self) {
+        self.advance_frame_pacing_at(std::time::Instant::now());
+    }
+
+    fn advance_frame_pacing_at(&mut self, now: std::time::Instant) {
         if self.frame_pacing_interval.is_zero() {
             return;
         }
-        let now = std::time::Instant::now();
         self.next_frame_due = Some(match self.next_frame_due {
             Some(due) => {
                 let next = due + self.frame_pacing_interval;
@@ -3778,6 +3781,43 @@ mod tests {
         assert_eq!(s.rate(), 2.0);
         s.start();
         let _ = s.position();
+    }
+
+    #[test]
+    fn twenty_five_on_one_twenty_never_overflows_the_queue_over_a_long_run() {
+        let mut s = FrameScheduler::new();
+        s.set_frame_rate_pacing(25.0);
+        let start = std::time::Instant::now();
+        let refresh = Duration::from_secs_f64(1.0 / 120.0);
+        let mut accepted = 0u32;
+        let mut worst_gap = 0u64;
+        let mut last: Option<std::time::Instant> = None;
+        for tick in 0..(120 * 60) {
+            let now = start + refresh * tick;
+            if s.next_frame_due.is_none_or(|due| now >= due) {
+                s.advance_frame_pacing_at(now);
+                accepted += 1;
+                if let Some(prev) = last {
+                    worst_gap = worst_gap.max((now - prev).as_millis() as u64);
+                }
+                last = Some(now);
+            }
+        }
+        assert!((1499..=1501).contains(&accepted), "{accepted} accepted in 60 s at 25 fps");
+        assert!(worst_gap <= 49, "worst gap {worst_gap} ms");
+    }
+
+    #[test]
+    fn a_stall_snaps_the_pacing_deadline_forward_without_a_burst() {
+        let mut s = FrameScheduler::new();
+        s.set_frame_rate_pacing(25.0);
+        let t = std::time::Instant::now();
+        s.advance_frame_pacing_at(t);
+        s.advance_frame_pacing_at(t + Duration::from_secs(5));
+        assert_eq!(
+            s.next_frame_due,
+            Some(t + Duration::from_secs(5) + Duration::from_millis(40))
+        );
     }
 
     #[test]
