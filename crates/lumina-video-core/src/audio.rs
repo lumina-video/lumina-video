@@ -712,7 +712,7 @@ mod cpal_impl {
     use crate::audio_ring_buffer::{
         audio_ring_buffer, RingBufferConfig, RingBufferConsumer, RingBufferProducer,
     };
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24};
 
     /// cpal-based audio player backed by a ring buffer.

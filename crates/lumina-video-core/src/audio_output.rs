@@ -3,6 +3,16 @@ use std::sync::Mutex;
 use cpal::traits::{DeviceTrait, HostTrait};
 
 static PREFERRED: Mutex<Option<String>> = Mutex::new(None);
+static NULL_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_null_output(on: bool) {
+    NULL_OUTPUT.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn null_output() -> bool {
+    NULL_OUTPUT.load(std::sync::atomic::Ordering::SeqCst)
+        || std::env::var_os("LUMINA_NULL_AUDIO").is_some()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputDevice {

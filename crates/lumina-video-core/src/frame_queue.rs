@@ -1011,6 +1011,34 @@ impl AudioTransport for crate::audio::AudioPlayer {
     feature = "ffmpeg",
     any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
 ))]
+impl AudioTransport for Box<dyn AudioTransport> {
+    fn play(&mut self) {
+        (**self).play()
+    }
+
+    fn pause(&mut self) {
+        (**self).pause()
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+))]
+impl AudioTransport for crate::packet_audio::NullOutput {
+    fn play(&mut self) {
+        crate::packet_audio::Transport::play(self)
+    }
+
+    fn pause(&mut self) {
+        crate::packet_audio::Transport::pause(self)
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+))]
 const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 #[cfg(all(
     feature = "ffmpeg",
@@ -1232,12 +1260,18 @@ fn audio_thread_main(
     use crate::audio_ring_buffer::RingBufferConfig;
 
     // Query device sample rate first so ring buffer capacity matches actual output rate
-    let device_sample_rate = match AudioPlayer::query_device_sample_rate() {
-        Ok(rate) => rate,
-        Err(e) => {
-            tracing::error!("Failed to query audio device: {}", e);
-            handle.set_available(false);
-            return;
+    let null_output = crate::audio_output::null_output();
+    let device_sample_rate = if null_output {
+        crate::packet_audio::OUTPUT_RATE
+    } else {
+        match AudioPlayer::query_device_sample_rate() {
+            Ok(rate) => rate,
+            Err(e) => {
+                tracing::error!("Failed to query audio device: {}", e);
+                handle.update_status(|s| s.error = Some(e.clone()));
+                handle.set_available(false);
+                return;
+            }
         }
     };
 
@@ -1255,7 +1289,11 @@ fn audio_thread_main(
         }
     };
 
-    let device_channels = AudioPlayer::device_max_channels().unwrap_or(2);
+    let device_channels = if null_output {
+        crate::packet_audio::OUTPUT_CHANNELS
+    } else {
+        AudioPlayer::device_max_channels().unwrap_or(2)
+    };
     let channels =
         crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
     AudioDecoder::set_output_channels(&mut decoder, channels);
@@ -1268,21 +1306,32 @@ fn audio_thread_main(
         s.bitrate = m.bit_rate;
     });
     let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
-    let (mut player, producer) = match AudioPlayer::new_ring_buffer_with_channels(
-        ring_config,
-        Some(handle.clone()),
-        None,
-        channels,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!("Failed to create audio player: {}", e);
-            handle.update_status(|s| s.error = Some(e.clone()));
-            handle.set_available(false);
-            return;
+    let channels = if null_output { 2 } else { channels };
+    let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) = if null_output {
+        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
+        handle.set_available(true);
+        handle.set_output_name(Some("null".to_string()));
+        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0);
+        (Box::new(output), producer, 2)
+    } else {
+        match AudioPlayer::new_ring_buffer_with_channels(
+            ring_config,
+            Some(handle.clone()),
+            None,
+            channels,
+        ) {
+            Ok((player, producer)) => {
+                let player_channels = player.channels();
+                (Box::new(player), producer, player_channels)
+            }
+            Err(e) => {
+                tracing::error!("Failed to create audio player: {}", e);
+                handle.update_status(|s| s.error = Some(e.clone()));
+                handle.set_available(false);
+                return;
+            }
         }
     };
-    let player_channels = player.channels();
     if player_channels != channels {
         AudioDecoder::set_output_channels(&mut decoder, player_channels);
     }
