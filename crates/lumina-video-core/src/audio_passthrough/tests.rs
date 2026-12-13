@@ -647,3 +647,74 @@ fn a_binary_eld_gives_its_name_and_descriptors() {
     assert_eq!(Eld::parse_binary(&eld[..10]), None);
     assert_eq!(Eld::parse_binary(&[0u8; 20]), None);
 }
+
+#[test]
+fn descriptors_are_typed_with_channels_and_rates() {
+    let eld = Eld::parse_proc_text(RECEIVER_ELD);
+    let sads = eld.descriptors();
+    assert_eq!(sads[0].format, EldFormat::Lpcm);
+    assert_eq!(sads[0].max_channels, 8);
+    assert_eq!(sads[0].rates_hz.len(), 7);
+    assert_eq!(sads[1].format, EldFormat::Ac3);
+    assert_eq!(sads[4].format, EldFormat::TrueHd);
+    assert_eq!(
+        eld.bitstreams(),
+        vec![EldFormat::Ac3, EldFormat::Dts, EldFormat::Eac3, EldFormat::TrueHd]
+    );
+    assert!(eld.accepts(EldFormat::TrueHd));
+    assert!(!eld.accepts(EldFormat::DtsHd));
+}
+
+#[test]
+fn speakers_and_sync_delay_come_from_the_proc_text() {
+    let text = "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tAVR\naudio_sync_delay\t40\nspeakers\t\t[0x4f] FL/FR LFE FC RL/RR RLC/RRC\nsad_count\t\t1\nsad0_coding_type\t[0x1] LPCM\nsad0_channels\t\t8\nsad0_rates\t\t[0xe0] 32000 44100 48000\n";
+    let eld = Eld::parse_proc_text(text);
+    assert_eq!(eld.audio_sync_delay_ms, 40);
+    assert_eq!(eld.speakers, 0x4f);
+    assert_eq!(eld.speaker_channels(), 8);
+    assert_eq!(eld.layout(), EldLayout::Surround71);
+}
+
+#[test]
+fn the_pcm_channel_limit_caps_the_layout_and_labels_read_like_the_screen() {
+    let eld = Eld::from_descriptors(
+        "AVR",
+        true,
+        0x4f,
+        0,
+        &[
+            EldSad {
+                format: EldFormat::Lpcm,
+                max_channels: 6,
+                rates_hz: vec![48_000],
+            },
+            EldSad {
+                format: EldFormat::Eac3,
+                max_channels: 8,
+                rates_hz: vec![48_000],
+            },
+            EldSad {
+                format: EldFormat::TrueHd,
+                max_channels: 8,
+                rates_hz: vec![48_000],
+            },
+        ],
+    );
+    assert_eq!(eld.layout(), EldLayout::Surround51);
+    assert_eq!(eld.accepts_summary(), "PCM 5.1, DD+, TrueHD");
+    assert_eq!(eld.accepts_compact(), "PCM 5.1, DD+, TrueHD");
+    assert_eq!(EldFormat::Eac3.label(), "Dolby Digital Plus");
+    assert_eq!(EldLayout::from_channels(7), EldLayout::Surround51);
+    assert_eq!(EldLayout::Surround71.channels(), 8);
+    assert_eq!(EldLayout::Surround71.label(), "7.1");
+}
+
+#[test]
+fn proc_text_without_a_valid_eld_is_none_and_the_monitor_flag_is_readable() {
+    let text = "monitor_present\t\t0\neld_valid\t\t0\n";
+    assert_eq!(Eld::parse_proc(text), None);
+    assert_eq!(Eld::proc_monitor_present(text), Some(false));
+    assert_eq!(Eld::proc_monitor_present(RECEIVER_ELD), Some(true));
+    assert!(Eld::parse_proc(RECEIVER_ELD).is_some());
+    assert_eq!(Eld::parse_proc(""), None);
+}
