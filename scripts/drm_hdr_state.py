@@ -6,7 +6,7 @@ import sys
 
 drm = ctypes.CDLL("libdrm.so.2")
 
-CONNECTOR_TYPES = {10: "DP", 11: "HDMI-A", 12: "HDMI-B", 14: "eDP", 19: "DSI"}
+CONNECTOR_TYPES = {10: "DP", 11: "HDMI-A", 12: "HDMI-B", 14: "eDP", 16: "DSI"}
 
 
 class Connector(ctypes.Structure):
