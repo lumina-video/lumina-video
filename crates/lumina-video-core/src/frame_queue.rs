@@ -3414,6 +3414,26 @@ mod tests {
         }
 
         #[test]
+        fn a_six_channel_overflow_before_the_first_epoch_resumes_on_a_frame_boundary() {
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 6);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 12,
+                prefill_samples: 6,
+            });
+            let mut pump = OutputPump::new(consumer, handle.clone(), 6);
+            handle.start_playback_epoch();
+            let channel_tagged =
+                |frames: usize| -> Vec<f32> { (0..frames * 6).map(|i| (i % 6) as f32).collect() };
+            producer.write(&channel_tagged(4));
+            pump.fill_with(&mut [0.0f32; 6], true, |s| s);
+            producer.write(&channel_tagged(3000));
+            let mut out = vec![0.0f32; 12];
+            pump.fill_with(&mut out, true, |s| s);
+            assert_eq!(out, channel_tagged(2));
+        }
+
+        #[test]
         fn a_track_switch_reseeks_at_the_position_before_the_flush_can_reset_it() {
             let mut rig = Rig::new();
             rig.start_at(Duration::ZERO);

@@ -76,6 +76,7 @@ impl OutputPump {
 
         let vol = self.handle.effective_volume();
         let source_wide = self.handle.channels() as usize;
+        self.consumer.set_frame_channels(source_wide);
         if source_wide > 2 && source_wide == self.output_channels {
             self.apply_due_rate_changes();
             let channels = self.output_channels;
