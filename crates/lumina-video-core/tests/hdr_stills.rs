@@ -337,11 +337,13 @@ fn pq_above_the_mastering_peak_never_exceeds_the_target_peak_on_a_pq_target() {
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 fn code10(plane: &Plane, index: usize) -> u16 {
     let at = index * 2;
     u16::from_le_bytes([plane.data[at], plane.data[at + 1]])
 }
 
+#[cfg(feature = "ffmpeg")]
 fn flat_chroma_pixels(frame: &CpuFrame) -> Vec<(u32, u32, [u16; 3])> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let cw = w / 2;
@@ -374,6 +376,7 @@ fn flat_chroma_pixels(frame: &CpuFrame) -> Vec<(u32, u32, [u16; 3])> {
     out
 }
 
+#[cfg(feature = "ffmpeg")]
 fn reference_rgb(yuv: [u16; 3], tone: &ToneParams) -> [f32; 3] {
     let y = (yuv[0] as f32 - 64.0) / 876.0;
     let cb = (yuv[1] as f32 - 512.0) / 896.0;
@@ -386,6 +389,7 @@ fn reference_rgb(yuv: [u16; 3], tone: &ToneParams) -> [f32; 3] {
     lumina_video_core::tonemap::convert(rgb, tone)
 }
 
+#[cfg(feature = "ffmpeg")]
 fn first_cpu_frame(path: &std::path::Path) -> (CpuFrame, lumina_video_core::colour::ColourInfo) {
     use lumina_video_core::media_backend::default_providers;
     use lumina_video_core::media_decoder::MediaVideoDecoder;
@@ -402,6 +406,7 @@ fn first_cpu_frame(path: &std::path::Path) -> (CpuFrame, lumina_video_core::colo
     (cpu, d.colour().unwrap())
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn dolby_vision_profile_8_4_hlg_renders_like_the_cpu_reference_on_sdr_and_hdr_targets() {
     use lumina_video_core::colour::{DisplayCaps, DolbyVisionProfile, Transfer as T};
@@ -415,7 +420,7 @@ fn dolby_vision_profile_8_4_hlg_renders_like_the_cpu_reference_on_sdr_and_hdr_ta
     }
     let dir = common::scratch_dir("dv84");
     let Some(path) = common::dolby_vision_mp4(&dir, 8, 4, false) else {
-        eprintln!("no libx265, skipping");
+        common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
         return;
     };
     let (frame, colour) = first_cpu_frame(&path);
