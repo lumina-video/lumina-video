@@ -1271,6 +1271,24 @@ mod tests {
     }
 
     #[test]
+    fn a_200_ms_delay_moves_the_av_offset_by_200_ms_within_one_audio_period() {
+        let period = Duration::from_secs_f64(256.0 / 48_000.0);
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.add_samples_played(48_000 * 2);
+        let video_pts = Duration::from_secs(11);
+        let before = h.position().abs_diff(video_pts);
+        h.set_user_delay_ms(200);
+        let after = h.position().abs_diff(video_pts);
+        let moved = after.abs_diff(before);
+        assert!(moved.abs_diff(Duration::from_millis(200)) <= period, "{moved:?}");
+        h.add_samples_played(256 * 2);
+        assert!(h.position() > video_pts + Duration::from_millis(200));
+    }
+
+    #[test]
     fn the_meter_counts_frames_and_keeps_the_peak() {
         let h = AudioHandle::new();
         h.feed_meter(&[0.5, -0.5, 0.25, 0.25], 2);
