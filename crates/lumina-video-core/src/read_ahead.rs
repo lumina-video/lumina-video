@@ -114,6 +114,7 @@ pub struct ReadAhead {
     out: Receiver<Item>,
     gauge: Gauge,
     peeked: Option<Read>,
+    ended: bool,
     gone: bool,
     starved: u64,
 }
@@ -139,6 +140,7 @@ impl ReadAhead {
             out: out_rx,
             gauge,
             peeked: None,
+            ended: false,
             gone: spawned.is_err(),
             starved: 0,
         }
@@ -187,6 +189,9 @@ impl ReadAhead {
         if let Some(p) = self.peeked.take() {
             return Some(p);
         }
+        if self.ended {
+            return Some(Ok(None));
+        }
         loop {
             let got = if block {
                 self.out.recv().map_err(|_| TryRecvError::Disconnected)
@@ -197,6 +202,7 @@ impl ReadAhead {
                 Ok((generation, item)) => {
                     self.release(size_of(&item));
                     if generation == self.epoch {
+                        self.ended = !matches!(item, Ok(Some(_)));
                         return Some(item);
                     }
                 }
@@ -212,6 +218,7 @@ impl ReadAhead {
     fn restart(&mut self, cmd: impl FnOnce(u64) -> Cmd) {
         self.epoch += 1;
         self.peeked = None;
+        self.ended = false;
         while let Ok((_, item)) = self.out.try_recv() {
             self.release(size_of(&item));
         }
@@ -374,6 +381,28 @@ mod tests {
             assert!(matches!(d.read(), Ok(Some(_))));
         }
         assert!(matches!(d.read(), Ok(None)));
+    }
+
+    #[test]
+    fn reads_after_the_end_keep_returning_the_end_until_a_seek() {
+        let mut inner = Counting::endless(16);
+        inner.left = Some(1);
+        let d = ReadAhead::spawn(Box::new(inner));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut d = d;
+            let first = d.read().map(|p| p.is_some());
+            let ends: Vec<bool> = (0..3).map(|_| matches!(d.read(), Ok(None))).collect();
+            d.seek(Duration::from_secs(2)).ok();
+            let after_seek = d.read().ok().flatten().and_then(|p| p.pts);
+            tx.send((first.ok(), ends, after_seek)).ok();
+        });
+        let (first, ends, after_seek) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a read after the end blocked");
+        assert_eq!(first, Some(true));
+        assert_eq!(ends, vec![true, true, true]);
+        assert_eq!(after_seek, None);
     }
 
     #[test]

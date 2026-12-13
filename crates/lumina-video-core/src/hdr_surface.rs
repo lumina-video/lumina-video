@@ -1,5 +1,5 @@
 use crate::colour::{DisplayCaps, OutputEncoding};
-use crate::display_probe::{OutputHdrMetadata, SurfaceHdr};
+use crate::display_probe::SurfaceHdr;
 
 pub fn surface_hdr(caps: &wgpu::SurfaceCapabilities) -> SurfaceHdr {
     let mut out = SurfaceHdr::default();
@@ -101,7 +101,7 @@ pub fn open_device_with_hdr_metadata(
 pub fn set_hdr_metadata(
     device: &wgpu::Device,
     surface: &wgpu::Surface<'_>,
-    meta: &OutputHdrMetadata,
+    meta: &crate::display_probe::OutputHdrMetadata,
 ) -> bool {
     use wgpu::hal::api::Vulkan;
     let xy = |p: (f32, f32)| ash::vk::XYColorEXT { x: p.0, y: p.1 };

@@ -1,4 +1,4 @@
-use crate::colour::{plan, ColourInfo, DisplayCaps, OutputEncoding, ToneMap, Transfer};
+use crate::colour::{plan, ColourInfo, DisplayCaps, OutputEncoding, PlanStatus, ToneMap, Transfer};
 
 const CTA_EXTENSION: u8 = 0x02;
 const EXTENDED_TAG: u8 = 7;
@@ -120,11 +120,15 @@ pub fn output_hdr_metadata(colour: &ColourInfo, caps: &DisplayCaps) -> Option<Ou
         return None;
     }
     let p = plan(colour, caps);
-    let mastering = colour.mastering.filter(|m| m.max_nits > 0.0);
+    if !matches!(
+        p.status,
+        PlanStatus::Render | PlanStatus::RenderAfterProfile5Reshaping
+    ) {
+        return None;
+    }
+    let mastering = colour.mastering;
     let (red, green, blue, white) = match mastering {
-        Some(m) if m.red != (0.0, 0.0) && m.white != (0.0, 0.0) => {
-            (m.red, m.green, m.blue, m.white)
-        }
+        Some(m) if m.has_primaries() => (m.red, m.green, m.blue, m.white),
         _ => (BT2020_RED, BT2020_GREEN, BT2020_BLUE, D65),
     };
     let max_nits = match (p.source_transfer, p.tone_map) {
@@ -135,9 +139,10 @@ pub fn output_hdr_metadata(colour: &ColourInfo, caps: &DisplayCaps) -> Option<Ou
         _ => caps.sdr_white_nits,
     };
     let min_nits = match p.tone_map {
-        ToneMap::None if p.source_transfer == Transfer::Pq => {
-            mastering.map(|m| m.min_nits).unwrap_or(caps.min_nits)
-        }
+        ToneMap::None if p.source_transfer == Transfer::Pq => mastering
+            .filter(|m| m.max_nits > 0.0)
+            .map(|m| m.min_nits)
+            .unwrap_or(caps.min_nits),
         _ => caps.min_nits,
     };
     let light = colour.content_light.filter(|c| c.max_cll > 0);
@@ -362,6 +367,41 @@ mod tests {
         assert_eq!(m.max_cll, 400.0);
         assert_eq!(m.max_fall, 400.0);
         assert_eq!(m.red, (0.68, 0.32));
+    }
+
+    #[test]
+    fn a_plan_the_renderer_refuses_sends_no_hdr_metadata() {
+        use crate::colour::{DolbyVisionInfo, DolbyVisionProfile};
+        let profile5 = |compat: u8, profile: DolbyVisionProfile| ColourInfo {
+            dolby_vision: Some(DolbyVisionInfo {
+                profile,
+                level: 6,
+                rpu_present: true,
+                el_present: false,
+                bl_present: true,
+                bl_compatibility_id: compat,
+                inferred: false,
+            }),
+            ..hdr10_source(1000.0)
+        };
+        let caps = DisplayCaps::hdr10(1000.0);
+        assert_eq!(
+            output_hdr_metadata(&profile5(0, DolbyVisionProfile::P5), &caps),
+            None
+        );
+        assert!(output_hdr_metadata(&profile5(1, DolbyVisionProfile::P8), &caps).is_some());
+    }
+
+    #[test]
+    fn mastering_primaries_without_a_peak_still_reach_the_display() {
+        let mut source = hdr10_source(0.0);
+        if let Some(m) = source.mastering.as_mut() {
+            m.min_nits = 0.0;
+        }
+        let m = output_hdr_metadata(&source, &DisplayCaps::hdr10(4000.0)).expect("metadata");
+        assert_eq!(m.red, (0.68, 0.32));
+        assert_eq!(m.green, (0.265, 0.69));
+        assert_eq!(m.max_nits, 1000.0);
     }
 
     #[test]

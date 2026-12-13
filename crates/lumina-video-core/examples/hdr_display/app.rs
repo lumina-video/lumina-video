@@ -722,7 +722,7 @@ fn load_clip(path: &str) -> Result<(Vec<(CpuFrame, Duration)>, ColourInfo), Stri
     Ok((frames, colour))
 }
 
-fn main() {
+pub fn run() {
     let opts = parse_args();
     let (frames, colour) = match &opts.source {
         Source::PqChart => (

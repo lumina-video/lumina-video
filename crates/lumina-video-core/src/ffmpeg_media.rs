@@ -333,8 +333,11 @@ fn is_live_tuner_location(location: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("http") {
         return false;
     }
-    rest.split_once('?')
-        .is_some_and(|(_, query)| query.split('&').any(|p| p.starts_with("freq=") || p.starts_with("msys=")))
+    rest.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|p| p.starts_with("freq=") || p.starts_with("msys="))
+    })
 }
 
 impl DemuxerProvider for FfmpegDemuxerProvider {
@@ -701,7 +704,7 @@ fn frame_side_data(frame: &ffmpeg::frame::Video) -> crate::colour::FrameColour {
                 ffi::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA => {
                     out.mastering = crate::colour_parse::parse_ffmpeg_mastering(bytes)
                         .ok()
-                        .filter(|m| m.max_nits > 0.0);
+                        .filter(crate::colour::MasteringDisplay::is_present);
                 }
                 ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL => {
                     out.content_light = crate::colour_parse::parse_ffmpeg_content_light(bytes).ok();
@@ -857,12 +860,6 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
         output: AudioOutput,
     ) -> Result<Box<dyn AudioDecode>, MediaError> {
         init()?;
-        if !matches!(output.channels, 1 | 2) {
-            return Err(MediaError::Unsupported(format!(
-                "the FFmpeg audio decoder outputs mono or stereo, not {} channels",
-                output.channels
-            )));
-        }
         let context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
             .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
         let decoder = context
@@ -927,11 +924,7 @@ impl FfmpegAudioDecode {
 impl FfmpegAudioDecode {
     fn flush_resampler_tail(&mut self) -> Option<AudioSamples> {
         let mut resampler = self.resampler.take()?;
-        let layout = if self.output.channels == 1 {
-            ffmpeg::ChannelLayout::MONO
-        } else {
-            ffmpeg::ChannelLayout::STEREO
-        };
+        let layout = self.output_layout();
         let capacity = resampler.delay().map_or(0, |d| d.output.max(0) as usize) + 64;
         let mut out = ffmpeg::frame::Audio::new(
             ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
@@ -1174,7 +1167,11 @@ fn ass_text(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    fn streams_with_parameters(file: &std::path::Path, analyze_us: u64, probe_bytes: u64) -> (usize, usize) {
+    fn streams_with_parameters(
+        file: &std::path::Path,
+        analyze_us: u64,
+        probe_bytes: u64,
+    ) -> (usize, usize) {
         let mut options = ffmpeg::Dictionary::new();
         options.set("analyzeduration", &analyze_us.to_string());
         options.set("probesize", &probe_bytes.to_string());
@@ -1203,14 +1200,38 @@ mod tests {
     }
 
     fn late_audio_ts(late_secs: f64) -> Option<std::path::PathBuf> {
-        let path = std::env::temp_dir().join(format!("lumina-live-probe-{}.ts", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("lumina-live-probe-{}.ts", std::process::id()));
         let ok = std::process::Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y"])
-            .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=6"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25:duration=6",
+            ])
             .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
-            .args(["-itsoffset", &late_secs.to_string(), "-f", "lavfi", "-i", "sine=frequency=880:duration=5"])
+            .args([
+                "-itsoffset",
+                &late_secs.to_string(),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=5",
+            ])
             .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
-            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "mp2", "-f", "mpegts"])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "24",
+                "-c:a",
+                "mp2",
+                "-f",
+                "mpegts",
+            ])
             .arg(&path)
             .status()
             .ok()?
@@ -1219,17 +1240,27 @@ mod tests {
     }
 
     #[test]
-    fn the_live_probe_still_finds_a_second_audio_track_that_starts_a_pmt_repeat_after_the_first_key_frame() {
+    fn the_live_probe_still_finds_a_second_audio_track_that_starts_a_pmt_repeat_after_the_first_key_frame(
+    ) {
         let Some(file) = late_audio_ts(1.2) else {
             eprintln!("skipped: no ffmpeg");
             return;
         };
         ffmpeg::init().unwrap();
-        let found = streams_with_parameters(&file, super::live_analyze_us(), super::live_probe_bytes());
+        let found =
+            streams_with_parameters(&file, super::live_analyze_us(), super::live_probe_bytes());
         let too_short = streams_with_parameters(&file, 500_000, 500_000);
         let _ = std::fs::remove_file(&file);
-        assert_eq!(found, (1, 2), "derived probe {} us", super::live_analyze_us());
-        assert!(too_short.1 < 2, "a 0.5 s probe should miss the late track: {too_short:?}");
+        assert_eq!(
+            found,
+            (1, 2),
+            "derived probe {} us",
+            super::live_analyze_us()
+        );
+        assert!(
+            too_short.1 < 2,
+            "a 0.5 s probe should miss the late track: {too_short:?}"
+        );
     }
 
     #[test]

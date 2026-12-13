@@ -13,6 +13,7 @@ pub(crate) struct OutputPump {
     device_delay_samples: u64,
     output_channels: usize,
     empty_callback_count: u32,
+    underruns: u64,
 }
 
 impl OutputPump {
@@ -30,6 +31,7 @@ impl OutputPump {
             device_delay_samples: 0,
             output_channels: output_channels.max(1),
             empty_callback_count: 0,
+            underruns: 0,
         }
     }
 
@@ -76,15 +78,19 @@ impl OutputPump {
 
         let vol = self.handle.effective_volume();
         let source_wide = self.handle.channels() as usize;
+        self.consumer.set_frame_channels(source_wide);
         if source_wide > 2 && source_wide == self.output_channels {
-            self.apply_due_rate_changes();
             let channels = self.output_channels;
-            let any_valid = fill_interleaved(
-                data,
-                channels,
-                |s| convert(s * vol),
-                || self.read_source_sample(),
-            );
+            let mut any_valid = false;
+            for frame in data.chunks_mut(channels) {
+                self.apply_due_rate_changes();
+                any_valid |= fill_interleaved(
+                    frame,
+                    channels,
+                    |s| convert(s * vol),
+                    || self.read_source_sample(),
+                );
+            }
             self.flush_pending();
             self.track_stall(any_valid);
             return;
@@ -145,6 +151,10 @@ impl OutputPump {
 
     fn track_stall(&mut self, any_valid_in_callback: bool) {
         if !any_valid_in_callback {
+            if self.consumer.metrics().total_read > 0 {
+                self.underruns += 1;
+                self.handle.set_underruns(self.underruns);
+            }
             self.empty_callback_count = self.empty_callback_count.saturating_add(1);
             if self.empty_callback_count >= STALL_CALLBACK_THRESHOLD {
                 self.handle.set_audio_stalled(true);
@@ -169,6 +179,7 @@ impl OutputPump {
                 self.consumed = 0;
                 self.reported = 0;
                 self.handle.reset_samples_played();
+                self.consumer.acknowledge_flush();
                 None
             }
             ReadSample::Empty => None,

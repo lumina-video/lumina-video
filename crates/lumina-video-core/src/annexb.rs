@@ -40,7 +40,8 @@ pub struct VideoFormat {
 impl VideoFormat {
     pub fn from_parameters(kind: NalCodec, profile: i32, level: i32) -> VideoFormat {
         let profile_idc = match kind {
-            NalCodec::Avc => u8::try_from(profile & 0xff).ok(),
+            NalCodec::Avc if profile >= 0 => u8::try_from(profile & 0xff).ok(),
+            NalCodec::Avc => None,
             NalCodec::Hevc => u8::try_from(profile).ok(),
         }
         .filter(|p| *p > 0);
@@ -162,6 +163,9 @@ pub fn format_of(kind: NalCodec, extradata: &[u8], profile: i32, level: i32) -> 
 }
 
 pub fn to_annex_b(data: &[u8], nal_length: usize, kind: NalCodec) -> Option<(Vec<u8>, bool)> {
+    if !(1..=4).contains(&nal_length) {
+        return None;
+    }
     let mut out = Vec::with_capacity(data.len() + data.len() / 16 + 8);
     let mut pos = 0;
     let mut key = false;
@@ -221,7 +225,9 @@ mod tests {
     use super::*;
 
     fn avcc() -> Vec<u8> {
-        vec![1, 100, 0, 31, 0xff, 0xe1, 0, 3, 0x67, 1, 2, 1, 0, 2, 0x68, 9, 0xfd, 0xfc]
+        vec![
+            1, 100, 0, 31, 0xff, 0xe1, 0, 3, 0x67, 1, 2, 1, 0, 2, 0x68, 9, 0xfd, 0xfc,
+        ]
     }
 
     #[test]
@@ -258,6 +264,8 @@ mod tests {
         assert_eq!(ts_main.bit_depth, Some(8));
         let unknown = format_of(NalCodec::Hevc, &[], -99, -99);
         assert_eq!(unknown, VideoFormat::default());
+        let unknown_avc = VideoFormat::from_parameters(NalCodec::Avc, -99, -99);
+        assert_eq!(unknown_avc.profile_idc, None);
     }
 
     #[test]
@@ -318,6 +326,23 @@ mod tests {
         let unit = AnnexB::new(NalCodec::Avc, Some(&h));
         assert!(unit.access_unit(&[0, 0, 0, 9, 0x65], false).is_err());
         assert!(unit.access_unit(&[0, 0], false).is_err());
+    }
+
+    #[test]
+    fn a_nal_length_outside_one_to_four_is_refused() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let results: Vec<bool> = [0usize, 5, 8]
+                .into_iter()
+                .map(|n| to_annex_b(&[0, 0, 0, 1, 0x65, 0, 0, 0, 0], n, NalCodec::Avc).is_none())
+                .collect();
+            tx.send(results).ok();
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("to_annex_b did not return");
+        assert_eq!(refused, vec![true, true, true]);
+        assert!(to_annex_b(&[0, 0, 0, 1, 0x65], 4, NalCodec::Avc).is_some());
     }
 
     #[test]

@@ -397,6 +397,11 @@ impl PassthroughSink for SharedSink {
     }
 }
 
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows"
+))]
 #[test]
 fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
     use lumina_video_core::audio_passthrough::PassthroughOutput;
@@ -446,6 +451,49 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
     assert!(data_bursts > 5, "{data_bursts} AC-3 bursts");
     drop(thread);
     assert!(!sink.0.lock().unwrap().open);
+}
+
+#[test]
+fn a_speed_change_after_a_paused_seek_resumes_pcm_at_the_seek_target() {
+    use lumina_video_core::audio::AudioHandle;
+    use lumina_video_core::audio_passthrough::{
+        PassthroughExit, PassthroughOutput, PassthroughThread,
+    };
+    use lumina_video_core::frame_queue::DecodeCommand;
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-paused-seek");
+    let file = single(&dir, "ac3", "mkv");
+    let providers = default_providers().expect("providers");
+    let handle = AudioHandle::new();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let caps = receiver();
+    tx.send(DecodeCommand::Seek(Duration::from_millis(600)))
+        .unwrap();
+    tx.send(DecodeCommand::SetSpeed(1.5)).unwrap();
+    let exit = PassthroughThread {
+        url: file.to_str().unwrap(),
+        providers: &providers,
+        caps: &caps,
+        handle: &handle,
+        commands: &rx,
+        stop: &stop,
+    }
+    .run(PassthroughOutput {
+        sink: Box::new(SharedSink::default()),
+        lip_sync_offset: Duration::ZERO,
+    });
+    assert_eq!(
+        exit,
+        PassthroughExit::Pcm {
+            track: None,
+            position: Duration::from_millis(600),
+            speed: 1.5,
+            playing: false,
+        }
+    );
 }
 
 fn levels_file(dir: &Path, layout: &str, channels: usize) -> PathBuf {
@@ -520,7 +568,42 @@ fn surround_51_decodes_to_six_channels_in_order() {
         let want = 0.05 * (k + 1) as f32;
         assert!((level - want).abs() < 0.005, "channel {k}: {levels:?}");
     }
-    assert!((data.len() / 6) as i64 - 48_000 < 1_200);
+    let frames = (data.len() / 6) as i64;
+    assert!((frames - 48_000).abs() < 1_200, "{frames} frames");
+}
+
+#[test]
+fn a_track_change_keeps_six_channel_output() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pcm-51-switch");
+    let file = levels_file(&dir, "5.1", 6);
+    let mut a = AudioDecoder::new(file.to_str().unwrap(), 48_000).unwrap();
+    a.set_output_channels(6);
+    a.select_track(0)
+        .expect("a 5.1 track change keeps the 5.1 output");
+    assert_eq!(a.decode_next().unwrap().unwrap().channels, 6);
+}
+
+#[test]
+fn the_resampler_tail_of_a_six_channel_decode_is_not_dropped() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pcm-51-tail");
+    let file = levels_file(&dir, "5.1", 6);
+    let frames = |channels: u16| {
+        let mut a = AudioDecoder::new(file.to_str().unwrap(), 44_100).unwrap();
+        a.set_output_channels(channels);
+        let mut frames = 0;
+        while let Some(s) = a.decode_next().unwrap() {
+            assert_eq!(s.channels, channels);
+            frames += s.data.len() / usize::from(channels);
+        }
+        frames
+    };
+    assert_eq!(frames(6), frames(2));
 }
 
 #[test]

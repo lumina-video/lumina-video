@@ -97,6 +97,19 @@ fn ac3_at_44100_uses_the_odd_frame_size_bit() {
 }
 
 #[test]
+fn reduced_rate_ac3_reports_the_shifted_sample_rate() {
+    for (bsid, rate) in [(8u8, 48_000), (9, 24_000), (10, 12_000)] {
+        let mut f = ac3_frame(0, 0);
+        f[5] = bsid << 3;
+        let DolbyFrame::Ac3(info) = parse_dolby(&f).unwrap() else {
+            panic!("not AC-3");
+        };
+        assert_eq!(info.sample_rate, rate, "bsid {bsid}");
+        assert_eq!(info.bytes, 128, "bsid {bsid}");
+    }
+}
+
+#[test]
 fn ac3_burst_is_preamble_swapped_payload_and_zero_fill_to_1536_frames() {
     let frame = ac3_frame(2, 0xa5);
     let mut packer = Iec61937Packer::new(BitstreamCodec::Ac3, 48_000).unwrap();
@@ -172,6 +185,42 @@ fn eac3_dependent_substream_rides_in_the_burst_of_its_independent_frame() {
     packer.push(&next, &mut out).unwrap();
     let joined = [ind, dep].concat();
     assert_eq!(out, burst(21, joined.len() as u16, &joined, 6144));
+}
+
+#[test]
+fn eac3_dependent_frames_without_an_independent_one_cannot_grow_the_gather() {
+    let dep = eac3_frame(1, 0, 3, 1000, 0x20);
+    let mut packer = Iec61937Packer::new(BitstreamCodec::Eac3, 48_000).unwrap();
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        packer.push(&dep, &mut out).unwrap();
+    }
+    assert!(out.is_empty());
+    let ind = eac3_frame(0, 0, 3, 200, 0x10);
+    packer.push(&ind, &mut out).unwrap();
+    packer.finish(&mut out).unwrap();
+    assert_eq!(out, burst(21, ind.len() as u16, &ind, 6144));
+}
+
+#[test]
+fn an_eac3_group_larger_than_one_burst_is_refused_before_it_is_gathered() {
+    let ind = eac3_frame(0, 0, 0, 2000, 0x10);
+    let dep = eac3_frame(1, 0, 0, 2000, 0x20);
+    let mut packer = Iec61937Packer::new(BitstreamCodec::Eac3, 48_000).unwrap();
+    let mut out = Vec::new();
+    packer.push(&ind, &mut out).unwrap();
+    let mut refused = false;
+    for _ in 0..8 {
+        if let Err(e) = packer.push(&dep, &mut out) {
+            assert!(matches!(e, PackError::TooLarge { .. }), "{e:?}");
+            refused = true;
+        }
+    }
+    assert!(refused, "a 36 kB group was gathered");
+    let next = eac3_frame(0, 0, 3, 200, 0x30);
+    packer.push(&next, &mut out).unwrap();
+    packer.finish(&mut out).unwrap();
+    assert_eq!(out, burst(21, next.len() as u16, &next, 6144));
 }
 
 #[test]
@@ -457,6 +506,8 @@ fn plan_decision_table() {
         (src(Some(DtsHd), 8, 48_000), &full, pass(DtsHd, 192_000, 8)),
         (src(Some(DtsHd), 8, 48_000), &ac3_only, pass(Dts, 48_000, 2)),
         (src(Some(DtsHd), 8, 48_000), &no_hbr, pass(Dts, 48_000, 2)),
+        (src(Some(DtsHd), 8, 96_000), &no_hbr, pass(Dts, 48_000, 2)),
+        (src(Some(DtsHd), 8, 88_200), &no_hbr, pass(Dts, 44_100, 2)),
         (
             src(Some(TrueHd), 8, 48_000),
             &full,

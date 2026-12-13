@@ -562,7 +562,7 @@ pub fn colour_from_stream(tags: &StreamColourTags<'_>) -> ColourInfo {
     c.mastering = tags
         .mastering
         .and_then(|d| parse_ffmpeg_mastering(d).ok())
-        .filter(|m| m.max_nits > 0.0);
+        .filter(MasteringDisplay::is_present);
     c.content_light = tags
         .content_light
         .and_then(|d| parse_ffmpeg_content_light(d).ok())
@@ -1074,6 +1074,40 @@ mod tests {
         assert!(empty.mastering.is_none() && empty.content_light.is_none());
         assert!(empty.dolby_vision.is_none());
         assert_eq!(empty.transfer, Transfer::Unspecified);
+        let mut primaries_only = m.clone();
+        if let Some(flag) = primaries_only.get_mut(84..88) {
+            flag.copy_from_slice(&0i32.to_ne_bytes());
+        }
+        let c = colour_from_stream(&StreamColourTags {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            range: 1,
+            bit_depth: 10,
+            width: 3840,
+            mastering: Some(&primaries_only),
+            content_light: None,
+            dovi_config: None,
+        });
+        let md = c.mastering.expect("primaries without a peak are kept");
+        assert!((md.red.0 - 0.68).abs() < 1e-5);
+        assert_eq!(md.max_nits, 0.0);
+        let mut neither = m.clone();
+        if let Some(flags) = neither.get_mut(80..88) {
+            flags.copy_from_slice(&[0; 8]);
+        }
+        let c = colour_from_stream(&StreamColourTags {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            range: 1,
+            bit_depth: 10,
+            width: 3840,
+            mastering: Some(&neither),
+            content_light: None,
+            dovi_config: None,
+        });
+        assert!(c.mastering.is_none());
     }
 
     #[test]

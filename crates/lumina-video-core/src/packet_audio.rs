@@ -68,7 +68,12 @@ impl PacketAudio {
             Some(OUTPUT_RATE),
             OUTPUT_CHANNELS,
         )?;
-        Ok(PacketAudio::new(decoder, producer, handle, Box::new(player)))
+        Ok(PacketAudio::new(
+            decoder,
+            producer,
+            handle,
+            Box::new(player),
+        ))
     }
 
     pub fn handle(&self) -> &AudioHandle {
@@ -120,6 +125,7 @@ impl PacketAudio {
     pub fn finish(&mut self) -> Result<(), MediaError> {
         self.decoder.drain();
         self.drain_decoder()?;
+        self.feed.finish();
         self.ended = true;
         Ok(())
     }
@@ -143,6 +149,10 @@ impl PacketAudio {
         self.feed.handle().position()
     }
 
+    pub fn clock_ready(&self) -> bool {
+        self.feed.producer().flush_applied()
+    }
+
     pub fn metrics(&self) -> crate::audio_ring_buffer::RingBufferMetrics {
         self.feed.metrics()
     }
@@ -153,7 +163,11 @@ impl PacketAudio {
         target_os = "windows",
         target_os = "android"
     ))]
-    pub fn open_null(decoder: Box<dyn AudioDecode>, handle: AudioHandle, speed: f32) -> PacketAudio {
+    pub fn open_null(
+        decoder: Box<dyn AudioDecode>,
+        handle: AudioHandle,
+        speed: f32,
+    ) -> PacketAudio {
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(Self::ring_config());
         let output = NullOutput::spawn(consumer, handle.clone(), speed);
         PacketAudio::new(decoder, producer, handle, Box::new(output))
@@ -166,7 +180,7 @@ impl PacketAudio {
     target_os = "windows",
     target_os = "android"
 ))]
-struct NullOutput {
+pub(crate) struct NullOutput {
     playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -180,7 +194,7 @@ struct NullOutput {
 impl NullOutput {
     const TICK: Duration = Duration::from_millis(5);
 
-    fn spawn(
+    pub(crate) fn spawn(
         consumer: crate::audio_ring_buffer::RingBufferConsumer,
         handle: AudioHandle,
         speed: f32,
@@ -369,7 +383,10 @@ mod tests {
             },
         ]);
         a.push(&packet()).unwrap();
-        assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_millis(1500)));
+        assert_eq!(
+            a.handle().audio_base_pts(),
+            Some(Duration::from_millis(1500))
+        );
         assert_eq!(a.fill_level(), 2048 * 2);
         assert!(a.has_room());
     }
@@ -452,6 +469,37 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(a.position(), paused);
         assert!(a.metrics().total_read > 0);
+    }
+
+    #[test]
+    fn a_tail_shorter_than_the_prefill_still_plays_out_after_finish() {
+        let (producer, mut consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let decoder = Fake {
+            blocks: Arc::new(Mutex::new(
+                vec![Block {
+                    pts: Duration::from_secs(59),
+                    frames: 100,
+                }]
+                .into(),
+            )),
+            flushes: Arc::new(Mutex::new(0)),
+        };
+        let mut a = PacketAudio::new(
+            Box::new(decoder),
+            producer,
+            AudioHandle::new(),
+            Box::new(Log::default()),
+        );
+        a.flush();
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        a.push(&packet()).unwrap();
+        a.finish().unwrap();
+        let mut got = 0;
+        while let ReadSample::Sample(_) = consumer.read_sample() {
+            got += 1;
+        }
+        assert_eq!(got, 200);
+        assert!(a.is_drained());
     }
 
     #[test]

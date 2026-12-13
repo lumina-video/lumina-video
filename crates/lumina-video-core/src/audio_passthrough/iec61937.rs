@@ -250,7 +250,19 @@ impl Iec61937Packer {
                 }
                 self.gathered_blocks = self.gathered_blocks.saturating_add(info.blocks);
             }
-            self.gather.extend_from_slice(bytes);
+            let room = EAC3_PERIOD * STEREO_FRAME_BYTES - PREAMBLE_BYTES;
+            if self.gather.len() + bytes.len() > room {
+                let gathered = self.gather.len() + bytes.len();
+                self.gather.clear();
+                self.gathered_blocks = 0;
+                return Err(PackError::TooLarge {
+                    bytes: gathered,
+                    room,
+                });
+            }
+            if self.gathered_blocks > 0 {
+                self.gather.extend_from_slice(bytes);
+            }
             rest = rest.get(info.bytes..).unwrap_or_default();
         }
         Ok(())

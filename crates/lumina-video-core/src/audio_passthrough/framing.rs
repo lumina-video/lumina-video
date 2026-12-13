@@ -65,13 +65,13 @@ pub fn parse_dolby(data: &[u8]) -> Result<DolbyFrame, FramingError> {
     }
     let bsid = byte(data, 5)? >> 3;
     match bsid {
-        0..=10 => parse_ac3(data).map(DolbyFrame::Ac3),
+        0..=10 => parse_ac3(data, bsid.saturating_sub(8)).map(DolbyFrame::Ac3),
         11..=16 => parse_eac3(data).map(DolbyFrame::Eac3),
         _ => Err(FramingError::BadHeader),
     }
 }
 
-fn parse_ac3(data: &[u8]) -> Result<Ac3Frame, FramingError> {
+fn parse_ac3(data: &[u8], rate_shift: u8) -> Result<Ac3Frame, FramingError> {
     let b4 = byte(data, 4)?;
     let fscod = b4 >> 6;
     let frmsizecod = usize::from(b4 & 0x3f);
@@ -93,7 +93,7 @@ fn parse_ac3(data: &[u8]) -> Result<Ac3Frame, FramingError> {
     }
     Ok(Ac3Frame {
         bytes,
-        sample_rate,
+        sample_rate: sample_rate >> rate_shift,
         bsmod: byte(data, 5)? & 0x07,
     })
 }

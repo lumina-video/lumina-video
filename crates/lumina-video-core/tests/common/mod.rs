@@ -281,6 +281,10 @@ fn annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
 }
 
 pub fn hdr10_plus_mkv(dir: &Path) -> Option<PathBuf> {
+    hdr10_plus_mkv_tagging(dir, usize::MAX)
+}
+
+pub fn hdr10_plus_mkv_tagging(dir: &Path, tagged_frames: usize) -> Option<PathBuf> {
     let raw = dir.join("plain.hevc");
     let ok = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
@@ -298,11 +302,15 @@ pub fn hdr10_plus_mkv(dir: &Path) -> Option<PathBuf> {
     let data = std::fs::read(&raw).ok()?;
     let sei = hdr10_plus_sei_nal();
     let mut out = Vec::new();
+    let mut frames = 0;
     for nal in annex_b_nals(&data) {
         let nal_type = (nal[0] >> 1) & 0x3F;
         if nal_type < 32 {
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(&sei);
+            if frames < tagged_frames {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(&sei);
+            }
+            frames += 1;
         }
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nal);

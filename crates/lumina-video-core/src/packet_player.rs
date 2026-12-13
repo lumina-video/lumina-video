@@ -89,8 +89,15 @@ impl<S: PacketSink> PacketPlayer<S> {
             .chain(audio_stream)
             .collect();
         let _ = inner.set_active_streams(&active);
+        let mut start_us = 0;
+        let mut events = VecDeque::new();
         if start_secs > 0 {
-            let _ = inner.seek(origin + Duration::from_secs(u64::from(start_secs)));
+            match inner.seek(origin + Duration::from_secs(u64::from(start_secs))) {
+                Ok(()) => start_us = i64::from(start_secs) * 1_000_000,
+                Err(e) => events.push_back(PacketEvent::Note(format!(
+                    "start at {start_secs} s refused, playing from 0: {e}"
+                ))),
+            }
         }
         let audio_time_base = audio_stream
             .and_then(|i| info.streams.get(i))
@@ -110,10 +117,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             audio_started: false,
             held: None,
             demux_done: false,
-            position_us: i64::from(start_secs) * 1_000_000,
+            position_us: start_us,
             paused: false,
             finished: false,
-            events: VecDeque::new(),
+            events,
         }
     }
 
@@ -157,6 +164,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         let audio = self.audio.as_ref()?;
         if audio.is_drained() {
             return Some(DRAINED_US);
+        }
+        if !audio.clock_ready() {
+            return None;
         }
         let h = audio.handle();
         h.audio_base_pts()?;
@@ -258,19 +268,23 @@ impl<S: PacketSink> PacketPlayer<S> {
         };
         for e in sink.poll()? {
             match e {
-                SinkEvent::Started => self.events.push_back(PacketEvent::Note("video started".into())),
+                SinkEvent::Started => self
+                    .events
+                    .push_back(PacketEvent::Note("video started".into())),
                 SinkEvent::FirstPresented { pts_us } => {
                     self.events.push_back(PacketEvent::Note(format!(
                         "video first presented at {pts_us} us"
                     )));
                     if !self.first_presented {
                         self.first_presented = true;
-                        self.events.push_back(PacketEvent::Position(secs_of(pts_us)));
+                        self.events
+                            .push_back(PacketEvent::Position(secs_of(pts_us)));
                     }
                 }
                 SinkEvent::Ended => {
                     self.video_ended = true;
-                    self.events.push_back(PacketEvent::Note("video ended".into()));
+                    self.events
+                        .push_back(PacketEvent::Note("video ended".into()));
                 }
             }
         }
@@ -287,9 +301,13 @@ impl<S: PacketSink> PacketPlayer<S> {
             self.events
                 .push_back(PacketEvent::Position(secs_of(self.position_us)));
         }
-        if self.demux_done && !self.audio_ended && self.audio.as_ref().is_some_and(|a| a.is_drained()) {
+        if self.demux_done
+            && !self.audio_ended
+            && self.audio.as_ref().is_some_and(|a| a.is_drained())
+        {
             self.audio_ended = true;
-            self.events.push_back(PacketEvent::Note("audio ended".into()));
+            self.events
+                .push_back(PacketEvent::Note("audio ended".into()));
         }
         if self.demux_done && self.video_ended && self.audio_ended {
             self.finished = true;
@@ -332,8 +350,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.first_presented = self.sink.is_none();
         self.position_us = (secs * 1_000_000.0) as i64;
         self.events.push_back(PacketEvent::Position(secs));
-        self.events
-            .push_back(PacketEvent::Note(format!("seek to {secs:.1} s, decoders reset")));
+        self.events.push_back(PacketEvent::Note(format!(
+            "seek to {secs:.1} s, decoders reset"
+        )));
         Ok(())
     }
 
@@ -431,6 +450,7 @@ mod tests {
         queue: VecDeque<(usize, i64, bool)>,
         count: usize,
         seeks: Arc<Mutex<Vec<Duration>>>,
+        refuse_seek: bool,
     }
 
     fn script(start: i64, count: usize) -> VecDeque<(usize, i64, bool)> {
@@ -450,6 +470,9 @@ mod tests {
             Ok(self.queue.pop_front().map(|(s, p, k)| packet(s, p, k)))
         }
         fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+            if self.refuse_seek {
+                return Err(MediaError::Unsupported("no seeking".into()));
+            }
             self.seeks.lock().unwrap().push(position);
             self.queue = script(position.as_micros() as i64, self.count.min(5));
             Ok(())
@@ -472,6 +495,7 @@ mod tests {
                 queue: script(0, count),
                 count,
                 seeks: seeks.clone(),
+                refuse_seek: false,
             }),
             seeks,
         )
@@ -526,7 +550,9 @@ mod tests {
             if !l.offered.is_empty() && !l.started {
                 l.started = true;
                 out.push(SinkEvent::Started);
-                out.push(SinkEvent::FirstPresented { pts_us: l.offered[0] });
+                out.push(SinkEvent::FirstPresented {
+                    pts_us: l.offered[0],
+                });
             }
             if l.finished {
                 out.push(SinkEvent::Ended);
@@ -584,8 +610,17 @@ mod tests {
         let l = log.lock().unwrap();
         assert_eq!(l.offered.len(), 10);
         assert!(l.offered.windows(2).all(|w| w[0] < w[1]));
-        assert!(matches!(events.last(), Some(PacketEvent::Ended)), "{events:?}");
-        assert_eq!(events.iter().filter(|e| matches!(e, PacketEvent::Ended)).count(), 1);
+        assert!(
+            matches!(events.last(), Some(PacketEvent::Ended)),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, PacketEvent::Ended))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -617,7 +652,10 @@ mod tests {
         }
         p.seek(120.0).unwrap();
         let events = run(&mut p);
-        assert_eq!(seeks.lock().unwrap().as_slice(), &[Duration::from_secs(120)]);
+        assert_eq!(
+            seeks.lock().unwrap().as_slice(),
+            &[Duration::from_secs(120)]
+        );
         assert_eq!(log.lock().unwrap().resets, 1);
         let notes: Vec<_> = events
             .iter()
@@ -626,8 +664,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(notes.contains(&"seek to 120.0 s, decoders reset"), "{notes:?}");
-        assert!(events.iter().any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0)));
+        assert!(
+            notes.contains(&"seek to 120.0 s, decoders reset"),
+            "{notes:?}"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0)));
     }
 
     #[test]
@@ -656,7 +699,10 @@ mod tests {
         let mut p: PacketPlayer<FakeSink> = PacketPlayer::new(d, 0, None, Some((1, audio())));
         let events = run(&mut p);
         assert!(events.iter().any(|e| matches!(e, PacketEvent::Position(_))));
-        assert!(matches!(events.last(), Some(PacketEvent::Ended)), "{events:?}");
+        assert!(
+            matches!(events.last(), Some(PacketEvent::Ended)),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -665,6 +711,90 @@ mod tests {
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let _p = PacketPlayer::new(d, 30, Some(FakeSink(log)), None);
         assert_eq!(seeks.lock().unwrap().as_slice(), &[Duration::from_secs(30)]);
+    }
+
+    #[test]
+    fn a_start_offset_the_container_refuses_starts_at_zero_and_says_so() {
+        let seeks = Arc::new(Mutex::new(Vec::new()));
+        let d = Box::new(Source {
+            info: ContainerInfo {
+                duration: Some(Duration::from_secs(600)),
+                streams: vec![stream(0, StreamKind::Video), stream(1, StreamKind::Audio)],
+                ..ContainerInfo::default()
+            },
+            queue: script(0, 2),
+            count: 2,
+            seeks,
+            refuse_seek: true,
+        });
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 30, Some(FakeSink(log)), None);
+        assert_eq!(p.position_secs(), 0.0);
+        let events = p.poll().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PacketEvent::Note(n) if n.contains("start at 30 s refused"))),
+            "{events:?}"
+        );
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
+    #[test]
+    fn the_audio_clock_is_withheld_until_the_output_has_applied_a_seek() {
+        let (producer, consumer) =
+            crate::audio_ring_buffer::audio_ring_buffer(PacketAudio::ring_config());
+        struct Null;
+        impl crate::packet_audio::Transport for Null {
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+        }
+        struct Blocks(Arc<Mutex<VecDeque<i64>>>);
+        impl AudioDecode for Blocks {
+            fn send(&mut self, _p: &Packet) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                Ok(match self.0.lock().unwrap().pop_front() {
+                    Some(secs) => Receive::Item(AudioSamples {
+                        data: vec![0.1; 12_000 * 2],
+                        sample_rate: 48_000,
+                        channels: 2,
+                        pts: Duration::from_secs(secs as u64),
+                    }),
+                    None => Receive::NeedInput,
+                })
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_output_channels(&mut self, _c: u16) {}
+        }
+        let blocks = Arc::new(Mutex::new(VecDeque::from([0])));
+        let handle = AudioHandle::new();
+        let audio = PacketAudio::new(
+            Box::new(Blocks(blocks.clone())),
+            producer,
+            handle.clone(),
+            Box::new(Null),
+        );
+        let mut pump = crate::audio_pump::OutputPump::new(consumer, handle.clone(), 2);
+        let (d, _) = source(0);
+        let mut p: PacketPlayer<FakeSink> = PacketPlayer::new(d, 0, None, Some((1, audio)));
+        p.route(packet(1, 0, true)).unwrap();
+        pump.fill_with(&mut vec![0.0f32; 6_000 * 2], true, |s| s);
+        assert_eq!(p.audio_clock_us(), Some(125_000));
+        p.seek(100.0).unwrap();
+        blocks.lock().unwrap().push_back(100);
+        assert!(p.route(packet(1, 100_000_000, true)).unwrap().is_none());
+        assert_eq!(p.audio_clock_us(), None);
+        pump.fill_with(&mut [0.0f32; 2], true, |s| s);
+        assert_eq!(p.audio_clock_us(), Some(100_000_000));
     }
 
     #[test]

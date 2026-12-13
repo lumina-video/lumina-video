@@ -105,6 +105,9 @@ impl PassthroughThread<'_> {
         let mut playing = false;
         let mut wall: Option<(Instant, Duration)> = None;
         let mut track = None;
+        let mut pending_seek: Option<Duration> = None;
+        let resume_at =
+            |pending: Option<Duration>| pending.unwrap_or_else(|| self.handle.position_for_sync());
         loop {
             if self.stop.load(Ordering::Acquire) {
                 return PassthroughExit::Stop;
@@ -120,12 +123,13 @@ impl PassthroughThread<'_> {
                     DecodeCommand::Seek(position) => {
                         self.handle.clear_native_position();
                         wall = None;
+                        pending_seek = Some(position);
                         if let Err(e) = player.seek(position) {
                             tracing::warn!("Audio passthrough seek failed: {e}");
                         }
                     }
                     DecodeCommand::SelectAudio(t) => {
-                        let resume = self.handle.position_for_sync();
+                        let resume = resume_at(pending_seek);
                         match player.select_track(t, self.caps) {
                             Ok(AudioPlan::Passthrough { .. }) => {
                                 track = Some(t);
@@ -145,7 +149,7 @@ impl PassthroughThread<'_> {
                     DecodeCommand::SetSpeed(speed) if (speed - 1.0).abs() > f32::EPSILON => {
                         return PassthroughExit::Pcm {
                             track,
-                            position: self.handle.position_for_sync(),
+                            position: resume_at(pending_seek),
                             speed,
                             playing,
                         };
@@ -176,6 +180,7 @@ impl PassthroughThread<'_> {
             let Some(position) = player.position() else {
                 continue;
             };
+            pending_seek = None;
             self.handle
                 .set_native_position(position.max(Duration::from_micros(1)));
             let (since, from) = *wall.get_or_insert((Instant::now(), position));

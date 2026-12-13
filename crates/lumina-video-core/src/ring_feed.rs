@@ -49,6 +49,10 @@ impl RingFeed {
         self.awaiting_first = true;
     }
 
+    pub fn finish(&self) {
+        self.producer.release_prefill();
+    }
+
     pub fn set_speed(&self, speed: f32) -> u32 {
         let rate = (self.rate as f32 / speed).round().max(1.0) as u32;
         if !self.producer.queue_rate(speed) {
@@ -105,6 +109,30 @@ mod tests {
         assert!(f.awaiting_first());
         f.write(&block(Duration::from_secs(9), 10));
         assert_eq!(f.handle().audio_base_pts(), Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn the_end_of_input_plays_a_tail_shorter_than_the_prefill() {
+        use crate::audio_ring_buffer::ReadSample;
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 12,
+            prefill_samples: 1000,
+        });
+        let mut f = RingFeed::new(producer, AudioHandle::new(), 48_000);
+        f.flush();
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        f.write(&block(Duration::from_secs(59), 10));
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
+        f.finish();
+        let mut got = 0;
+        while let ReadSample::Sample(_) = consumer.read_sample() {
+            got += 1;
+        }
+        assert_eq!(got, 20);
+        f.flush();
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        f.write(&block(Duration::ZERO, 10));
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
     }
 
     #[test]

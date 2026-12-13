@@ -111,6 +111,7 @@ fn selecting_subtitle_track_yields_cues_for_that_language() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[cfg(feature = "device-audio")]
 #[test]
 fn selecting_audio_track_updates_selection_and_keeps_playing() {
     if lumina_video_core::audio::AudioPlayer::query_device_sample_rate().is_err() {

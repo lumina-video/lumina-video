@@ -88,6 +88,16 @@ pub struct MasteringDisplay {
     pub min_nits: f32,
 }
 
+impl MasteringDisplay {
+    pub fn has_primaries(&self) -> bool {
+        self.red != (0.0, 0.0) && self.white != (0.0, 0.0)
+    }
+
+    pub fn is_present(&self) -> bool {
+        self.has_primaries() || self.max_nits > 0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContentLight {
     pub max_cll: u16,

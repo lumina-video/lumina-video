@@ -84,7 +84,10 @@ mod tests {
             pacer.release();
         }
         let gaps: Vec<i64> = deadlines.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps.iter().all(|g| (40_000..=44_000).contains(g)), "{gaps:?}");
+        assert!(
+            gaps.iter().all(|g| (40_000..=44_000).contains(g)),
+            "{gaps:?}"
+        );
         assert_eq!(pacer.deadline(), None);
     }
 

@@ -16,10 +16,19 @@
 // === Universal modules (compile on all targets including wasm32) ===
 
 pub mod abr;
-pub mod annexb;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
+pub mod annexb;
 pub mod audio;
+pub mod audio_passthrough;
+pub mod audio_policy;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+))]
+pub mod audio_output;
 #[cfg(any(
     target_os = "macos",
     target_os = "android",
@@ -27,8 +36,6 @@ pub mod audio;
     all(target_os = "linux", feature = "device-audio")
 ))]
 pub(crate) mod audio_pump;
-pub mod audio_passthrough;
-pub mod audio_policy;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;
@@ -47,11 +54,29 @@ pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_decoder;
 pub mod media_info;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod packet_audio;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod packet_player;
 pub mod playback_plan;
 pub mod presented_pacing;
 pub mod read_ahead;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub mod ring_feed;
 pub mod subtitles;
 pub mod tonemap;

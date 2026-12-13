@@ -32,6 +32,7 @@ pub struct AudioMetadata {
     pub codec: String,
     pub duration: Option<Duration>,
     pub start_time: Option<Duration>,
+    pub bit_rate: Option<u32>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,6 +160,7 @@ mod imp {
                 codec: stream.codec.clone(),
                 duration: inner.duration(),
                 start_time: stream.start_time,
+                bit_rate: (stream.bit_rate > 0).then_some(stream.bit_rate as u32),
             }
         }
     }

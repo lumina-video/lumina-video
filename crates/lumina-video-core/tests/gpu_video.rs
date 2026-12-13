@@ -775,6 +775,7 @@ fn decoded_video_reaches_texture_on_callers_device() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(feature = "ffmpeg")]
 fn first_frame_of(
     player: &mut CorePlayer,
     path: &std::path::Path,
@@ -796,6 +797,7 @@ fn first_frame_of(
     }
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() {
     use lumina_video_core::colour::{
@@ -805,6 +807,13 @@ fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() 
         eprintln!("no lavapipe adapter with 16 bit textures, skipping");
         return;
     };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        eprintln!("no 16 bit normalised textures, skipping");
+        return;
+    }
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
         return;
@@ -814,7 +823,7 @@ fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() 
     let mut player = CorePlayer::new(String::new());
     for (profile, compat, el) in [(8u8, 1u8, false), (7, 6, true), (5, 0, false)] {
         let Some(path) = common::dolby_vision_mp4(&dir, profile, compat, el) else {
-            eprintln!("no libx265, skipping");
+            common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
             return;
         };
         let frame = first_frame_of(&mut player, &path);

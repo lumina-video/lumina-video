@@ -13,9 +13,7 @@ use lumina_video_core::colour::{DolbyVisionBase, DolbyVisionProfile, Matrix, Pri
 use lumina_video_core::decode_path::{
     DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
 };
-use lumina_video_core::media_backend::{
-    default_providers, AudioOutput, MediaError, MediaProviders,
-};
+use lumina_video_core::media_backend::{default_providers, AudioOutput, MediaProviders};
 use lumina_video_core::media_decoder::{MediaAudioDecoder, MediaVideoDecoder};
 use lumina_video_core::media_info::SubtitleKind;
 use lumina_video_core::video::{PixelFormat, VideoDecoderBackend, VideoError};
@@ -83,22 +81,22 @@ fn tracks_chapters_and_subtitles_come_from_the_container() {
 }
 
 #[test]
-fn an_audio_layout_the_decoder_cannot_produce_is_refused_at_open() {
+fn an_audio_layout_the_decoder_cannot_produce_is_rounded_down_at_open() {
     let Some((_dir, mkv)) = fixture() else { return };
-    let result = MediaAudioDecoder::open(
-        mkv.to_str().unwrap(),
-        providers(),
-        AudioOutput {
-            sample_rate: 48_000,
-            channels: 6,
-        },
-        true,
-    );
-    assert!(
-        matches!(result, Err(MediaError::Unsupported(_))),
-        "{:?}",
-        result.err()
-    );
+    for (asked, produced) in [(6u16, 6u16), (3, 2), (7, 6)] {
+        let mut decoder = MediaAudioDecoder::open(
+            mkv.to_str().unwrap(),
+            providers(),
+            AudioOutput {
+                sample_rate: 48_000,
+                channels: asked,
+            },
+            true,
+        )
+        .expect("open");
+        let samples = decoder.decode_next().unwrap().expect("samples");
+        assert_eq!(samples.channels, produced, "asked for {asked}");
+    }
 }
 
 #[test]
@@ -557,7 +555,7 @@ fn dolby_vision_configuration_is_read_from_the_container() {
     ];
     for (profile, compat, el, want_profile, want_base) in cases {
         let Some(path) = common::dolby_vision_mp4(&dir, profile, compat, el) else {
-            eprintln!("no libx265, skipping");
+            common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
             return;
         };
         let d = open(&path);
@@ -582,7 +580,7 @@ fn hdr10_plus_sei_in_the_stream_reaches_the_frame_metadata() {
     }
     let dir = common::scratch_dir("hdr10plus");
     let Some(path) = common::hdr10_plus_mkv(&dir) else {
-        eprintln!("no libx265, skipping");
+        common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
         return;
     };
     let mut d = open(&path);
@@ -604,6 +602,28 @@ fn hdr10_plus_sei_in_the_stream_reaches_the_frame_metadata() {
     let mut d = open(&plain);
     d.decode_next().unwrap().unwrap();
     assert!(d.colour().unwrap().dynamic.is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn hdr10_plus_metadata_does_not_outlive_the_frames_that_carry_it() {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("hdr10plus-stale");
+    let Some(path) = common::hdr10_plus_mkv_tagging(&dir, 3) else {
+        common::fixture_failed("an HDR10+ HEVC file from libx265");
+        return;
+    };
+    let mut d = open(&path);
+    let mut tagged = Vec::new();
+    while d.decode_next().unwrap().is_some() {
+        tagged.push(d.colour().unwrap().dynamic.is_some());
+    }
+    assert_eq!(tagged.len(), 10);
+    assert_eq!(&tagged[..3], &[true, true, true]);
+    assert!(tagged[3..].iter().all(|t| !t), "{tagged:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
