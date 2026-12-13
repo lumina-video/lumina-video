@@ -403,6 +403,8 @@ pub fn route_refusals(
     out
 }
 
+type PlanKey = (bool, usize, u32, bool, u8, u32);
+
 pub fn plan_audio(
     tracks: &[TrackDesc],
     sink: &SinkCaps,
@@ -411,7 +413,7 @@ pub fn plan_audio(
     preferred_language: Option<&str>,
 ) -> Vec<Candidate> {
     let order = preference.tier_order();
-    let mut keyed: Vec<((bool, usize, u32, bool, u8, u32), Candidate)> = Vec::new();
+    let mut keyed: Vec<(PlanKey, Candidate)> = Vec::new();
     for t in tracks {
         for route in routes_for(t, sink, decoders) {
             let tier = tier_of(route, t.codec);
@@ -436,7 +438,7 @@ pub fn plan_audio(
             ));
         }
     }
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.sort_by_key(|(key, _)| *key);
     keyed.into_iter().map(|(_, c)| c).collect()
 }
 
