@@ -246,9 +246,11 @@ fn ten_bit_as_half_float(frame: &CpuFrame) -> Option<CpuFrame> {
                     break;
                 };
                 let out = &mut data[r * row_samples * 2..(r + 1) * row_samples * 2];
-                for (pair, dst) in row.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
-                    let code = (u16::from_le_bytes([pair[0], pair[1]]) >> shift) & 1023;
-                    dst.copy_from_slice(&table[code as usize].to_le_bytes());
+                let (src, _) = row.as_chunks::<2>();
+                let (dst, _) = out.as_chunks_mut::<2>();
+                for (pair, dst) in src.iter().zip(dst.iter_mut()) {
+                    let code = (u16::from_le_bytes(*pair) >> shift) & 1023;
+                    *dst = table[code as usize].to_le_bytes();
                 }
             }
             Plane {
