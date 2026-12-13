@@ -167,7 +167,9 @@ pub fn video_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
 }
 
 #[cfg(feature = "device-audio")]
-pub fn sink_range(device: &cpal::Device) -> Result<crate::playback_plan::SinkRange, String> {
+pub fn sink_range(
+    device: &cpal::Device,
+) -> Result<crate::playback_plan::SinkRange, String> {
     use cpal::traits::DeviceTrait;
     let configs: Vec<_> = device
         .supported_output_configs()
@@ -185,6 +187,7 @@ pub fn sink_range(device: &cpal::Device) -> Result<crate::playback_plan::SinkRan
         cpal::SupportedBufferSize::Unknown => None,
     });
     Ok(crate::playback_plan::SinkRange {
+        name: crate::audio_output::device_name_of(device),
         caps: crate::audio_policy::SinkCaps::pcm(max_channels),
         rates: Some((min_rate, max_rate)),
         buffer_frames,
@@ -265,6 +268,7 @@ mod tests {
                 link_bit_depths: vec![8],
             },
             sink: SinkRange {
+                name: "test sink".into(),
                 caps: crate::audio_policy::SinkCaps::pcm(2),
                 rates: None,
                 buffer_frames: None,
@@ -272,7 +276,7 @@ mod tests {
             sink_unread: None,
             preference: Default::default(),
             preferred_language: None,
-            wanted_buffer_frames: 128,
+            buffer_history: Default::default(),
         };
         let chosen = plan(&inputs, &[]).video.unwrap().unwrap().decoder;
         assert!(!chosen.hardware);
@@ -332,10 +336,10 @@ mod tests {
     }
 
     #[test]
-    fn the_buffer_range_of_a_sink_is_clamped_by_the_plan_helper() {
-        assert_eq!(crate::playback_plan::clamp_buffer(Some((128, 256)), 1024), Some(256));
-        assert_eq!(crate::playback_plan::clamp_buffer(Some((128, 256)), 64), Some(128));
-        assert_eq!(crate::playback_plan::clamp_buffer(None, 64), None);
+    fn a_sink_with_no_buffer_history_is_planned_with_its_default_buffer_and_says_so() {
+        let d = crate::audio_buffer::decide("x", Some((128, 256)), &Default::default());
+        assert_eq!(d.choice, crate::audio_buffer::BufferChoice::DeviceDefault);
+        assert!(d.reason.contains("default buffer"));
     }
 
     #[test]

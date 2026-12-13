@@ -1,6 +1,17 @@
 use crate::colour::{DisplayCaps, OutputEncoding};
 use crate::display_probe::SurfaceHdr;
 
+pub fn surface_offer(caps: &wgpu::SurfaceCapabilities) -> crate::playback_plan::SurfaceOffer {
+    crate::playback_plan::SurfaceOffer {
+        hdr: surface_hdr(caps),
+        formats: caps
+            .format_capabilities
+            .iter()
+            .map(|f| format!("{:?} {:?}", f.format, f.color_spaces))
+            .collect(),
+    }
+}
+
 pub fn surface_hdr(caps: &wgpu::SurfaceCapabilities) -> SurfaceHdr {
     let mut out = SurfaceHdr::default();
     for f in &caps.format_capabilities {
@@ -173,6 +184,16 @@ mod tests {
             (F::Rgba16Float, S::SRGB | S::EXTENDED_SRGB_LINEAR),
             (F::Rgb10a2Unorm, S::SRGB | S::BT2100_PQ | S::BT2100_HLG),
         ])
+    }
+
+    #[test]
+    fn a_surface_offering_only_bgra8_srgb_is_read_as_an_sdr_offer_that_names_it() {
+        use wgpu::SurfaceColorSpaces as S;
+        let caps = caps_with(&[(wgpu::TextureFormat::Bgra8Unorm, S::SRGB)]);
+        let offer = surface_offer(&caps);
+        assert_eq!(offer.hdr, SurfaceHdr::default());
+        assert_eq!(offer.formats.len(), 1);
+        assert!(offer.formats[0].contains("Bgra8Unorm"), "{:?}", offer.formats);
     }
 
     #[test]

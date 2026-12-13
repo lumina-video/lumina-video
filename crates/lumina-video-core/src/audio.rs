@@ -837,6 +837,7 @@ mod cpal_impl {
                 device_channels,
                 stream_sample_rate,
                 supported_config.buffer_size(),
+                &crate::audio_output::device_name_of(&device),
             );
             tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
 
@@ -1012,12 +1013,14 @@ mod cpal_impl {
         T: SizedSample + FromSample<f32>,
     {
         let mut pump = OutputPump::new(consumer, handle, config.channels as usize);
+        let config_channels = config.channels;
         let samples_per_sec = u64::from(config.sample_rate) * u64::from(config.channels);
 
         let stream = device
             .build_output_stream(
                 *config,
                 move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                    crate::audio_buffer::note_callback_frames(data.len() / usize::from(config_channels.max(1)));
                     let ts = info.timestamp();
                     let delay = ts.playback.saturating_duration_since(ts.callback);
                     pump.set_device_delay(delay, device_delay_samples(delay, samples_per_sec));
@@ -1032,36 +1035,39 @@ mod cpal_impl {
         Ok(stream)
     }
 
-    const LOWEST_LATENCY_FRAMES: u32 = 128;
-
     pub(crate) fn output_stream_config(
         channels: u16,
         sample_rate: u32,
         supported: &cpal::SupportedBufferSize,
+        device_name: &str,
     ) -> cpal::StreamConfig {
         cpal::StreamConfig {
             channels,
             sample_rate,
-            buffer_size: device_buffer_size(supported),
+            buffer_size: device_buffer_size(supported, device_name),
         }
     }
 
-    pub(crate) fn device_buffer_size(supported: &cpal::SupportedBufferSize) -> cpal::BufferSize {
-        choose_buffer_size(supported, LOWEST_LATENCY_FRAMES)
-    }
-
-    pub(crate) fn choose_buffer_size(
+    pub(crate) fn device_buffer_size(
         supported: &cpal::SupportedBufferSize,
-        wanted: u32,
+        device_name: &str,
     ) -> cpal::BufferSize {
-        match supported {
-            cpal::SupportedBufferSize::Range { min, max } => {
-                match crate::playback_plan::clamp_buffer(Some((*min, *max)), wanted) {
-                    Some(frames) => cpal::BufferSize::Fixed(frames),
-                    None => cpal::BufferSize::Default,
-                }
+        use crate::audio_buffer::{decide, forced_choice, load_history, BufferChoice};
+        let range = match supported {
+            cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
+            cpal::SupportedBufferSize::Unknown => None,
+        };
+        let choice = match forced_choice() {
+            Some(c) => c,
+            None => {
+                let decision = decide(device_name, range, &load_history());
+                tracing::info!("Audio buffer: {}", decision.reason);
+                decision.choice
             }
-            cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Default,
+        };
+        match choice {
+            BufferChoice::Fixed(frames) => cpal::BufferSize::Fixed(frames),
+            BufferChoice::DeviceDefault => cpal::BufferSize::Default,
         }
     }
 
@@ -1100,38 +1106,25 @@ mod cpal_impl {
         }
 
         #[test]
-        fn buffer_size_is_chosen_from_what_the_device_offers() {
-            use cpal::BufferSize::{Default, Fixed};
-            let cases = [
-                (range(128, 256), 1024, Fixed(256)),
-                (range(128, 256), 64, Fixed(128)),
-                (range(128, 256), 200, Fixed(200)),
-                (range(1, 8192), 960, Fixed(960)),
-                (cpal::SupportedBufferSize::Unknown, 1024, Default),
-            ];
-            for (supported, wanted, expected) in cases {
-                assert_eq!(choose_buffer_size(&supported, wanted), expected);
-            }
-        }
-
-        #[test]
-        fn the_stream_config_for_a_128_to_256_device_is_not_fixed_1024() {
-            let config = output_stream_config(2, 48_000, &range(128, 256));
-            assert_ne!(config.buffer_size, cpal::BufferSize::Fixed(1024));
-            assert_eq!(config.buffer_size, cpal::BufferSize::Fixed(128));
-        }
-
-        #[test]
-        fn a_range_device_gets_its_own_minimum_never_the_old_fixed_1024() {
-            let chosen = device_buffer_size(&range(128, 256));
-            assert_ne!(chosen, cpal::BufferSize::Fixed(1024));
-            assert_eq!(chosen, cpal::BufferSize::Fixed(128));
-            assert_eq!(device_buffer_size(&range(1, 8192)), cpal::BufferSize::Fixed(128));
-            assert_eq!(device_buffer_size(&range(512, 2048)), cpal::BufferSize::Fixed(512));
+        fn a_device_with_no_measured_history_gets_its_default_buffer_never_a_literal() {
+            crate::audio_buffer::set_forced_choice(None);
+            crate::audio_buffer::set_history_path(None);
+            let config = output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink");
+            assert_eq!(config.buffer_size, cpal::BufferSize::Default);
             assert_eq!(
-                device_buffer_size(&cpal::SupportedBufferSize::Unknown),
+                device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink"),
                 cpal::BufferSize::Default
             );
+        }
+
+        #[test]
+        fn a_forced_size_from_the_measurement_is_used_as_given() {
+            crate::audio_buffer::set_forced_choice(Some(crate::audio_buffer::BufferChoice::Fixed(384)));
+            assert_eq!(
+                device_buffer_size(&range(1, 8192), "sink"),
+                cpal::BufferSize::Fixed(384)
+            );
+            crate::audio_buffer::set_forced_choice(None);
         }
 
         #[test]

@@ -483,29 +483,11 @@ impl VideoTexture {
             }
         };
 
-        // Determine texture format
-        let y_format = match format {
-            PixelFormat::Yuv420p | PixelFormat::Nv12 => wgpu::TextureFormat::R8Unorm,
-            PixelFormat::P010 | PixelFormat::Yuv420p10 => wgpu::TextureFormat::R16Unorm,
-            PixelFormat::Rgb24 => wgpu::TextureFormat::Rgba8Unorm, // Will need conversion
-            PixelFormat::Rgba => wgpu::TextureFormat::Rgba8Unorm,
-            PixelFormat::Bgra => wgpu::TextureFormat::Bgra8Unorm,
-        };
-
-        let u_format = match format {
-            PixelFormat::Yuv420p => wgpu::TextureFormat::R8Unorm,
-            PixelFormat::Yuv420p10 => wgpu::TextureFormat::R16Unorm,
-            PixelFormat::P010 => wgpu::TextureFormat::Rg16Unorm,
-            PixelFormat::Nv12 => wgpu::TextureFormat::Rg8Unorm, // Interleaved UV
-            _ => wgpu::TextureFormat::R8Unorm,
-        };
-
-        let v_format = if format == PixelFormat::Yuv420p10 {
-            wgpu::TextureFormat::R16Unorm
-        } else {
-            wgpu::TextureFormat::R8Unorm
-        };
-
+        let float_planes = !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let [y_format, u_format, v_format] =
+            lumina_video_core::gpu_video::plane_formats(format, float_planes);
         // Create textures
         let create_texture = |size: (u32, u32), format: wgpu::TextureFormat, label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {

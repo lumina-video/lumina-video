@@ -187,7 +187,7 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
     }
 }
 
-fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
+pub fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
     use crate::playback_plan::{ten_bit_layout, PlaneFormat as P};
     use wgpu::TextureFormat as F;
     let wgpu_of = |p: P| match p {

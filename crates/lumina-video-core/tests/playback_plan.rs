@@ -1,8 +1,10 @@
+use lumina_video_core::audio_buffer::{BufferChoice, BufferHistory, Trial};
 use lumina_video_core::audio_policy::{AudioCodec, OutputPreference, Route, SinkCaps, TrackDesc};
 use lumina_video_core::colour::{
     ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, Primaries, ToneMap, Transfer,
 };
 use lumina_video_core::display_probe::SurfaceHdr;
+use lumina_video_core::playback_plan::SurfaceOffer;
 use lumina_video_core::playback_plan::{
     plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, GpuCaps, PlaneFormat,
     PlaybackInputs, SinkRange, VideoSource,
@@ -119,11 +121,14 @@ fn displays() -> Vec<DisplayModes> {
             for deep in [vec![8], vec![8, 10, 12]] {
                 for surface in [
                     None,
-                    Some(SurfaceHdr::default()),
-                    Some(SurfaceHdr {
-                        pq: true,
-                        hlg: true,
-                        scrgb: false,
+                    Some(SurfaceOffer::default()),
+                    Some(SurfaceOffer {
+                        hdr: SurfaceHdr {
+                            pq: true,
+                            hlg: true,
+                            scrgb: false,
+                        },
+                        formats: vec!["Rgb10a2Unorm".into()],
                     }),
                 ] {
                     out.push(DisplayModes {
@@ -141,6 +146,7 @@ fn displays() -> Vec<DisplayModes> {
 
 fn sink_for_audio() -> SinkRange {
     SinkRange {
+        name: "matrix sink".into(),
         caps: SinkCaps::pcm(2),
         rates: None,
         buffer_frames: None,
@@ -159,7 +165,7 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
         sink_unread: None,
         preference: OutputPreference::Auto,
         preferred_language: None,
-        wanted_buffer_frames: 128,
+        buffer_history: Default::default(),
     }
 }
 
@@ -226,7 +232,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                             }
                             if matches!(p.render.output, OutputEncoding::Pq | OutputEncoding::Hlg) {
                                 assert!(gpu.rgb10a2_surface);
-                                assert!(display.surface.is_some_and(|s| s.pq || s.hlg));
+                                assert!(display.surface.as_ref().is_some_and(|s| s.hdr.pq || s.hdr.hlg));
                                 assert!(display.link_bit_depths.iter().any(|d| *d >= 10));
                                 assert_ne!(display.caps.kind, DisplayKind::Sdr);
                             }
@@ -302,11 +308,38 @@ fn an_unread_sink_is_named_in_the_plan_and_keeps_the_source_format() {
     });
     let full = plan(&inputs, &[]);
     let a = full.audio.unwrap().unwrap();
-    assert_eq!((a.rate, a.channels, a.buffer_frames), (44100, 6, None));
+    assert_eq!((a.rate, a.channels, a.buffer), (44100, 6, BufferChoice::DeviceDefault));
     assert!(full
         .rejected
         .iter()
         .any(|r| r.stage == "audio sink" && r.reason.contains("could not read the sink")));
+}
+
+#[test]
+fn a_surface_offering_only_bgra8_srgb_plans_sdr_and_names_what_it_offers() {
+    let v = sources()
+        .into_iter()
+        .find(|v| v.colour.transfer == Transfer::Pq && v.colour.bit_depth == 10)
+        .unwrap();
+    let mut inputs = base(Some(v));
+    inputs.video_decoders = software_all();
+    inputs.display = DisplayModes {
+        caps: DisplayCaps::hdr10(600.0),
+        surface: Some(SurfaceOffer {
+            hdr: SurfaceHdr::default(),
+            formats: vec!["Bgra8Unorm SRGB".into()],
+        }),
+        refresh_mhz: vec![],
+        link_bit_depths: vec![10],
+    };
+    let full = plan(&inputs, &[]);
+    assert_eq!(full.video.unwrap().unwrap().render.output, OutputEncoding::Srgb);
+    let row = full
+        .rejected
+        .iter()
+        .find(|r| r.stage == "output")
+        .expect("the output stage names why");
+    assert!(row.reason.contains("Bgra8Unorm SRGB"), "{}", row.reason);
 }
 
 #[test]
@@ -378,6 +411,7 @@ fn sinks() -> Vec<SinkRange> {
                     vec![AudioCodec::Ac3, AudioCodec::Eac3, AudioCodec::Dts, AudioCodec::TrueHd, AudioCodec::DtsHd],
                 ] {
                     out.push(SinkRange {
+                        name: "matrix sink".into(),
                         caps: SinkCaps {
                             max_channels,
                             passthrough,
@@ -390,6 +424,28 @@ fn sinks() -> Vec<SinkRange> {
         }
     }
     out
+}
+
+fn histories() -> Vec<BufferHistory> {
+    let trials = |list: &[(u32, u64)]| {
+        let mut h = BufferHistory::default();
+        h.devices.insert(
+            "matrix sink".into(),
+            list.iter()
+                .map(|(frames, underruns)| Trial {
+                    frames: *frames,
+                    underruns: *underruns,
+                })
+                .collect(),
+        );
+        h
+    };
+    vec![
+        BufferHistory::default(),
+        trials(&[(64, 9), (128, 0), (256, 0)]),
+        trials(&[(128, 4), (512, 2)]),
+        trials(&[(2048, 0), (4096, 0)]),
+    ]
 }
 
 #[test]
@@ -409,12 +465,12 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
     for sink in sinks() {
         for t in tracks() {
             for rate in [22050u32, 44100, 48000, 96000] {
-                for wanted in [64u32, 128, 1024] {
+                for history in histories() {
                     cells += 1;
                     let mut inputs = base(None);
                     inputs.sink = sink.clone();
                     inputs.audio_decoders = all_decoders.clone();
-                    inputs.wanted_buffer_frames = wanted;
+                    inputs.buffer_history = history.clone();
                     inputs.audio = Some(AudioSource {
                         tracks: vec![t.clone()],
                         sample_rate: rate,
@@ -430,12 +486,20 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
                     if let Some((lo, hi)) = sink.rates {
                         assert!(a.rate >= lo && a.rate <= hi);
                     }
-                    if let Some((lo, hi)) = sink.buffer_frames {
-                        let b = a.buffer_frames.unwrap();
-                        assert!(b >= lo && b <= hi);
-                    } else {
-                        assert_eq!(a.buffer_frames, None);
+                    match (a.buffer, sink.buffer_frames) {
+                        (BufferChoice::Fixed(b), Some((lo, hi))) => {
+                            assert!(b >= lo && b <= hi);
+                            let measured = history.devices.get("matrix sink").unwrap();
+                            assert!(measured.iter().any(|t| t.frames == b && t.underruns == 0));
+                            assert!(measured
+                                .iter()
+                                .filter(|t| t.underruns == 0 && t.frames >= lo && t.frames <= hi)
+                                .all(|t| t.frames >= b));
+                        }
+                        (BufferChoice::Fixed(_), None) => panic!("a size picked with no range"),
+                        (BufferChoice::DeviceDefault, _) => {}
                     }
+                    assert!(full.rejected.iter().any(|r| r.stage == "audio buffer"));
                     for r in &full.rejected {
                         assert!(!r.reason.is_empty());
                     }
@@ -443,7 +507,7 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
             }
         }
     }
-    assert_eq!(cells, 108 * 36 * 12);
+    assert_eq!(cells, 108 * 36 * 4 * 4);
 }
 
 #[test]

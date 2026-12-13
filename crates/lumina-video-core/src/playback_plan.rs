@@ -55,16 +55,23 @@ impl DecoderCaps {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SurfaceOffer {
+    pub hdr: SurfaceHdr,
+    pub formats: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayModes {
     pub caps: DisplayCaps,
-    pub surface: Option<SurfaceHdr>,
+    pub surface: Option<SurfaceOffer>,
     pub refresh_mhz: Vec<u32>,
     pub link_bit_depths: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SinkRange {
+    pub name: String,
     pub caps: SinkCaps,
     pub rates: Option<(u32, u32)>,
     pub buffer_frames: Option<(u32, u32)>,
@@ -98,7 +105,7 @@ pub struct PlaybackInputs {
     pub sink_unread: Option<String>,
     pub preference: OutputPreference,
     pub preferred_language: Option<String>,
-    pub wanted_buffer_frames: u32,
+    pub buffer_history: crate::audio_buffer::BufferHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +143,7 @@ pub struct AudioPlan {
     pub choice: Candidate,
     pub rate: u32,
     pub channels: u32,
-    pub buffer_frames: Option<u32>,
+    pub buffer: crate::audio_buffer::BufferChoice,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -198,7 +205,7 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
     let caps = unknown_peak_from_source(inputs, rejected);
     let needs_deep = matches!(caps.target, OutputEncoding::Pq | OutputEncoding::Hlg);
     let deep_link = inputs.display.link_bit_depths.iter().any(|d| *d >= 10);
-    let Some(surface) = inputs.display.surface else {
+    let Some(offer) = inputs.display.surface.as_ref() else {
         if caps.kind != DisplayKind::Sdr {
             rejected.push(Rejected {
                 stage: "output",
@@ -209,6 +216,7 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
         }
         return caps;
     };
+    let surface = offer.hdr;
     let surface_offers = match caps.target {
         OutputEncoding::Pq => surface.pq,
         OutputEncoding::Hlg => surface.hlg,
@@ -219,7 +227,10 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
         rejected.push(Rejected {
             stage: "output",
             option: format!("{:?} output", caps.target),
-            reason: "the window surface offers no such colour space".to_string(),
+            reason: format!(
+                "the window surface offers no such colour space, it offers: {}",
+                offer.formats.join(", ")
+            ),
         });
         return DisplayCaps::sdr();
     }
@@ -237,10 +248,6 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
         return DisplayCaps::sdr();
     }
     caps
-}
-
-pub fn clamp_buffer(range: Option<(u32, u32)>, wanted: u32) -> Option<u32> {
-    range.map(|(lo, hi)| wanted.clamp(lo, hi.max(lo)))
 }
 
 pub fn ten_bit_layout(texture_format_16bit_norm: bool) -> (ColourPath, [PlaneFormat; 2]) {
@@ -385,6 +392,7 @@ fn plan_audio_stage(
             });
             let widest = a.tracks.iter().map(|t| t.channels).max().unwrap_or_default();
             SinkRange {
+                name: inputs.sink.name.clone(),
                 caps: SinkCaps::pcm(widest),
                 rates: None,
                 buffer_frames: None,
@@ -434,20 +442,17 @@ fn plan_audio_stage(
             reason: format!("sink takes {channels}, downmixing"),
         });
     }
-    let buffer_frames = clamp_buffer(sink.buffer_frames, inputs.wanted_buffer_frames);
-    if let (Some(b), Some((lo, hi))) = (buffer_frames, sink.buffer_frames) {
-        if b != inputs.wanted_buffer_frames {
-            rejected.push(Rejected {
-                stage: "audio buffer",
-                option: format!("{} frames", inputs.wanted_buffer_frames),
-                reason: format!("outside the sink range {lo} to {hi}, using {b}"),
-            });
-        }
-    }
+    let decision = crate::audio_buffer::decide(&sink.name, sink.buffer_frames, &inputs.buffer_history);
+    let buffer = decision.choice;
+    rejected.push(Rejected {
+        stage: "audio buffer",
+        option: "buffer size".into(),
+        reason: decision.reason,
+    });
     Ok(AudioPlan {
         choice,
         rate,
         channels,
-        buffer_frames,
+        buffer,
     })
 }

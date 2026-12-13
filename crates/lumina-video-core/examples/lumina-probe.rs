@@ -1,9 +1,9 @@
 use std::process::ExitCode;
 
 use lumina_video_core::capabilities::GpuSelection;
-use lumina_video_core::probe::{caps, check, plan, CheckOptions, ProbeOptions, Report};
+use lumina_video_core::probe::{caps, check, measure_audio, plan, CheckOptions, ProbeOptions, Report};
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI]";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]";
 
 struct Parsed {
     command: String,
@@ -12,13 +12,14 @@ struct Parsed {
     seconds: f64,
     null_audio: bool,
     software: bool,
+    history: Option<std::path::PathBuf>,
     selection: GpuSelection,
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut it = args.iter();
     let command = it.next().ok_or(USAGE)?.clone();
-    if !matches!(command.as_str(), "caps" | "plan" | "check") {
+    if !matches!(command.as_str(), "caps" | "plan" | "check" | "measure-audio") {
         return Err(USAGE.into());
     }
     let mut p = Parsed {
@@ -28,6 +29,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         seconds: 3.0,
         null_audio: false,
         software: false,
+        history: None,
         selection: GpuSelection::default(),
     };
     while let Some(a) = it.next() {
@@ -35,6 +37,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" => p.json = true,
             "--null-audio" => p.null_audio = true,
             "--software" => p.software = true,
+            "--history" => {
+                p.history = Some(it.next().ok_or("--history needs a file")?.into());
+            }
             "--mask-16bit" => p.selection.masked |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
             "--seconds" => {
                 p.seconds = it
@@ -52,7 +57,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
         }
     }
-    if p.command != "caps" && p.source.is_none() {
+    if !matches!(p.command.as_str(), "caps" | "measure-audio") && p.source.is_none() {
         return Err(USAGE.into());
     }
     Ok(p)
@@ -75,6 +80,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    lumina_video_core::audio_buffer::set_history_path(
+        p.history
+            .clone()
+            .or_else(|| std::env::var_os("LUMINA_AUDIO_HISTORY").map(Into::into)),
+    );
     let probe = ProbeOptions {
         selection: p.selection.clone(),
         ..ProbeOptions::default()
@@ -82,6 +92,7 @@ fn main() -> ExitCode {
     let source = p.source.clone().unwrap_or_default();
     let result = match p.command.as_str() {
         "caps" => Ok(caps(&probe)),
+        "measure-audio" => measure_audio(p.seconds as u64, p.history.is_some()),
         "plan" => plan(&source, &probe),
         _ => check(
             &source,

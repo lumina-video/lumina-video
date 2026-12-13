@@ -395,6 +395,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         Ok(r) => (r, None),
         Err(why) => (
             SinkRange {
+                name: "unreadable sink".into(),
                 caps: SinkCaps::pcm(2),
                 rates: None,
                 buffer_frames: None,
@@ -425,7 +426,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             sink_unread,
             preference: options.preference,
             preferred_language: options.preferred_language.clone(),
-            wanted_buffer_frames: 1,
+            buffer_history: crate::audio_buffer::load_history(),
         },
         colour,
         notes,
@@ -452,7 +453,7 @@ fn plan_json(p: &PlaybackPlan) -> Value {
                 "route": format!("{:?}", a.choice),
                 "rate": a.rate,
                 "channels": a.channels,
-                "buffer_frames": a.buffer_frames,
+                "buffer": format!("{:?}", a.buffer),
             }),
             Err(r) => json!({ "refused": { "stage": r.stage, "reason": r.reason } }),
         }),
@@ -691,6 +692,34 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "gpu_validation_errors": validation,
             "failure": failure,
             "notes": probed.notes,
+        }),
+    })
+}
+
+pub fn measure_audio(seconds_per_size: u64, save: bool) -> Result<Report, String> {
+    use cpal::traits::HostTrait;
+    let host = cpal::default_host();
+    let device = crate::audio_output::open_output_device(&host)?;
+    let name = crate::audio_output::device_name_of(&device);
+    let trials = crate::audio_buffer::measure_device(device, seconds_per_size, |_| {})?;
+    let mut history = crate::audio_buffer::load_history();
+    history.devices.insert(name.clone(), trials.clone());
+    if save {
+        crate::audio_buffer::save_history(&history)?;
+    }
+    let range = host
+        .default_output_device()
+        .and_then(|d| crate::capabilities::sink_range(&d).ok())
+        .and_then(|r| r.buffer_frames);
+    let decision = crate::audio_buffer::decide(&name, range, &history);
+    Ok(Report {
+        json: json!({
+            "device": name,
+            "seconds_per_size": seconds_per_size,
+            "trials": trials.iter().map(|t| json!({"frames": t.frames, "underruns": t.underruns})).collect::<Vec<_>>(),
+            "decision": format!("{:?}", decision.choice),
+            "reason": decision.reason,
+            "saved": save,
         }),
     })
 }

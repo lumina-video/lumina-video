@@ -1,0 +1,294 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferChoice {
+    DeviceDefault,
+    Fixed(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferDecision {
+    pub choice: BufferChoice,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trial {
+    pub frames: u32,
+    pub underruns: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BufferHistory {
+    pub devices: BTreeMap<String, Vec<Trial>>,
+}
+
+static FORCED: Mutex<Option<BufferChoice>> = Mutex::new(None);
+static CALLBACK_FRAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn note_callback_frames(frames: usize) {
+    CALLBACK_FRAMES.fetch_max(frames, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_callback_frames() -> usize {
+    CALLBACK_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+static HISTORY_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub fn set_forced_choice(choice: Option<BufferChoice>) {
+    *FORCED.lock().unwrap_or_else(|e| e.into_inner()) = choice;
+}
+
+pub fn forced_choice() -> Option<BufferChoice> {
+    *FORCED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_history_path(path: Option<PathBuf>) {
+    *HISTORY_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+pub fn history_path() -> Option<PathBuf> {
+    HISTORY_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn ladder(min: u32, max: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut frames = min.max(1);
+    while frames <= max {
+        out.push(frames);
+        let next = frames.saturating_mul(2);
+        if next == frames {
+            break;
+        }
+        frames = next;
+    }
+    out
+}
+
+pub fn decide(
+    device: &str,
+    range: Option<(u32, u32)>,
+    history: &BufferHistory,
+) -> BufferDecision {
+    let Some((min, max)) = range else {
+        return BufferDecision {
+            choice: BufferChoice::DeviceDefault,
+            reason: format!("{device} reports no buffer range, using its default buffer"),
+        };
+    };
+    let Some(trials) = history.devices.get(device) else {
+        return BufferDecision {
+            choice: BufferChoice::DeviceDefault,
+            reason: format!(
+                "{device} has no measured history, using its default buffer until it is measured"
+            ),
+        };
+    };
+    let best = trials
+        .iter()
+        .filter(|t| t.underruns == 0 && t.frames >= min && t.frames <= max)
+        .map(|t| t.frames)
+        .min();
+    match best {
+        Some(frames) => BufferDecision {
+            choice: BufferChoice::Fixed(frames),
+            reason: format!("{device}: the smallest measured size with no underruns is {frames} frames"),
+        },
+        None => BufferDecision {
+            choice: BufferChoice::DeviceDefault,
+            reason: format!(
+                "{device}: no measured size in {min} to {max} frames ran without underruns, using its default buffer"
+            ),
+        },
+    }
+}
+
+pub fn parse_history(text: &str) -> BufferHistory {
+    let mut history = BufferHistory::default();
+    for line in text.lines() {
+        let mut parts = line.rsplitn(3, '\t');
+        let (Some(under), Some(frames), Some(device)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(frames), Ok(underruns)) = (frames.parse(), under.parse()) else {
+            continue;
+        };
+        history
+            .devices
+            .entry(device.to_string())
+            .or_default()
+            .push(Trial { frames, underruns });
+    }
+    history
+}
+
+pub fn render_history(history: &BufferHistory) -> String {
+    let mut out = String::new();
+    for (device, trials) in &history.devices {
+        for t in trials {
+            out.push_str(&format!("{device}\t{}\t{}\n", t.frames, t.underruns));
+        }
+    }
+    out
+}
+
+pub fn load_history() -> BufferHistory {
+    history_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| parse_history(&t))
+        .unwrap_or_default()
+}
+
+pub fn save_history(history: &BufferHistory) -> Result<(), String> {
+    let path = history_path().ok_or("no history file is set")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, render_history(history)).map_err(|e| e.to_string())
+}
+
+#[cfg(all(feature = "device-audio", target_os = "linux"))]
+pub fn measure_device(
+    device: cpal::Device,
+    seconds_per_size: u64,
+    mut progress: impl FnMut(Trial),
+) -> Result<Vec<Trial>, String> {
+    use cpal::traits::DeviceTrait;
+    let range = device
+        .default_output_config()
+        .map_err(|e| format!("no default output config: {e}"))?
+        .buffer_size()
+        .clone();
+    let (min, max) = match range {
+        cpal::SupportedBufferSize::Range { min, max } => (min, max),
+        cpal::SupportedBufferSize::Unknown => {
+            return Err("the device reports no buffer range, nothing to measure".into())
+        }
+    };
+    let mut trials = Vec::new();
+    for frames in ladder(min, max) {
+        set_forced_choice(Some(BufferChoice::Fixed(frames)));
+        let trial = run_trial(device.clone(), frames, seconds_per_size);
+        set_forced_choice(None);
+        if let Ok(t) = trial {
+            progress(t);
+            trials.push(t);
+        }
+    }
+    Ok(trials)
+}
+
+#[cfg(all(feature = "device-audio", target_os = "linux"))]
+fn run_trial(device: cpal::Device, frames: u32, seconds: u64) -> Result<Trial, String> {
+    use crate::audio::{AudioHandle, AudioPlayer};
+    use crate::audio_ring_buffer::RingBufferConfig;
+    use std::time::{Duration, Instant};
+    let handle = AudioHandle::new();
+    take_callback_frames();
+    let (mut player, producer) = AudioPlayer::new_ring_buffer_on_device(
+        device,
+        RingBufferConfig::for_vod(48_000, 2),
+        Some(handle.clone()),
+        None,
+        2,
+    )?;
+    let rate = player.device_sample_rate();
+    let channels = player.channels();
+    handle.set_audio_format(rate, u32::from(channels));
+    handle.set_audio_base_pts(Duration::ZERO);
+    handle.start_playback_epoch();
+    let chunk = crate::audio_output::tone(0.02, 440.0, 0.05, rate, channels);
+    let per_second = (rate as usize) * usize::from(channels);
+    let mut written = 0usize;
+    while written < per_second / 4 {
+        producer.write(&chunk);
+        written += chunk.len();
+    }
+    player.play();
+    let end = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < end {
+        if producer.fill_level() < per_second / 4 {
+            producer.write(&chunk);
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    player.pause();
+    let delivered = take_callback_frames();
+    if delivered > (frames as usize).saturating_mul(2).max(frames as usize + 64) {
+        return Err(format!(
+            "asked for {frames} frames but the device delivered {delivered} per callback, the request was not honoured"
+        ));
+    }
+    Ok(Trial {
+        frames,
+        underruns: handle.underruns(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history(device: &str, trials: &[(u32, u64)]) -> BufferHistory {
+        let mut h = BufferHistory::default();
+        h.devices.insert(
+            device.into(),
+            trials
+                .iter()
+                .map(|(frames, underruns)| Trial {
+                    frames: *frames,
+                    underruns: *underruns,
+                })
+                .collect(),
+        );
+        h
+    }
+
+    #[test]
+    fn the_ladder_doubles_from_the_device_minimum_inside_its_range() {
+        assert_eq!(ladder(1, 2097152).len(), 22);
+        assert_eq!(ladder(128, 256), vec![128, 256]);
+        assert_eq!(ladder(100, 150), vec![100]);
+        assert!(ladder(512, 256).is_empty());
+    }
+
+    #[test]
+    fn the_smallest_size_without_underruns_wins() {
+        let h = history("sink", &[(64, 12), (128, 3), (256, 0), (512, 0)]);
+        let d = decide("sink", Some((1, 4096)), &h);
+        assert_eq!(d.choice, BufferChoice::Fixed(256));
+        assert!(d.reason.contains("256"));
+    }
+
+    #[test]
+    fn a_device_with_no_clean_size_or_no_history_or_no_range_uses_its_default_and_says_why() {
+        let none_clean = history("sink", &[(64, 5), (128, 2)]);
+        let d = decide("sink", Some((1, 4096)), &none_clean);
+        assert_eq!(d.choice, BufferChoice::DeviceDefault);
+        assert!(d.reason.contains("without underruns"));
+        let d = decide("other", Some((1, 4096)), &none_clean);
+        assert_eq!(d.choice, BufferChoice::DeviceDefault);
+        assert!(d.reason.contains("no measured history"));
+        let d = decide("sink", None, &none_clean);
+        assert_eq!(d.choice, BufferChoice::DeviceDefault);
+        assert!(d.reason.contains("no buffer range"));
+    }
+
+    #[test]
+    fn a_measured_size_outside_the_current_range_is_ignored() {
+        let h = history("sink", &[(64, 0)]);
+        let d = decide("sink", Some((128, 256)), &h);
+        assert_eq!(d.choice, BufferChoice::DeviceDefault);
+    }
+
+    #[test]
+    fn the_history_file_round_trips_device_names_with_spaces_and_commas() {
+        let h = history("Focusrite Scarlett 2i2, Pro", &[(128, 0), (256, 1)]);
+        assert_eq!(parse_history(&render_history(&h)), h);
+        assert_eq!(parse_history("garbage\n\t\t\nx\t1"), BufferHistory::default());
+    }
+}
