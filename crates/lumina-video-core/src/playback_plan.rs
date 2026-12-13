@@ -4,6 +4,7 @@ use crate::audio_policy::{
 use crate::colour::{
     plan as plan_colour, ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, RenderPlan,
 };
+use crate::display_probe::SurfaceHdr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaneFormat {
@@ -21,7 +22,6 @@ pub struct GpuCaps {
     pub texture_format_16bit_norm: bool,
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
-    pub free_memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,9 +34,16 @@ pub struct DecoderCaps {
     pub bit_depths: Vec<u8>,
 }
 
+impl DecoderCaps {
+    pub fn accepts_depth(&self, depth: u8) -> bool {
+        self.bit_depths.is_empty() || self.bit_depths.contains(&depth)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayModes {
     pub caps: DisplayCaps,
+    pub surface: SurfaceHdr,
     pub refresh_mhz: Vec<u32>,
     pub link_bit_depths: Vec<u8>,
 }
@@ -100,7 +107,6 @@ pub struct Refusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPlan {
     pub decoder: DecoderCaps,
-    pub scale_to: Option<(u32, u32)>,
     pub deinterlace: bool,
     pub planes: [PlaneFormat; 2],
     pub texture_bit_depth: u8,
@@ -145,6 +151,21 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
     let caps = inputs.display.caps;
     let needs_deep = matches!(caps.target, OutputEncoding::Pq | OutputEncoding::Hlg);
     let deep_link = inputs.display.link_bit_depths.iter().any(|d| *d >= 10);
+    let surface = inputs.display.surface;
+    let surface_offers = match caps.target {
+        OutputEncoding::Pq => surface.pq,
+        OutputEncoding::Hlg => surface.hlg,
+        OutputEncoding::ScrgbLinear => surface.scrgb,
+        OutputEncoding::Srgb => true,
+    };
+    if caps.kind != DisplayKind::Sdr && !surface_offers {
+        rejected.push(Rejected {
+            stage: "output",
+            option: format!("{:?} output", caps.target),
+            reason: "the window surface offers no such colour space".to_string(),
+        });
+        return DisplayCaps::sdr();
+    }
     if caps.kind != DisplayKind::Sdr && needs_deep && !(inputs.gpu.rgb10a2_surface && deep_link) {
         let reason = if !inputs.gpu.rgb10a2_surface {
             format!("{} offers no 10 bit surface", inputs.gpu.name)
@@ -203,24 +224,18 @@ fn plan_video(
         (16, path, planes)
     };
     let limit = inputs.gpu.max_texture_dimension;
-    let scale_to = if v.width > limit || v.height > limit {
-        let k = (limit as f32 / v.width.max(v.height) as f32).min(1.0);
-        rejected.push(Rejected {
+    if v.width > limit || v.height > limit {
+        return Err(Refusal {
             stage: "texture",
-            option: format!("{}x{} frames", v.width, v.height),
-            reason: format!("{} limits textures to {limit}", inputs.gpu.name),
+            reason: format!(
+                "{}x{} frames exceed the {limit} texture size of {}, no renderer path scales them down",
+                v.width, v.height, inputs.gpu.name
+            ),
         });
-        Some((
-            ((v.width as f32 * k) as u32).max(1),
-            ((v.height as f32 * k) as u32).max(1),
-        ))
-    } else {
-        None
-    };
+    }
     let refresh_mhz = pick_refresh(v.frame_rate, &inputs.display.refresh_mhz, rejected);
     Ok(VideoPlan {
         decoder,
-        scale_to,
         deinterlace: v.interlaced,
         planes,
         texture_bit_depth,
@@ -245,7 +260,7 @@ fn pick_decoder(
             Some("failed at open, removed from the plan".to_string())
         } else if !d.codec.eq_ignore_ascii_case(&v.codec) {
             Some(format!("decodes {}, source is {}", d.codec, v.codec))
-        } else if !d.bit_depths.contains(&depth) {
+        } else if !d.accepts_depth(depth) {
             Some(format!("no {depth} bit support"))
         } else if v.width > d.max_width || v.height > d.max_height {
             Some(format!(

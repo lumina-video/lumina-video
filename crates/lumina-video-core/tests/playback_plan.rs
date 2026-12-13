@@ -2,6 +2,7 @@ use lumina_video_core::audio_policy::{AudioCodec, OutputPreference, Route, SinkC
 use lumina_video_core::colour::{
     ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, Primaries, ToneMap, Transfer,
 };
+use lumina_video_core::display_probe::SurfaceHdr;
 use lumina_video_core::playback_plan::{
     plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, GpuCaps, PlaneFormat,
     PlaybackInputs, SinkRange, VideoSource,
@@ -100,7 +101,6 @@ fn gpus() -> Vec<GpuCaps> {
                     texture_format_16bit_norm: norm16,
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
-                    free_memory_bytes: None,
                 });
             }
         }
@@ -117,11 +117,21 @@ fn displays() -> Vec<DisplayModes> {
     ] {
         for refresh in [vec![], vec![60000, 50000, 120000, 24000]] {
             for deep in [vec![8], vec![8, 10, 12]] {
-                out.push(DisplayModes {
-                    caps,
-                    refresh_mhz: refresh.clone(),
-                    link_bit_depths: deep,
-                });
+                for surface in [
+                    SurfaceHdr::default(),
+                    SurfaceHdr {
+                        pq: true,
+                        hlg: true,
+                        scrgb: false,
+                    },
+                ] {
+                    out.push(DisplayModes {
+                        caps,
+                        surface,
+                        refresh_mhz: refresh.clone(),
+                        link_bit_depths: deep.clone(),
+                    });
+                }
             }
         }
     }
@@ -171,6 +181,10 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                         Err(r) => {
                             refused += 1;
                             assert!(!r.reason.is_empty());
+                            if r.stage == "texture" {
+                                assert!(v.width > gpu.max_texture_dimension);
+                                continue;
+                            }
                             assert!(
                                 !dec.2 || false,
                                 "{} refused {:?}: {}",
@@ -210,6 +224,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                             }
                             if matches!(p.render.output, OutputEncoding::Pq | OutputEncoding::Hlg) {
                                 assert!(gpu.rgb10a2_surface);
+                                assert!(display.surface.pq || display.surface.hlg);
                                 assert!(display.link_bit_depths.iter().any(|d| *d >= 10));
                                 assert_ne!(display.caps.kind, DisplayKind::Sdr);
                             }
@@ -226,10 +241,8 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                             if let Some(m) = p.refresh_mhz {
                                 assert!(display.refresh_mhz.contains(&m));
                             }
-                            let side = gpu.max_texture_dimension;
-                            let (w, h) = p.scale_to.unwrap_or((v.width, v.height));
-                            assert!(w <= side && h <= side);
                             assert_eq!(p.deinterlace, v.interlaced);
+                            assert!(v.width <= gpu.max_texture_dimension);
                         }
                     }
                     for r in &full.rejected {
@@ -239,7 +252,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
             }
         }
     }
-    assert_eq!(cells, 5 * 8 * 12 * 486);
+    assert_eq!(cells, 5 * 8 * 24 * 486);
     assert!(refused > 0);
 }
 

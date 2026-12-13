@@ -195,10 +195,17 @@ fn no_hardware_in_the_backend_plays_software_and_says_why() {
 }
 
 #[test]
-fn ten_bit_stream_plays_software_and_names_the_depth() {
+fn ten_bit_stream_takes_hardware_when_a_ten_bit_decoder_is_offered_and_software_otherwise() {
+    let offered = lumina_video_core::capabilities::hardware_decoders(&hwmedia::default_backend().capabilities())
+        .iter()
+        .any(|d| d.codec == "hevc" && d.bit_depths.contains(&10));
     let decoder = MediaVideoDecoder::open(&fixture("counter_hevc_10bit.mkv"), providers())
-        .expect("software fallback opens");
+        .expect("opens");
     let info = decoder.decode_path();
+    if offered {
+        assert!(matches!(info.path, DecodePath::Hardware { .. }), "{:?}", info.reason);
+        return;
+    }
     assert_eq!(info.path, DecodePath::Software);
     assert!(
         matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("10 bit")),

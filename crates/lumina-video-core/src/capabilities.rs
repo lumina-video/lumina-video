@@ -1,3 +1,4 @@
+#[cfg(any(feature = "hwmedia", feature = "ffmpeg"))]
 use crate::playback_plan::DecoderCaps;
 
 pub const UNBOUNDED: u32 = u32::MAX;
@@ -19,7 +20,6 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         texture_format_16bit_norm: features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         rgb10a2_surface: rgb10,
         max_texture_dimension: device.limits().max_texture_dimension_2d,
-        free_memory_bytes: None,
     }
 }
 
@@ -152,6 +152,13 @@ pub fn depth_of_format_name(name: &str) -> u8 {
     }
 }
 
+#[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+pub fn video_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
+    let mut out = hardware_decoders(caps);
+    out.extend(software_decoders());
+    out
+}
+
 #[cfg(feature = "device-audio")]
 pub fn sink_range(device: &cpal::Device) -> Option<crate::playback_plan::SinkRange> {
     use cpal::traits::DeviceTrait;
@@ -176,6 +183,97 @@ pub fn sink_range(device: &cpal::Device) -> Option<crate::playback_plan::SinkRan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "hwmedia")]
+    fn entry(
+        codec: hwmedia::Codec,
+        implementation: hwmedia::Implementation,
+        depths: &[u8],
+    ) -> hwmedia::CodecCaps {
+        let mut e = hwmedia::CodecCaps::new(
+            hwmedia::Media::Video,
+            hwmedia::Direction::Decode,
+            codec,
+            implementation,
+        );
+        e.provider = "fake".into();
+        e.bit_depths = depths.to_vec();
+        e
+    }
+
+    #[cfg(feature = "hwmedia")]
+    #[test]
+    fn only_hardware_video_decode_entries_become_hardware_decoders() {
+        let mut caps = hwmedia::Capabilities::empty("fake");
+        caps.entries
+            .push(entry(hwmedia::Codec::Hevc, hwmedia::Implementation::Hardware, &[8, 10]));
+        caps.entries
+            .push(entry(hwmedia::Codec::H264, hwmedia::Implementation::NotHardware, &[8]));
+        let found = hardware_decoders(&caps);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].codec, "hevc");
+        assert!(found[0].hardware);
+        assert_eq!(found[0].bit_depths, vec![8, 10]);
+        assert_eq!(found[0].max_width, UNBOUNDED);
+    }
+
+    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    #[test]
+    fn a_hardware_only_hevc_set_still_plays_h264_through_the_builds_software_decoder() {
+        use crate::colour::ColourInfo;
+        use crate::playback_plan::*;
+        let mut caps = hwmedia::Capabilities::empty("fake");
+        caps.entries
+            .push(entry(hwmedia::Codec::Hevc, hwmedia::Implementation::Hardware, &[8, 10]));
+        let decoders = video_decoders(&caps);
+        let inputs = PlaybackInputs {
+            video: Some(VideoSource {
+                codec: "h264".into(),
+                width: 1920,
+                height: 1080,
+                frame_rate: 25.0,
+                interlaced: false,
+                colour: ColourInfo {
+                    bit_depth: 8,
+                    ..Default::default()
+                },
+            }),
+            audio: None,
+            video_decoders: decoders,
+            audio_decoders: vec![],
+            gpu: GpuCaps {
+                name: "test".into(),
+                texture_format_16bit_norm: false,
+                rgb10a2_surface: false,
+                max_texture_dimension: 8192,
+            },
+            display: DisplayModes {
+                caps: crate::colour::DisplayCaps::sdr(),
+                surface: Default::default(),
+                refresh_mhz: vec![],
+                link_bit_depths: vec![8],
+            },
+            sink: SinkRange {
+                caps: crate::audio_policy::SinkCaps::pcm(2),
+                rates: None,
+                buffer_frames: None,
+            },
+            preference: Default::default(),
+            preferred_language: None,
+            wanted_buffer_frames: 128,
+        };
+        let chosen = plan(&inputs, &[]).video.unwrap().unwrap().decoder;
+        assert!(!chosen.hardware);
+        assert_eq!(chosen.codec, "h264");
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn the_build_lists_its_software_decoders_with_their_bit_depths() {
+        let found = software_decoders();
+        assert!(found.iter().all(|d| !d.hardware));
+        assert!(found.iter().any(|d| d.codec == "h264" && d.accepts_depth(8)));
+    }
 
     #[test]
     fn a_device_opened_by_lumina_reports_its_own_features_in_the_gpu_caps() {
