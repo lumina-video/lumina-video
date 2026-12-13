@@ -50,7 +50,11 @@ pub fn set_history_path(path: Option<PathBuf>) {
 }
 
 pub fn history_path() -> Option<PathBuf> {
-    HISTORY_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    HISTORY_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| std::env::var_os("LUMINA_AUDIO_HISTORY").map(PathBuf::from))
 }
 
 pub fn ladder(min: u32, max: u32) -> Vec<u32> {
@@ -157,13 +161,12 @@ pub fn measure_device(
     mut progress: impl FnMut(Trial),
 ) -> Result<Vec<Trial>, String> {
     use cpal::traits::DeviceTrait;
-    let range = device
+    let config = device
         .default_output_config()
-        .map_err(|e| format!("no default output config: {e}"))?
-        .buffer_size()
-        .clone();
+        .map_err(|e| format!("no default output config: {e}"))?;
+    let range = config.buffer_size();
     let (min, max) = match range {
-        cpal::SupportedBufferSize::Range { min, max } => (min, max),
+        cpal::SupportedBufferSize::Range { min, max } => (*min, *max),
         cpal::SupportedBufferSize::Unknown => {
             return Err("the device reports no buffer range, nothing to measure".into())
         }
