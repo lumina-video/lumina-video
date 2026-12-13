@@ -555,7 +555,7 @@ fn dolby_vision_configuration_is_read_from_the_container() {
     ];
     for (profile, compat, el, want_profile, want_base) in cases {
         let Some(path) = common::dolby_vision_mp4(&dir, profile, compat, el) else {
-            eprintln!("no libx265, skipping");
+            common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
             return;
         };
         let d = open(&path);
@@ -580,7 +580,7 @@ fn hdr10_plus_sei_in_the_stream_reaches_the_frame_metadata() {
     }
     let dir = common::scratch_dir("hdr10plus");
     let Some(path) = common::hdr10_plus_mkv(&dir) else {
-        eprintln!("no libx265, skipping");
+        common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
         return;
     };
     let mut d = open(&path);
