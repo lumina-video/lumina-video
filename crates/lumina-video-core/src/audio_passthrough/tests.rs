@@ -188,6 +188,42 @@ fn eac3_dependent_substream_rides_in_the_burst_of_its_independent_frame() {
 }
 
 #[test]
+fn eac3_dependent_frames_without_an_independent_one_cannot_grow_the_gather() {
+    let dep = eac3_frame(1, 0, 3, 1000, 0x20);
+    let mut packer = Iec61937Packer::new(BitstreamCodec::Eac3, 48_000).unwrap();
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        packer.push(&dep, &mut out).unwrap();
+    }
+    assert!(out.is_empty());
+    let ind = eac3_frame(0, 0, 3, 200, 0x10);
+    packer.push(&ind, &mut out).unwrap();
+    packer.finish(&mut out).unwrap();
+    assert_eq!(out, burst(21, ind.len() as u16, &ind, 6144));
+}
+
+#[test]
+fn an_eac3_group_larger_than_one_burst_is_refused_before_it_is_gathered() {
+    let ind = eac3_frame(0, 0, 0, 2000, 0x10);
+    let dep = eac3_frame(1, 0, 0, 2000, 0x20);
+    let mut packer = Iec61937Packer::new(BitstreamCodec::Eac3, 48_000).unwrap();
+    let mut out = Vec::new();
+    packer.push(&ind, &mut out).unwrap();
+    let mut refused = false;
+    for _ in 0..8 {
+        if let Err(e) = packer.push(&dep, &mut out) {
+            assert!(matches!(e, PackError::TooLarge { .. }), "{e:?}");
+            refused = true;
+        }
+    }
+    assert!(refused, "a 36 kB group was gathered");
+    let next = eac3_frame(0, 0, 3, 200, 0x30);
+    packer.push(&next, &mut out).unwrap();
+    packer.finish(&mut out).unwrap();
+    assert_eq!(out, burst(21, next.len() as u16, &next, 6144));
+}
+
+#[test]
 fn eac3_at_32k_has_no_carrier() {
     assert!(matches!(
         Iec61937Packer::new(BitstreamCodec::Eac3, 32_000),
