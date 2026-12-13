@@ -40,7 +40,8 @@ pub struct VideoFormat {
 impl VideoFormat {
     pub fn from_parameters(kind: NalCodec, profile: i32, level: i32) -> VideoFormat {
         let profile_idc = match kind {
-            NalCodec::Avc => u8::try_from(profile & 0xff).ok(),
+            NalCodec::Avc if profile >= 0 => u8::try_from(profile & 0xff).ok(),
+            NalCodec::Avc => None,
             NalCodec::Hevc => u8::try_from(profile).ok(),
         }
         .filter(|p| *p > 0);
@@ -263,6 +264,8 @@ mod tests {
         assert_eq!(ts_main.bit_depth, Some(8));
         let unknown = format_of(NalCodec::Hevc, &[], -99, -99);
         assert_eq!(unknown, VideoFormat::default());
+        let unknown_avc = VideoFormat::from_parameters(NalCodec::Avc, -99, -99);
+        assert_eq!(unknown_avc.profile_idc, None);
     }
 
     #[test]
