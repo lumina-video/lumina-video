@@ -54,6 +54,14 @@ pub fn output_devices() -> Vec<OutputDevice> {
         .collect()
 }
 
+pub fn alsa_output_id(pcm: &str) -> String {
+    let playable = match pcm.strip_prefix("hw:") {
+        Some(rest) => format!("plughw:{rest}"),
+        None => pcm.to_string(),
+    };
+    format!("alsa:{playable}")
+}
+
 pub fn choose_device_id<'a>(wanted: Option<&str>, listed: &'a [OutputDevice]) -> Option<&'a OutputDevice> {
     wanted.and_then(|w| listed.iter().find(|d| d.id == w))
 }
@@ -159,6 +167,13 @@ mod tests {
         assert_eq!(choose_device_id(Some("alsa:hw:1"), &l).map(|d| d.name.as_str()), Some("HDMI"));
         assert!(choose_device_id(Some("alsa:gone"), &l).is_none());
         assert!(choose_device_id(None, &l).is_none());
+    }
+
+    #[test]
+    fn a_raw_hw_device_is_chosen_through_plughw_so_the_stream_is_converted() {
+        assert_eq!(alsa_output_id("hw:CARD=vc4hdmi0,DEV=0"), "alsa:plughw:CARD=vc4hdmi0,DEV=0");
+        assert_eq!(alsa_output_id("plughw:CARD=x,DEV=0"), "alsa:plughw:CARD=x,DEV=0");
+        assert_eq!(alsa_output_id("default"), "alsa:default");
     }
 
     #[test]
