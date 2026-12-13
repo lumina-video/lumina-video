@@ -706,6 +706,13 @@ fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() 
         eprintln!("no lavapipe adapter with 16 bit textures, skipping");
         return;
     };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        eprintln!("no 16 bit normalised textures, skipping");
+        return;
+    }
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
         return;
