@@ -506,6 +506,8 @@ fn plan_decision_table() {
         (src(Some(DtsHd), 8, 48_000), &full, pass(DtsHd, 192_000, 8)),
         (src(Some(DtsHd), 8, 48_000), &ac3_only, pass(Dts, 48_000, 2)),
         (src(Some(DtsHd), 8, 48_000), &no_hbr, pass(Dts, 48_000, 2)),
+        (src(Some(DtsHd), 8, 96_000), &no_hbr, pass(Dts, 48_000, 2)),
+        (src(Some(DtsHd), 8, 88_200), &no_hbr, pass(Dts, 44_100, 2)),
         (
             src(Some(TrueHd), 8, 48_000),
             &full,

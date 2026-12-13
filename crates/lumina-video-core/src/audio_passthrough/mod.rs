@@ -196,8 +196,12 @@ impl Carrier {
             _ => None,
         };
         match codec {
-            BitstreamCodec::Ac3 | BitstreamCodec::Dts => Some(Self {
+            BitstreamCodec::Ac3 => Some(Self {
                 sample_rate: source_rate,
+                channels: 2,
+            }),
+            BitstreamCodec::Dts => Some(Self {
+                sample_rate: dts_core_rate(source_rate),
                 channels: 2,
             }),
             BitstreamCodec::Eac3 => match source_rate {
@@ -217,6 +221,14 @@ impl Carrier {
     pub fn bytes_per_second(self) -> u64 {
         u64::from(self.sample_rate) * u64::from(self.channels) * 2
     }
+}
+
+pub fn dts_core_rate(stream_rate: u32) -> u32 {
+    let mut rate = stream_rate;
+    while rate > 48_000 && rate.is_multiple_of(2) {
+        rate /= 2;
+    }
+    rate
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
