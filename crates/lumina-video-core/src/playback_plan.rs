@@ -1,0 +1,364 @@
+use crate::audio_policy::{
+    plan_audio, AudioCodec, Candidate, Decoders, OutputPreference, SinkCaps, TrackDesc,
+};
+use crate::colour::{
+    plan as plan_colour, ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, RenderPlan, Transfer,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlaneFormat {
+    R8,
+    Rg8,
+    R16,
+    Rg16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuCaps {
+    pub name: String,
+    pub texture_format_16bit_norm: bool,
+    pub rgb10a2_surface: bool,
+    pub max_texture_dimension: u32,
+    pub free_memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoderCaps {
+    pub name: String,
+    pub hardware: bool,
+    pub codec: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub bit_depths: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayModes {
+    pub caps: DisplayCaps,
+    pub refresh_mhz: Vec<u32>,
+    pub link_bit_depths: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinkRange {
+    pub caps: SinkCaps,
+    pub rates: Option<(u32, u32)>,
+    pub buffer_frames: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoSource {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: f32,
+    pub interlaced: bool,
+    pub colour: ColourInfo,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioSource {
+    pub tracks: Vec<TrackDesc>,
+    pub sample_rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackInputs {
+    pub video: Option<VideoSource>,
+    pub audio: Option<AudioSource>,
+    pub video_decoders: Vec<DecoderCaps>,
+    pub audio_decoders: Vec<AudioCodec>,
+    pub gpu: GpuCaps,
+    pub display: DisplayModes,
+    pub sink: SinkRange,
+    pub preference: OutputPreference,
+    pub preferred_language: Option<String>,
+    pub wanted_buffer_frames: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourPath {
+    PassThrough,
+    QuantiseTo8Bit,
+    ToneMapThenQuantiseTo8Bit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejected {
+    pub stage: &'static str,
+    pub option: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub stage: &'static str,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoPlan {
+    pub decoder: DecoderCaps,
+    pub scale_to: Option<(u32, u32)>,
+    pub deinterlace: bool,
+    pub planes: [PlaneFormat; 2],
+    pub texture_bit_depth: u8,
+    pub colour_path: ColourPath,
+    pub render: RenderPlan,
+    pub refresh_mhz: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioPlan {
+    pub choice: Candidate,
+    pub rate: u32,
+    pub channels: u32,
+    pub buffer_frames: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackPlan {
+    pub video: Option<Result<VideoPlan, Refusal>>,
+    pub audio: Option<Result<AudioPlan, Refusal>>,
+    pub rejected: Vec<Rejected>,
+}
+
+pub fn plan(inputs: &PlaybackInputs, removed: &[String]) -> PlaybackPlan {
+    let mut rejected = Vec::new();
+    let video = inputs
+        .video
+        .as_ref()
+        .map(|v| plan_video(v, inputs, removed, &mut rejected));
+    let audio = inputs
+        .audio
+        .as_ref()
+        .map(|a| plan_audio_stage(a, inputs, &mut rejected));
+    PlaybackPlan {
+        video,
+        audio,
+        rejected,
+    }
+}
+
+fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> DisplayCaps {
+    let caps = inputs.display.caps;
+    let needs_deep = matches!(caps.target, OutputEncoding::Pq | OutputEncoding::Hlg);
+    let deep_link = inputs.display.link_bit_depths.iter().any(|d| *d >= 10);
+    if caps.kind != DisplayKind::Sdr && needs_deep && !(inputs.gpu.rgb10a2_surface && deep_link) {
+        let reason = if !inputs.gpu.rgb10a2_surface {
+            format!("{} offers no 10 bit surface", inputs.gpu.name)
+        } else {
+            "the display link carries no more than 8 bits".to_string()
+        };
+        rejected.push(Rejected {
+            stage: "output",
+            option: format!("{:?} output", caps.target),
+            reason,
+        });
+        return DisplayCaps::sdr();
+    }
+    caps
+}
+
+fn plan_video(
+    v: &VideoSource,
+    inputs: &PlaybackInputs,
+    removed: &[String],
+    rejected: &mut Vec<Rejected>,
+) -> Result<VideoPlan, Refusal> {
+    let depth = v.colour.bit_depth.max(8);
+    let decoder = pick_decoder(v, depth, inputs, removed, rejected)?;
+    let display = effective_display(inputs, rejected);
+    let render = plan_colour(&v.colour, &display);
+    let sdr_target = render.output == OutputEncoding::Srgb;
+    let hdr_source = matches!(v.colour.resolved().transfer, Transfer::Pq | Transfer::Hlg);
+    let (texture_bit_depth, colour_path) = if depth <= 8 {
+        (8, ColourPath::PassThrough)
+    } else if inputs.gpu.texture_format_16bit_norm {
+        (16, ColourPath::PassThrough)
+    } else {
+        rejected.push(Rejected {
+            stage: "texture",
+            option: "16 bit planes".into(),
+            reason: format!("{} lacks 16 bit normalised textures", inputs.gpu.name),
+        });
+        if hdr_source && sdr_target {
+            (8, ColourPath::ToneMapThenQuantiseTo8Bit)
+        } else {
+            (8, ColourPath::QuantiseTo8Bit)
+        }
+    };
+    let planes = if texture_bit_depth == 16 {
+        [PlaneFormat::R16, PlaneFormat::Rg16]
+    } else {
+        [PlaneFormat::R8, PlaneFormat::Rg8]
+    };
+    let limit = inputs.gpu.max_texture_dimension;
+    let scale_to = if v.width > limit || v.height > limit {
+        let k = (limit as f32 / v.width.max(v.height) as f32).min(1.0);
+        rejected.push(Rejected {
+            stage: "texture",
+            option: format!("{}x{} frames", v.width, v.height),
+            reason: format!("{} limits textures to {limit}", inputs.gpu.name),
+        });
+        Some((
+            ((v.width as f32 * k) as u32).max(1),
+            ((v.height as f32 * k) as u32).max(1),
+        ))
+    } else {
+        None
+    };
+    let refresh_mhz = pick_refresh(v.frame_rate, &inputs.display.refresh_mhz, rejected);
+    Ok(VideoPlan {
+        decoder,
+        scale_to,
+        deinterlace: v.interlaced,
+        planes,
+        texture_bit_depth,
+        colour_path,
+        render,
+        refresh_mhz,
+    })
+}
+
+fn pick_decoder(
+    v: &VideoSource,
+    depth: u8,
+    inputs: &PlaybackInputs,
+    removed: &[String],
+    rejected: &mut Vec<Rejected>,
+) -> Result<DecoderCaps, Refusal> {
+    let mut ranked: Vec<&DecoderCaps> = inputs.video_decoders.iter().collect();
+    ranked.sort_by_key(|d| !d.hardware);
+    let mut chosen: Option<DecoderCaps> = None;
+    for d in ranked {
+        let reason = if removed.contains(&d.name) {
+            Some("failed at open, removed from the plan".to_string())
+        } else if !d.codec.eq_ignore_ascii_case(&v.codec) {
+            Some(format!("decodes {}, source is {}", d.codec, v.codec))
+        } else if !d.bit_depths.contains(&depth) {
+            Some(format!("no {depth} bit support"))
+        } else if v.width > d.max_width || v.height > d.max_height {
+            Some(format!(
+                "{}x{} exceeds {}x{}",
+                v.width, v.height, d.max_width, d.max_height
+            ))
+        } else if chosen.is_some() {
+            Some("a better ranked decoder was chosen".to_string())
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => rejected.push(Rejected {
+                stage: "decoder",
+                option: d.name.clone(),
+                reason,
+            }),
+            None => chosen = Some(d.clone()),
+        }
+    }
+    chosen.ok_or_else(|| Refusal {
+        stage: "decoder",
+        reason: format!(
+            "no decoder offers {} at {depth} bit {}x{}",
+            v.codec, v.width, v.height
+        ),
+    })
+}
+
+fn pick_refresh(fps: f32, modes: &[u32], rejected: &mut Vec<Rejected>) -> Option<u32> {
+    if fps <= 0.0 || modes.is_empty() {
+        return None;
+    }
+    let fps_mhz = fps * 1000.0;
+    let mut best: Option<(u32, u32)> = None;
+    for &m in modes {
+        let ratio = m as f32 / fps_mhz;
+        let n = ratio.round();
+        if n >= 1.0 && (ratio - n).abs() / n < 0.005 {
+            let n = n as u32;
+            if best.is_none_or(|(bn, _)| n < bn) {
+                best = Some((n, m));
+            }
+        } else {
+            rejected.push(Rejected {
+                stage: "refresh",
+                option: format!("{m} mHz"),
+                reason: format!("not a whole multiple of {fps} fps"),
+            });
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+fn plan_audio_stage(
+    a: &AudioSource,
+    inputs: &PlaybackInputs,
+    rejected: &mut Vec<Rejected>,
+) -> Result<AudioPlan, Refusal> {
+    let native = |t: &TrackDesc| inputs.audio_decoders.contains(&t.codec);
+    let other = |_: &TrackDesc| false;
+    let decoders = Decoders {
+        native: &native,
+        other: &other,
+    };
+    let candidates = plan_audio(
+        &a.tracks,
+        &inputs.sink.caps,
+        &decoders,
+        inputs.preference,
+        inputs.preferred_language.as_deref(),
+    );
+    let Some(choice) = candidates.first().cloned() else {
+        return Err(Refusal {
+            stage: "audio route",
+            reason: "no track can be passed through or decoded".into(),
+        });
+    };
+    for c in candidates.iter().skip(1) {
+        rejected.push(Rejected {
+            stage: "audio route",
+            option: format!("track {} {:?} {:?}", c.track, c.codec, c.route),
+            reason: "ranked below the chosen route".into(),
+        });
+    }
+    let rate = match inputs.sink.rates {
+        Some((lo, hi)) => {
+            let r = a.sample_rate.clamp(lo, hi.max(lo));
+            if r != a.sample_rate {
+                rejected.push(Rejected {
+                    stage: "audio rate",
+                    option: format!("{} Hz", a.sample_rate),
+                    reason: format!("sink accepts {lo} to {hi} Hz, resampling to {r}"),
+                });
+            }
+            r
+        }
+        None => a.sample_rate,
+    };
+    let channels = inputs.sink.caps.output_channels(choice.channels);
+    if channels != choice.channels {
+        rejected.push(Rejected {
+            stage: "audio channels",
+            option: format!("{} channels", choice.channels),
+            reason: format!("sink takes {channels}, downmixing"),
+        });
+    }
+    let buffer_frames = inputs.sink.buffer_frames.map(|(lo, hi)| {
+        let b = inputs.wanted_buffer_frames.clamp(lo, hi.max(lo));
+        if b != inputs.wanted_buffer_frames {
+            rejected.push(Rejected {
+                stage: "audio buffer",
+                option: format!("{} frames", inputs.wanted_buffer_frames),
+                reason: format!("outside the sink range {lo} to {hi}, using {b}"),
+            });
+        }
+        b
+    });
+    Ok(AudioPlan {
+        choice,
+        rate,
+        channels,
+        buffer_frames,
+    })
+}

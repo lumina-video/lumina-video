@@ -44,6 +44,7 @@ pub mod media_decoder;
 pub mod media_info;
 pub mod packet_audio;
 pub mod packet_player;
+pub mod playback_plan;
 pub mod presented_pacing;
 pub mod read_ahead;
 pub mod ring_feed;
