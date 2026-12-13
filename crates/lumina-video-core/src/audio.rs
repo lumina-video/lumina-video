@@ -714,33 +714,54 @@ mod cpal_impl {
             // Build stream config: use device channels (clamped to 1-2).
             // Sample rate is either the caller's override (MoQ content rate) or device native.
             // cpal/OS audio handles resampling if stream rate != device native rate.
-            #[cfg(target_os = "linux")]
-            let stream_config = cpal::StreamConfig {
+            let mut stream_config = cpal::StreamConfig {
                 channels: device_channels,
                 sample_rate: stream_sample_rate,
-                buffer_size: cpal::BufferSize::Fixed(1024),
+                buffer_size: choose_buffer_size(
+                    supported_config.buffer_size(),
+                    wanted_buffer_frames(stream_sample_rate),
+                ),
             };
-            #[cfg(not(target_os = "linux"))]
-            let stream_config = cpal::StreamConfig {
-                channels: device_channels,
-                sample_rate: stream_sample_rate,
-                buffer_size: cpal::BufferSize::Default,
-            };
+            tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
 
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
 
-            let (producer, consumer) = audio_ring_buffer(ring_config);
+            let (mut producer, consumer) = audio_ring_buffer(ring_config.clone());
 
             let playing = Arc::new(AtomicBool::new(false));
-            let stream = build_cpal_stream(
+            let stream = match build_cpal_stream(
                 &device,
                 &stream_config,
                 sample_format,
                 consumer,
                 handle.clone(),
                 playing.clone(),
-            )?;
+            ) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if !is_buffer_size_error(&error)
+                        || stream_config.buffer_size == cpal::BufferSize::Default
+                    {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        "Audio buffer {:?} refused ({error}), retrying with the device default",
+                        stream_config.buffer_size
+                    );
+                    stream_config.buffer_size = cpal::BufferSize::Default;
+                    let (retry_producer, retry_consumer) = audio_ring_buffer(ring_config);
+                    producer = retry_producer;
+                    build_cpal_stream(
+                        &device,
+                        &stream_config,
+                        sample_format,
+                        retry_consumer,
+                        handle.clone(),
+                        playing.clone(),
+                    )?
+                }
+            };
 
             if stream_sample_rate != device_sample_rate {
                 tracing::info!(
@@ -896,6 +917,26 @@ mod cpal_impl {
         Ok(stream)
     }
 
+    pub(crate) fn wanted_buffer_frames(sample_rate: u32) -> u32 {
+        (sample_rate / 50).max(1)
+    }
+
+    pub(crate) fn choose_buffer_size(
+        supported: &cpal::SupportedBufferSize,
+        wanted: u32,
+    ) -> cpal::BufferSize {
+        match supported {
+            cpal::SupportedBufferSize::Range { min, max } => {
+                cpal::BufferSize::Fixed(wanted.clamp(*min, (*max).max(*min)))
+            }
+            cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Default,
+        }
+    }
+
+    fn is_buffer_size_error(error: &str) -> bool {
+        error.to_ascii_lowercase().contains("buffer size")
+    }
+
     fn device_delay_samples(delay: Duration, samples_per_sec: u64) -> u64 {
         (delay.as_micros() as u64).saturating_mul(samples_per_sec) / 1_000_000
     }
@@ -921,6 +962,39 @@ mod cpal_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn range(min: u32, max: u32) -> cpal::SupportedBufferSize {
+            cpal::SupportedBufferSize::Range { min, max }
+        }
+
+        #[test]
+        fn buffer_size_is_chosen_from_what_the_device_offers() {
+            use cpal::BufferSize::{Default, Fixed};
+            let cases = [
+                (range(128, 256), 1024, Fixed(256)),
+                (range(128, 256), 64, Fixed(128)),
+                (range(128, 256), 200, Fixed(200)),
+                (range(1, 8192), 960, Fixed(960)),
+                (cpal::SupportedBufferSize::Unknown, 1024, Default),
+            ];
+            for (supported, wanted, expected) in cases {
+                assert_eq!(choose_buffer_size(&supported, wanted), expected);
+            }
+        }
+
+        #[test]
+        fn wanted_frames_are_twenty_milliseconds() {
+            assert_eq!(wanted_buffer_frames(48_000), 960);
+            assert_eq!(wanted_buffer_frames(44_100), 882);
+        }
+
+        #[test]
+        fn the_cpal_buffer_error_is_recognised_for_the_retry() {
+            assert!(is_buffer_size_error(
+                "Failed to build cpal stream: Buffer size 1024 is not in the supported range 128..=256"
+            ));
+            assert!(!is_buffer_size_error("Failed to build cpal stream: device busy"));
+        }
 
         #[test]
         fn the_device_delay_counts_interleaved_samples_still_queued_in_the_server() {
