@@ -523,6 +523,35 @@ fn pq_tone_map_render_matches_the_cpu_reference_within_the_aa_tolerance() {
     }
 }
 
+#[test]
+fn pq_tone_map_on_a_device_without_16_bit_textures_matches_the_cpu_reference() {
+    let Some((device, queue)) = device_without_sixteen_bit_textures() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    assert!(renderer.ten_bit_in_half_float_planes());
+    let (frame, samples) = pq_bars_and_ramp_frame();
+    let tone = pq_to_sdr_params();
+    let got = render_pq_to_sdr(&device, &queue, &renderer, &frame, tone);
+    let mut mid_grey_checked = false;
+    for (at, yuv) in samples {
+        let want = expected_from_yuv10(yuv, &tone).map(|v| (v.clamp(0.0, 1.0) * 255.0).round());
+        let px = pixel_at(&got, at[0], at[1]);
+        for i in 0..3 {
+            let d = (px[i] as i32 - want[i] as i32).abs();
+            assert!(
+                d <= GOLDEN_TOLERANCE,
+                "at {at:?} yuv {yuv:?} channel {i}: gpu {} cpu {}",
+                px[i],
+                want[i]
+            );
+        }
+        mid_grey_checked |= want[0] > 40.0 && want[0] < 215.0 && want[0] == want[1] && want[1] == want[2];
+    }
+    assert!(mid_grey_checked, "no mid grey patch in the sample set");
+}
+
 fn write_png(path: &std::path::Path, rgba: &[u8]) {
     let ppm: Vec<u8> = rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
     let mut out = format!("P6\n{SIZE} {SIZE}\n255\n").into_bytes();

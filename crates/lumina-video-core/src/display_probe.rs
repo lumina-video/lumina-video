@@ -184,7 +184,6 @@ pub fn read_connector_edid(connector: &str) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(target_os = "linux")]
 pub fn read_window_display(
     drm_dir: &std::path::Path,
     monitor: Option<&str>,
