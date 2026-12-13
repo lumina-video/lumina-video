@@ -38,6 +38,21 @@ impl DecoderCaps {
     pub fn accepts_depth(&self, depth: u8) -> bool {
         self.bit_depths.is_empty() || self.bit_depths.contains(&depth)
     }
+
+    pub fn refusal_for(&self, codec: &str, depth: u8, width: u32, height: u32) -> Option<String> {
+        if !self.codec.eq_ignore_ascii_case(codec) {
+            Some(format!("decodes {}, source is {codec}", self.codec))
+        } else if !self.accepts_depth(depth) {
+            Some(format!("no {depth} bit support"))
+        } else if width > self.max_width || height > self.max_height {
+            Some(format!(
+                "{width}x{height} exceeds {}x{}",
+                self.max_width, self.max_height
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -258,15 +273,8 @@ fn pick_decoder(
     for d in ranked {
         let reason = if removed.contains(&d.name) {
             Some("failed at open, removed from the plan".to_string())
-        } else if !d.codec.eq_ignore_ascii_case(&v.codec) {
-            Some(format!("decodes {}, source is {}", d.codec, v.codec))
-        } else if !d.accepts_depth(depth) {
-            Some(format!("no {depth} bit support"))
-        } else if v.width > d.max_width || v.height > d.max_height {
-            Some(format!(
-                "{}x{} exceeds {}x{}",
-                v.width, v.height, d.max_width, d.max_height
-            ))
+        } else if let Some(why) = d.refusal_for(&v.codec, depth, v.width, v.height) {
+            Some(why)
         } else if chosen.is_some() {
             Some("a better ranked decoder was chosen".to_string())
         } else {

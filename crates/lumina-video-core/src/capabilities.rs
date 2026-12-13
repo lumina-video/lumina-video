@@ -34,13 +34,20 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Default)]
+pub struct GpuSelection {
+    pub pci_bus: Option<String>,
+    pub masked: wgpu::Features,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn open_gpu(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
-    pci_bus: Option<&str>,
-    masked: wgpu::Features,
+    selection: &GpuSelection,
 ) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
-    let adapter = match pci_bus.filter(|b| !b.is_empty()) {
+    let masked = selection.masked;
+    let adapter = match selection.pci_bus.as_deref().filter(|b| !b.is_empty()) {
         Some(bus) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
             .into_iter()
             .find(|a| a.get_info().device_pci_bus_id.eq_ignore_ascii_case(bus))
@@ -278,7 +285,7 @@ mod tests {
     #[test]
     fn a_device_opened_by_lumina_reports_its_own_features_in_the_gpu_caps() {
         let instance = wgpu::Instance::default();
-        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, None, wgpu::Features::empty()) else {
+        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, &GpuSelection::default()) else {
             return;
         };
         let caps = gpu_caps(&adapter, &device);
@@ -299,8 +306,10 @@ mod tests {
         let Ok((adapter, device, _queue)) = open_gpu(
             &instance,
             None,
-            None,
-            wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            &GpuSelection {
+                pci_bus: None,
+                masked: wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            },
         ) else {
             return;
         };
