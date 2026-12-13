@@ -79,6 +79,7 @@ struct RingBufferShared {
     alive: AtomicBool,
     /// Flush generation counter — incremented by producer on seek/flush.
     flush_generation: AtomicU64,
+    applied_generation: AtomicU64,
     flush_pos: AtomicUsize,
     rate_changes: [AtomicU64; RATE_QUEUE_LEN],
     rate_head: AtomicUsize,
@@ -170,6 +171,7 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
         underrun_count: AtomicU64::new(0),
         alive: AtomicBool::new(true),
         flush_generation: AtomicU64::new(0),
+        applied_generation: AtomicU64::new(0),
         flush_pos: AtomicUsize::new(0),
         rate_changes: std::array::from_fn(|_| AtomicU64::new(0)),
         rate_head: AtomicUsize::new(0),
@@ -204,6 +206,11 @@ impl RingBufferProducer {
 
     pub fn release_prefill(&self) {
         self.shared.prefilled.store(true, Ordering::Release);
+    }
+
+    pub fn flush_applied(&self) -> bool {
+        let s = &self.shared;
+        s.applied_generation.load(Ordering::Acquire) == s.flush_generation.load(Ordering::Acquire)
     }
 
     pub fn queue_rate(&self, speed: f32) -> bool {
@@ -317,6 +324,12 @@ impl Drop for RingBufferProducer {
 impl RingBufferConsumer {
     pub fn set_frame_channels(&mut self, channels: usize) {
         self.frame_channels = channels.max(1);
+    }
+
+    pub fn acknowledge_flush(&self) {
+        self.shared
+            .applied_generation
+            .store(self.consumer_generation, Ordering::Release);
     }
 
     /// Reads a single sample from the ring buffer.

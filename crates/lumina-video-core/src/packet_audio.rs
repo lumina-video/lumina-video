@@ -149,6 +149,10 @@ impl PacketAudio {
         self.feed.handle().position()
     }
 
+    pub fn clock_ready(&self) -> bool {
+        self.feed.producer().flush_applied()
+    }
+
     pub fn metrics(&self) -> crate::audio_ring_buffer::RingBufferMetrics {
         self.feed.metrics()
     }

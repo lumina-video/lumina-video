@@ -165,6 +165,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         if audio.is_drained() {
             return Some(DRAINED_US);
         }
+        if !audio.clock_ready() {
+            return None;
+        }
         let h = audio.handle();
         h.audio_base_pts()?;
         h.playback_epoch()?;
@@ -734,6 +737,58 @@ mod tests {
                 .any(|e| matches!(e, PacketEvent::Note(n) if n.contains("start at 30 s refused"))),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn the_audio_clock_is_withheld_until_the_output_has_applied_a_seek() {
+        let (producer, consumer) =
+            crate::audio_ring_buffer::audio_ring_buffer(PacketAudio::ring_config());
+        struct Null;
+        impl crate::packet_audio::Transport for Null {
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+        }
+        struct Blocks(Arc<Mutex<VecDeque<i64>>>);
+        impl AudioDecode for Blocks {
+            fn send(&mut self, _p: &Packet) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                Ok(match self.0.lock().unwrap().pop_front() {
+                    Some(secs) => Receive::Item(AudioSamples {
+                        data: vec![0.1; 12_000 * 2],
+                        sample_rate: 48_000,
+                        channels: 2,
+                        pts: Duration::from_secs(secs as u64),
+                    }),
+                    None => Receive::NeedInput,
+                })
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_output_channels(&mut self, _c: u16) {}
+        }
+        let blocks = Arc::new(Mutex::new(VecDeque::from([0])));
+        let handle = AudioHandle::new();
+        let audio = PacketAudio::new(
+            Box::new(Blocks(blocks.clone())),
+            producer,
+            handle.clone(),
+            Box::new(Null),
+        );
+        let mut pump = crate::audio_pump::OutputPump::new(consumer, handle.clone(), 2);
+        let (d, _) = source(0);
+        let mut p: PacketPlayer<FakeSink> = PacketPlayer::new(d, 0, None, Some((1, audio)));
+        p.route(packet(1, 0, true)).unwrap();
+        pump.fill_with(&mut vec![0.0f32; 6_000 * 2], true, |s| s);
+        assert_eq!(p.audio_clock_us(), Some(125_000));
+        p.seek(100.0).unwrap();
+        blocks.lock().unwrap().push_back(100);
+        assert!(p.route(packet(1, 100_000_000, true)).unwrap().is_none());
+        assert_eq!(p.audio_clock_us(), None);
+        pump.fill_with(&mut [0.0f32; 2], true, |s| s);
+        assert_eq!(p.audio_clock_us(), Some(100_000_000));
     }
 
     #[test]

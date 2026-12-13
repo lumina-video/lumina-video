@@ -170,6 +170,7 @@ impl OutputPump {
                 self.consumed = 0;
                 self.reported = 0;
                 self.handle.reset_samples_played();
+                self.consumer.acknowledge_flush();
                 None
             }
             ReadSample::Empty => None,
