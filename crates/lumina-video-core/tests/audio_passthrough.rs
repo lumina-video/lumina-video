@@ -568,7 +568,8 @@ fn surround_51_decodes_to_six_channels_in_order() {
         let want = 0.05 * (k + 1) as f32;
         assert!((level - want).abs() < 0.005, "channel {k}: {levels:?}");
     }
-    assert!((data.len() / 6) as i64 - 48_000 < 1_200);
+    let frames = (data.len() / 6) as i64;
+    assert!((frames - 48_000).abs() < 1_200, "{frames} frames");
 }
 
 #[test]
