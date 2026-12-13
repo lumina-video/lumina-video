@@ -704,7 +704,7 @@ fn frame_side_data(frame: &ffmpeg::frame::Video) -> crate::colour::FrameColour {
                 ffi::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA => {
                     out.mastering = crate::colour_parse::parse_ffmpeg_mastering(bytes)
                         .ok()
-                        .filter(|m| m.max_nits > 0.0);
+                        .filter(crate::colour::MasteringDisplay::is_present);
                 }
                 ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL => {
                     out.content_light = crate::colour_parse::parse_ffmpeg_content_light(bytes).ok();
