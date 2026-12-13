@@ -13,6 +13,7 @@ pub(crate) struct OutputPump {
     device_delay_samples: u64,
     output_channels: usize,
     empty_callback_count: u32,
+    underruns: u64,
 }
 
 impl OutputPump {
@@ -30,6 +31,7 @@ impl OutputPump {
             device_delay_samples: 0,
             output_channels: output_channels.max(1),
             empty_callback_count: 0,
+            underruns: 0,
         }
     }
 
@@ -149,6 +151,10 @@ impl OutputPump {
 
     fn track_stall(&mut self, any_valid_in_callback: bool) {
         if !any_valid_in_callback {
+            if self.consumer.metrics().total_read > 0 {
+                self.underruns += 1;
+                self.handle.set_underruns(self.underruns);
+            }
             self.empty_callback_count = self.empty_callback_count.saturating_add(1);
             if self.empty_callback_count >= STALL_CALLBACK_THRESHOLD {
                 self.handle.set_audio_stalled(true);

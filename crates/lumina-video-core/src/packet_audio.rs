@@ -180,7 +180,7 @@ impl PacketAudio {
     target_os = "windows",
     target_os = "android"
 ))]
-struct NullOutput {
+pub(crate) struct NullOutput {
     playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -194,7 +194,7 @@ struct NullOutput {
 impl NullOutput {
     const TICK: Duration = Duration::from_millis(5);
 
-    fn spawn(
+    pub(crate) fn spawn(
         consumer: crate::audio_ring_buffer::RingBufferConsumer,
         handle: AudioHandle,
         speed: f32,

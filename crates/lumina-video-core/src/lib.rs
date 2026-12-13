@@ -28,6 +28,13 @@ pub mod audio_policy;
     target_os = "windows",
     all(target_os = "linux", feature = "device-audio")
 ))]
+pub mod audio_output;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+))]
 pub(crate) mod audio_pump;
 pub mod colour;
 pub mod colour_parse;

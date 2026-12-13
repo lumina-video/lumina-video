@@ -97,6 +97,37 @@ struct AudioHandleInner {
     speed_bits: AtomicU32,
     media_elapsed_q16: AtomicU64,
     output_delay_us: AtomicU64,
+    user_delay_us: AtomicI64,
+    underruns: AtomicU64,
+    meter_frames: AtomicU64,
+    meter_rms_milli: AtomicU32,
+    meter_peak_milli: AtomicU32,
+    output_name: std::sync::Mutex<Option<String>>,
+    status: std::sync::Mutex<AudioStatus>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioStatus {
+    pub error: Option<String>,
+    pub ended: bool,
+    pub codec: Option<String>,
+    pub source_rate: u32,
+    pub source_channels: u32,
+    pub bitrate: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioMeterReading {
+    pub frames: u64,
+    pub rms: f32,
+    pub peak: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioOutputReport {
+    pub device: String,
+    pub underruns: u64,
+    pub queued_ms: u32,
 }
 
 impl AudioHandle {
@@ -120,6 +151,13 @@ impl AudioHandle {
                 speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 media_elapsed_q16: AtomicU64::new(0),
                 output_delay_us: AtomicU64::new(0),
+                user_delay_us: AtomicI64::new(0),
+                underruns: AtomicU64::new(0),
+                meter_frames: AtomicU64::new(0),
+                meter_rms_milli: AtomicU32::new(0),
+                meter_peak_milli: AtomicU32::new(0),
+                output_name: std::sync::Mutex::new(None),
+                status: std::sync::Mutex::new(AudioStatus::default()),
             }),
         }
     }
@@ -192,7 +230,87 @@ impl AudioHandle {
         }
 
         let base = Duration::from_micros(base_plus1 - 1);
-        base + self.media_elapsed()
+        let position = base + self.media_elapsed();
+        let user = self.inner.user_delay_us.load(Ordering::Relaxed);
+        if user >= 0 {
+            position + Duration::from_micros(user as u64)
+        } else {
+            position.saturating_sub(Duration::from_micros(user.unsigned_abs()))
+        }
+    }
+
+    pub fn user_delay_ms(&self) -> i32 {
+        (self.inner.user_delay_us.load(Ordering::Relaxed) / 1000) as i32
+    }
+
+    pub fn set_user_delay_ms(&self, ms: i32) {
+        self.inner
+            .user_delay_us
+            .store(i64::from(ms) * 1000, Ordering::Relaxed);
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.inner.underruns.load(Ordering::Relaxed)
+    }
+
+    pub fn set_underruns(&self, count: u64) {
+        self.inner.underruns.store(count, Ordering::Relaxed);
+    }
+
+    pub fn set_output_name(&self, name: Option<String>) {
+        *self.inner.output_name.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    }
+
+    pub fn output_report(&self) -> Option<AudioOutputReport> {
+        let device = self
+            .inner
+            .output_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some(AudioOutputReport {
+            device,
+            underruns: self.underruns(),
+            queued_ms: self.output_delay().as_millis() as u32,
+        })
+    }
+
+    pub fn status(&self) -> AudioStatus {
+        self.inner.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn update_status(&self, f: impl FnOnce(&mut AudioStatus)) {
+        f(&mut self.inner.status.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn feed_meter(&self, samples: &[f32], channels: u16) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut peak = 0f32;
+        let mut sum = 0f64;
+        for s in samples {
+            peak = peak.max(s.abs());
+            sum += f64::from(*s) * f64::from(*s);
+        }
+        let rms = (sum / samples.len() as f64).sqrt();
+        self.inner
+            .meter_frames
+            .fetch_add((samples.len() / usize::from(channels.max(1))) as u64, Ordering::Relaxed);
+        self.inner
+            .meter_rms_milli
+            .store((rms * 1000.0) as u32, Ordering::Relaxed);
+        self.inner
+            .meter_peak_milli
+            .fetch_max((peak.min(1.0) * 1000.0) as u32, Ordering::Relaxed);
+    }
+
+    pub fn meter(&self) -> AudioMeterReading {
+        AudioMeterReading {
+            frames: self.inner.meter_frames.load(Ordering::Relaxed),
+            rms: self.inner.meter_rms_milli.load(Ordering::Relaxed) as f32 / 1000.0,
+            peak: self.inner.meter_peak_milli.load(Ordering::Relaxed) as f32 / 1000.0,
+        }
     }
 
     fn media_elapsed(&self) -> Duration {
@@ -594,7 +712,7 @@ mod cpal_impl {
     use crate::audio_ring_buffer::{
         audio_ring_buffer, RingBufferConfig, RingBufferConsumer, RingBufferProducer,
     };
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24};
 
     /// cpal-based audio player backed by a ring buffer.
@@ -637,9 +755,7 @@ mod cpal_impl {
 
         pub fn device_max_channels() -> Result<u16, String> {
             let host = cpal::default_host();
-            let device = host
-                .default_output_device()
-                .ok_or_else(|| "No audio output device available".to_string())?;
+            let device = crate::audio_output::open_output_device(&host)?;
             let default = device
                 .default_output_config()
                 .map_err(|e| format!("Failed to get default output config: {e}"))?;
@@ -663,10 +779,23 @@ mod cpal_impl {
             wanted_channels: u16,
         ) -> Result<(Self, RingBufferProducer), String> {
             let host = cpal::default_host();
-            let device = host
-                .default_output_device()
-                .ok_or_else(|| "No audio output device available".to_string())?;
+            let device = crate::audio_output::open_output_device(&host)?;
+            Self::new_ring_buffer_on_device(
+                device,
+                ring_config,
+                external_handle,
+                output_sample_rate,
+                wanted_channels,
+            )
+        }
 
+        pub fn new_ring_buffer_on_device(
+            device: cpal::Device,
+            ring_config: RingBufferConfig,
+            external_handle: Option<AudioHandle>,
+            output_sample_rate: Option<u32>,
+            wanted_channels: u16,
+        ) -> Result<(Self, RingBufferProducer), String> {
             let supported_config = device
                 .default_output_config()
                 .map_err(|e| format!("Failed to get default output config: {e}"))?;
@@ -723,6 +852,7 @@ mod cpal_impl {
 
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
+            handle.set_output_name(Some(crate::audio_output::device_name_of(&device)));
 
             let (mut producer, consumer) = audio_ring_buffer(ring_config.clone());
 
@@ -790,9 +920,7 @@ mod cpal_impl {
         /// Queries the default output device sample rate without creating a stream.
         pub fn query_device_sample_rate() -> Result<u32, String> {
             let host = cpal::default_host();
-            let device = host
-                .default_output_device()
-                .ok_or_else(|| "No audio output device available".to_string())?;
+            let device = crate::audio_output::open_output_device(&host)?;
             let config = device
                 .default_output_config()
                 .map_err(|e| format!("Failed to get default output config: {e}"))?;
@@ -1127,6 +1255,41 @@ pub fn fill_interleaved<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_user_delay_moves_the_clock_later_or_earlier() {
+        let h = AudioHandle::new();
+        h.set_audio_format(48_000, 2);
+        h.set_audio_base_pts(Duration::from_secs(10));
+        h.enable_playback_epoch();
+        h.set_user_delay_ms(200);
+        assert_eq!(h.position(), Duration::from_millis(10_200));
+        h.set_user_delay_ms(-300);
+        assert_eq!(h.position(), Duration::from_millis(9_700));
+        h.set_user_delay_ms(0);
+        assert_eq!(h.position(), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_meter_counts_frames_and_keeps_the_peak() {
+        let h = AudioHandle::new();
+        h.feed_meter(&[0.5, -0.5, 0.25, 0.25], 2);
+        let r = h.meter();
+        assert_eq!(r.frames, 2);
+        assert_eq!(r.peak, 0.5);
+        assert!(r.rms > 0.3 && r.rms < 0.45, "{}", r.rms);
+    }
+
+    #[test]
+    fn the_output_report_names_the_device_and_counts_underruns() {
+        let h = AudioHandle::new();
+        assert_eq!(h.output_report(), None);
+        h.set_output_name(Some("HDMI".into()));
+        h.set_underruns(3);
+        h.set_output_delay(Duration::from_millis(40));
+        let r = h.output_report().unwrap();
+        assert_eq!((r.device.as_str(), r.underruns, r.queued_ms), ("HDMI", 3, 40));
+    }
 
     #[test]
     fn speed_scales_the_audio_clock() {
