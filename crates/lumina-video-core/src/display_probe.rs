@@ -10,6 +10,10 @@ pub struct EdidHdr {
     pub eotf_sdr: bool,
     pub eotf_pq: bool,
     pub eotf_hlg: bool,
+    pub eotf_hdr_gamma: bool,
+    pub type1_metadata: bool,
+    pub ycbcr422: bool,
+    pub ycbcr420: bool,
     pub bt2020_rgb: bool,
     pub max_nits: Option<f32>,
     pub max_frame_average_nits: Option<f32>,
@@ -28,19 +32,25 @@ pub fn parse_edid_hdr(edid: &[u8]) -> Option<EdidHdr> {
             continue;
         }
         let end = (*block.get(2)? as usize).min(block.len());
+        out.ycbcr422 |= block.get(3).is_some_and(|b| b & 0x10 != 0);
         let mut i = 4;
         while i < end {
             let header = *block.get(i)?;
             let len = (header & 0x1f) as usize;
             let payload = block.get(i + 1..(i + 1 + len).min(end))?;
             if header >> 5 == EXTENDED_TAG {
+                if matches!(payload.first(), Some(0x0e | 0x0f)) {
+                    out.ycbcr420 = true;
+                }
                 match (payload.first(), payload.get(1..)) {
                     (Some(&HDR_STATIC_METADATA), Some(body)) => {
                         found = true;
                         let eotf = body.first().copied().unwrap_or(0);
                         out.eotf_sdr = eotf & 0x01 != 0;
+                        out.eotf_hdr_gamma = eotf & 0x02 != 0;
                         out.eotf_pq = eotf & 0x04 != 0;
                         out.eotf_hlg = eotf & 0x08 != 0;
+                        out.type1_metadata = body.get(1).is_some_and(|b| b & 1 != 0);
                         out.max_nits = body.get(2).filter(|v| **v != 0).map(|v| luminance_code(*v));
                         out.max_frame_average_nits =
                             body.get(3).filter(|v| **v != 0).map(|v| luminance_code(*v));
@@ -52,7 +62,7 @@ pub fn parse_edid_hdr(edid: &[u8]) -> Option<EdidHdr> {
                         };
                     }
                     (Some(&COLORIMETRY), Some(body)) => {
-                        out.bt2020_rgb = body.first().is_some_and(|b| b & 0x80 != 0);
+                        out.bt2020_rgb |= body.first().is_some_and(|b| b & 0x80 != 0);
                     }
                     _ => {}
                 }
@@ -172,6 +182,35 @@ pub fn read_connector_edid(connector: &str) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_window_display(
+    drm_dir: &std::path::Path,
+    monitor: Option<&str>,
+) -> Option<(String, Option<EdidHdr>)> {
+    let mut edids: Vec<(String, Vec<u8>)> = std::fs::read_dir(drm_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let bytes = std::fs::read(e.path().join("edid")).ok()?;
+            (status.trim() == "connected" && !bytes.is_empty())
+                .then(|| (e.file_name().to_string_lossy().into_owned(), bytes))
+        })
+        .collect();
+    edids.sort();
+    let output_name = |c: &str| match c.split_once('-') {
+        Some((card, rest)) if card.starts_with("card") => rest.to_string(),
+        _ => c.to_string(),
+    };
+    let pick = monitor.and_then(|m| edids.iter().find(|(c, _)| output_name(c) == m));
+    let (connector, edid) = match (pick, edids.as_slice()) {
+        (Some(p), _) => p,
+        (None, [only]) => only,
+        _ => return None,
+    };
+    Some((connector.clone(), parse_edid_hdr(edid)))
 }
 
 #[cfg(target_os = "linux")]
@@ -356,5 +395,71 @@ mod tests {
             output_hdr_metadata(&hdr10_source(1000.0), &DisplayCaps::sdr()),
             None
         );
+    }
+
+    fn parse_hex(text: &str) -> Vec<u8> {
+        text.split_whitespace()
+            .filter_map(|t| u8::from_str_radix(t, 16).ok())
+            .collect()
+    }
+
+    const MONITOR: &str = include_str!("../tests/fixtures/edid_hdr_monitor.hex");
+    const ODYSSEY: &str = include_str!("../tests/fixtures/edid_odyssey_g95sd.hex");
+
+    fn connector(dir: &std::path::Path, name: &str, status: &str, edid: &[u8]) {
+        let c = dir.join(name);
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(c.join("status"), format!("{status}\n")).unwrap();
+        std::fs::write(c.join("edid"), edid).unwrap();
+    }
+
+    #[test]
+    fn a_real_hdr_monitor_edid_reports_pq_luminance_and_link_formats() {
+        let edid = parse_hex(MONITOR);
+        assert_eq!(edid.len(), 256);
+        let c = parse_edid_hdr(&edid).unwrap();
+        assert!(c.eotf_sdr && c.eotf_pq && !c.eotf_hlg && !c.eotf_hdr_gamma);
+        assert!(c.type1_metadata);
+        assert!((c.max_nits.unwrap() - 800.0).abs() < 0.01);
+        assert!((c.max_frame_average_nits.unwrap() - 800.0).abs() < 0.01);
+        assert!((c.min_nits.unwrap() - 0.04).abs() < 0.001);
+        assert!(c.ycbcr422 && c.ycbcr420);
+    }
+
+    #[test]
+    fn the_odyssey_edid_reports_pq_with_bt2020_and_no_hlg() {
+        let edid = parse_hex(ODYSSEY);
+        assert_eq!(edid.len(), 384);
+        let c = parse_edid_hdr(&edid).unwrap();
+        assert!(c.eotf_sdr && c.eotf_pq && !c.eotf_hlg && c.type1_metadata && c.bt2020_rgb);
+        assert!((c.max_nits.unwrap() - 400.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn an_edid_without_the_hdr_block_is_none_and_garbage_is_none() {
+        let mut edid = parse_hex(MONITOR);
+        for b in edid.iter_mut().skip(128 + 4) {
+            *b = 0;
+        }
+        assert_eq!(parse_edid_hdr(&edid), None);
+        assert_eq!(parse_edid_hdr(&[]), None);
+        assert_eq!(parse_edid_hdr(&[1; 256]), None);
+    }
+
+    #[test]
+    fn the_window_display_is_picked_by_monitor_name_or_the_only_connected_one() {
+        let dir = std::env::temp_dir().join(format!("lumina-edid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        connector(&dir, "card0-DP-1", "connected", &parse_hex(ODYSSEY));
+        connector(&dir, "card0-DP-2", "disconnected", &[]);
+        connector(&dir, "card1-HDMI-A-1", "connected", &parse_hex(MONITOR));
+        let (name, hdr) = read_window_display(&dir, Some("DP-1")).unwrap();
+        assert_eq!(name, "card0-DP-1");
+        assert!((hdr.unwrap().max_nits.unwrap() - 400.0).abs() < 1.0);
+        let (_, other) = read_window_display(&dir, Some("HDMI-A-1")).unwrap();
+        assert!((other.unwrap().max_nits.unwrap() - 800.0).abs() < 1.0);
+        assert_eq!(read_window_display(&dir, None), None);
+        assert_eq!(read_window_display(&dir, Some("DP-9")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,6 +33,35 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn open_gpu(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    pci_bus: Option<&str>,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let adapter = match pci_bus.filter(|b| !b.is_empty()) {
+        Some(bus) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            .into_iter()
+            .find(|a| a.get_info().device_pci_bus_id.eq_ignore_ascii_case(bus))
+            .ok_or_else(|| format!("no adapter at pci {bus}"))?,
+        None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("no adapter: {e}"))?,
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("lumina"),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        required_features: wanted_features(&adapter),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no device: {e}"))?;
+    Ok((adapter, device, queue))
+}
+
 #[cfg(feature = "hwmedia")]
 pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
     caps.entries
@@ -125,6 +154,31 @@ pub fn sink_range(device: &cpal::Device) -> Option<crate::playback_plan::SinkRan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_opened_by_lumina_reports_its_own_features_in_the_gpu_caps() {
+        let instance = wgpu::Instance::default();
+        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, None) else {
+            return;
+        };
+        let caps = gpu_caps(&adapter, &device);
+        assert_eq!(
+            caps.texture_format_16bit_norm,
+            device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        );
+        assert_eq!(
+            caps.max_texture_dimension,
+            device.limits().max_texture_dimension_2d
+        );
+        assert_eq!(wanted_features(&adapter) & !adapter.features(), wgpu::Features::empty());
+    }
+
+    #[test]
+    fn the_buffer_range_of_a_sink_is_clamped_by_the_plan_helper() {
+        assert_eq!(crate::playback_plan::clamp_buffer(Some((128, 256)), 1024), Some(256));
+        assert_eq!(crate::playback_plan::clamp_buffer(Some((128, 256)), 64), Some(128));
+        assert_eq!(crate::playback_plan::clamp_buffer(None, 64), None);
+    }
 
     #[test]
     fn bit_depth_is_read_from_the_pixel_format_name() {
