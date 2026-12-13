@@ -1408,6 +1408,7 @@ const RECOVERY_FRAME_THRESHOLD: u32 = 30;
 /// Wall-clock duration before forcing a resync when stuck.
 /// This handles videos with sparse keyframes where gaps > position clamp can occur.
 const STUCK_TIMEOUT: Duration = Duration::from_secs(3);
+const REJECT_WINDOW_WARN_INTERVAL: Duration = Duration::from_secs(5);
 /// Near-boundary reject windows should recover faster than generic stuck handling.
 const NEAR_BOUNDARY_FORCE_TIMEOUT: Duration = Duration::from_millis(900);
 /// Startup tolerance while waiting for audio to begin.
@@ -1526,6 +1527,10 @@ pub struct FrameScheduler {
     catch_up_frames_in_window: u32,
     /// One-shot guard: only apply one offset rebase per reject window.
     offset_rebased_in_window: bool,
+    offset_rebases_total: u32,
+    reject_windows_total: u32,
+    reject_windows_quiet: u32,
+    last_reject_window_warn: Option<std::time::Instant>,
     /// Last lead seen during the current reject window.
     last_reject_lead: Option<Duration>,
     /// Number of consecutive stable lead samples in the reject window.
@@ -1604,6 +1609,10 @@ impl FrameScheduler {
             reject_state: RejectHandlingState::Normal,
             catch_up_frames_in_window: 0,
             offset_rebased_in_window: false,
+            offset_rebases_total: 0,
+            reject_windows_total: 0,
+            reject_windows_quiet: 0,
+            last_reject_window_warn: None,
             last_reject_lead: None,
             stable_reject_lead_samples: 0,
             video_pts_bias: Duration::ZERO,
@@ -2050,6 +2059,15 @@ impl FrameScheduler {
         }
     }
 
+    fn audio_clock_owns_the_bias(&self) -> bool {
+        self.use_audio_as_sync_master
+            && self
+                .audio_handle
+                .as_ref()
+                .map(|a| a.is_available() && !a.position_for_sync().is_zero())
+                .unwrap_or(false)
+    }
+
     fn drop_bias_once_audio_leads(&mut self) {
         if !self.use_audio_as_sync_master || self.video_pts_bias.is_zero() {
             return;
@@ -2359,6 +2377,10 @@ impl FrameScheduler {
             self.stable_reject_lead_samples = 1;
         }
 
+        if self.audio_clock_owns_the_bias() {
+            return false;
+        }
+
         if self.offset_rebased_in_window
             || lead < OFFSET_REBASE_MIN_LEAD
             || self.stable_reject_lead_samples < OFFSET_REBASE_MIN_STABLE_SAMPLES
@@ -2377,6 +2399,7 @@ impl FrameScheduler {
             MAX_VIDEO_PTS_BIAS,
         );
         self.offset_rebased_in_window = true;
+        self.offset_rebases_total = self.offset_rebases_total.saturating_add(1);
         self.reject_state = RejectHandlingState::CatchUp;
         // Filter reset — bias jumped, stale EMA/hysteresis could produce wrong-way correction.
         self.last_drift_update = None;
@@ -2384,7 +2407,8 @@ impl FrameScheduler {
         self.smoothed_drift_us = 0.0;
 
         tracing::warn!(
-            "get_next_frame: applied one-shot offset rebase (lead={}ms, stable_samples={}, current_pos={:?}, next_pts={:?}, bias {}ms -> {}ms)",
+            "get_next_frame: applied one-shot offset rebase (count={}, lead={}ms, stable_samples={}, current_pos={:?}, next_pts={:?}, bias {}ms -> {}ms)",
+            self.offset_rebases_total,
             lead.as_millis(),
             self.stable_reject_lead_samples,
             current_pos,
@@ -2620,19 +2644,32 @@ impl FrameScheduler {
 
                 if self.rejection_count == 1 {
                     self.record_reject_window_start(now);
-                    tracing::warn!(
-                        "get_next_frame: reject window start sync_pos={:?}, effective_pos={:?}, next_pts={:?}, gap={}ms, lead={}ms, tolerance={}ms, eff_bias={}ms, state={:?}, audio_pos={:?}, seek_gen={}",
-                        raw_sync_pos,
-                        current_pos,
-                        next_pts,
-                        gap.as_millis(),
-                        lead.as_millis(),
-                        accept_tolerance.as_millis(),
-                        effective_bias_ms,
-                        self.reject_state,
-                        audio_pos,
-                        self.seek_generation
-                    );
+                    let warn_due = self
+                        .last_reject_window_warn
+                        .map(|t| now.duration_since(t) >= REJECT_WINDOW_WARN_INTERVAL)
+                        .unwrap_or(true);
+                    if warn_due {
+                        let repeats = std::mem::take(&mut self.reject_windows_quiet);
+                        self.last_reject_window_warn = Some(now);
+                        tracing::warn!(
+                            "get_next_frame: reject window start (count={}, repeats since the last report={}) sync_pos={:?}, effective_pos={:?}, next_pts={:?}, gap={}ms, lead={}ms, tolerance={}ms, eff_bias={}ms, state={:?}, audio_pos={:?}, seek_gen={}",
+                            self.reject_windows_total,
+                            repeats,
+                            raw_sync_pos,
+                            current_pos,
+                            next_pts,
+                            gap.as_millis(),
+                            lead.as_millis(),
+                            accept_tolerance.as_millis(),
+                            effective_bias_ms,
+                            self.reject_state,
+                            audio_pos,
+                            self.seek_generation
+                        );
+                    } else {
+                        self.reject_windows_quiet = self.reject_windows_quiet.saturating_add(1);
+                    }
+                    self.reject_windows_total = self.reject_windows_total.saturating_add(1);
                     if audio_pos == Duration::ZERO {
                         self.maybe_log_audio_zero_diag(
                             now,
@@ -3689,6 +3726,79 @@ mod tests {
         }
         assert!(rig.scheduler.video_pts_bias.is_zero());
         assert!(worst <= STEP, "worst offset once the audio runs {worst:?}");
+    }
+
+    const LOG_RESUME: Duration = Duration::from_millis(3_275_000);
+    const LOG_TOLERANCE: Duration = Duration::from_millis(4_690);
+
+    fn resume_with_late_video(lead: Duration, seconds: u64) -> (Rig, Option<Duration>, u32) {
+        let mut rig = Rig::new(LOG_RESUME, LOG_RESUME);
+        rig.decode(1);
+        rig.audio.start_playback_epoch();
+        assert_eq!(rig.present(), Some(LOG_RESUME));
+        rig.next_pts = LOG_RESUME + lead;
+        let mut first_in_tolerance = None;
+        for n in 1..=(seconds * 25) {
+            let missing = 100usize.saturating_sub(rig.queue.len());
+            rig.decode(missing);
+            rig.play_audio(STEP);
+            let shown = rig.present().unwrap();
+            let audio = rig.audio.position_for_sync();
+            if first_in_tolerance.is_none()
+                && shown > LOG_RESUME
+                && shown.abs_diff(audio) <= LOG_TOLERANCE
+            {
+                first_in_tolerance = Some(STEP * n as u32);
+            }
+        }
+        let rebases = rig.scheduler.offset_rebases_total;
+        (rig, first_in_tolerance, rebases)
+    }
+
+    #[test]
+    fn a_video_lead_of_eleven_seconds_after_a_resume_is_rebased_at_most_once() {
+        let lead = Duration::from_millis(11_500);
+        let (_rig, first, rebases) = resume_with_late_video(lead, 60);
+        let bound = lead - LOG_TOLERANCE + STEP * 3;
+        let first = first.expect("never presented a frame near the audio clock");
+        assert!(first <= bound, "first frame near the clock after {first:?}, bound {bound:?}");
+        assert!(rebases <= 1, "rebase applied {rebases} times");
+    }
+
+    #[test]
+    fn a_video_lead_inside_the_tolerance_after_a_resume_presents_without_a_rebase() {
+        let lead = Duration::from_millis(600);
+        let (_rig, first, rebases) = resume_with_late_video(lead, 20);
+        let bound = lead + STEP * 2;
+        let first = first.expect("never presented");
+        assert!(first <= bound, "first frame near the clock after {first:?}");
+        assert_eq!(rebases, 0);
+    }
+
+    #[test]
+    fn a_video_behind_the_audio_after_a_resume_catches_up_without_a_rebase() {
+        let mut rig = Rig::new(LOG_RESUME, LOG_RESUME);
+        rig.decode(1);
+        rig.audio.start_playback_epoch();
+        assert_eq!(rig.present(), Some(LOG_RESUME));
+        rig.next_pts = LOG_RESUME - Duration::from_secs(2);
+        for _ in 0..100 {
+            rig.decode(100usize.saturating_sub(rig.queue.len()));
+            rig.play_audio(STEP);
+            rig.present();
+        }
+        let shown = rig.present().unwrap();
+        assert!(shown.abs_diff(rig.audio.position_for_sync()) <= STEP * 2);
+        assert_eq!(rig.scheduler.offset_rebases_total, 0);
+    }
+
+    #[test]
+    fn a_seek_clears_the_rebase_state_so_the_next_stream_starts_clean() {
+        let (mut rig, _, _) = resume_with_late_video(Duration::from_millis(11_500), 12);
+        rig.scheduler.seek(Duration::from_secs(100));
+        assert!(rig.scheduler.video_pts_bias.is_zero());
+        assert!(!rig.scheduler.offset_rebased_in_window);
+        assert_eq!(rig.scheduler.stable_reject_lead_samples, 0);
     }
 
     #[test]
