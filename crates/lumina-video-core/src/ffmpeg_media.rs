@@ -924,11 +924,7 @@ impl FfmpegAudioDecode {
 impl FfmpegAudioDecode {
     fn flush_resampler_tail(&mut self) -> Option<AudioSamples> {
         let mut resampler = self.resampler.take()?;
-        let layout = if self.output.channels == 1 {
-            ffmpeg::ChannelLayout::MONO
-        } else {
-            ffmpeg::ChannelLayout::STEREO
-        };
+        let layout = self.output_layout();
         let capacity = resampler.delay().map_or(0, |d| d.output.max(0) as usize) + 64;
         let mut out = ffmpeg::frame::Audio::new(
             ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),

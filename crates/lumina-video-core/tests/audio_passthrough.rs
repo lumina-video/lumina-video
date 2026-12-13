@@ -532,7 +532,8 @@ fn a_track_change_keeps_six_channel_output() {
     let file = levels_file(&dir, "5.1", 6);
     let mut a = AudioDecoder::new(file.to_str().unwrap(), 48_000).unwrap();
     a.set_output_channels(6);
-    a.select_track(0).expect("a 5.1 track change keeps the 5.1 output");
+    a.select_track(0)
+        .expect("a 5.1 track change keeps the 5.1 output");
     assert_eq!(a.decode_next().unwrap().unwrap().channels, 6);
 }
 
