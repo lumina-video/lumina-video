@@ -33,9 +33,26 @@ const STALL_LIMIT: Duration = Duration::from_secs(5);
 const PENDING_LIMIT: usize = 32;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-const OUTPUT: OutputPreference = OutputPreference::Native;
+const MAX_DEPTH: u8 = 8;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const MAX_DEPTH_LABEL: &str = "8 bit";
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-const OUTPUT: OutputPreference = OutputPreference::Cpu(HwFormat::Nv12);
+const MAX_DEPTH: u8 = 10;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const MAX_DEPTH_LABEL: &str = "8 and 10 bit";
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn output_for(_bit_depth: u8) -> OutputPreference {
+    OutputPreference::Native
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn output_for(bit_depth: u8) -> OutputPreference {
+    OutputPreference::Cpu(if bit_depth > 8 {
+        HwFormat::P010
+    } else {
+        HwFormat::Nv12
+    })
+}
 
 use crate::annexb::{headers_of, AnnexB, NalCodec as Kind};
 
@@ -59,24 +76,25 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         .as_ref()
         .map_or(0, |h| h.bit_depth)
         .max(stream.bit_depth.unwrap_or(8));
-    if depth > 8 {
+    if depth > MAX_DEPTH {
         return Err(format!(
-            "hwmedia route plays 8 bit video, this stream is {depth} bit"
+            "hwmedia route plays {MAX_DEPTH_LABEL} video, this stream is {depth} bit"
         ));
     }
+    let bit_depth = if depth > 8 { 10 } else { 8 };
     let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
     let config = VideoDecoderConfig {
         codec: hw_codec(kind),
         width: stream.width,
         height: stream.height,
-        bit_depth: 8,
+        bit_depth,
         packaging: Packaging::AnnexB,
         side_data: if sets.is_empty() {
             Vec::new()
         } else {
             vec![SideData::ParameterSets(sets)]
         },
-        output: OUTPUT,
+        output: output_for(bit_depth),
         allow_not_hardware: false,
         ..Default::default()
     };
@@ -116,13 +134,18 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
                 stride: first.stride,
             }],
         ),
-        HwFormat::Nv12 => {
+        HwFormat::Nv12 | HwFormat::P010 => {
             let (luma, chroma) = match planes.next() {
                 Some(chroma) => (first, chroma),
                 None => split_contiguous(first, frame.height as usize)?,
             };
+            let target = if format == HwFormat::P010 {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            };
             CpuFrame::new(
-                PixelFormat::Nv12,
+                target,
                 frame.width,
                 frame.height,
                 vec![
