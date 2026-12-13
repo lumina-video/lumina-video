@@ -157,32 +157,57 @@ fn device_without_sixteen_bit_textures() -> Option<(wgpu::Device, wgpu::Queue)> 
 }
 
 #[test]
-fn a_device_without_sixteen_bit_textures_shows_ten_bit_as_eight_bit_without_validation_errors() {
-    let Some((device, queue)) = device_without_sixteen_bit_textures() else {
+fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_path_without_validation_errors() {
+    let Some((narrow_device, narrow_queue)) = device_without_sixteen_bit_textures() else {
         eprintln!("no lavapipe adapter, skipping");
         return;
     };
-    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
-    assert!(renderer.ten_bit_shown_as_eight());
-    let cases: [([u16; 3], [u8; 3]); 4] = [
-        ([940, 512, 512], [255, 255, 255]),
-        ([64, 512, 512], [0, 0, 0]),
-        ([252, 409, 960], [255, 0, 0]),
-        ([502, 512, 512], [128, 128, 128]),
-    ];
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+    let full = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let narrow = VideoRenderer::new(&narrow_device, TARGET).expect("renderer");
+    assert!(narrow.ten_bit_in_half_float_planes());
+    assert!(!full.ten_bit_in_half_float_planes());
+    let tone = pq_to_sdr_params();
+    let mut worst = [0i32; 3];
     for format in [PixelFormat::Yuv420p10, PixelFormat::P010] {
-        for (yuv, want) in cases {
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let frame = DecodedFrame::Cpu(ten_bit_frame(format, yuv[0], yuv[1], yuv[2], 64, 64));
-            let tex = renderer
-                .import_frame(&device, &queue, &frame, None)
-                .expect("import");
-            let px = render_pixel(&device, &queue, &renderer, &tex);
+        for code in (64u16..=940).step_by(3) {
+            let frame = DecodedFrame::Cpu(ten_bit_frame(format, code, 512, 512, 64, 64));
+            let render = |device: &wgpu::Device, queue: &wgpu::Queue, r: &VideoRenderer| {
+                r.set_color_params(
+                    queue,
+                    ColorParams {
+                        bt2020: true,
+                        tone: Some(tone),
+                        ..ColorParams::default()
+                    },
+                );
+                let tex = r.import_frame(device, queue, &frame, None).expect("import");
+                let data = render_target(device, queue, |pass| r.draw(pass, &tex));
+                pixel_at(&data, SIZE / 2, SIZE / 2)
+            };
+            let scope = narrow_device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let b = render(&narrow_device, &narrow_queue, &narrow);
             let error = pollster::block_on(scope.pop());
-            assert!(error.is_none(), "{format:?} {yuv:?}: {error:?}");
-            assert!(close(px, want, 6), "{format:?} {yuv:?} got {px:?}");
+            assert!(error.is_none(), "{format:?} {code}: {error:?}");
+            let a = render(&device, &queue, &full);
+            for i in 0..3 {
+                if (a[i] as i32 - b[i] as i32).abs() > 1 && worst[i] == 0 {
+                    eprintln!("first difference {format:?} code {code}: full {a:?} half {b:?}");
+                }
+                worst[i] = worst[i].max((a[i] as i32 - b[i] as i32).abs());
+            }
         }
     }
+    eprintln!("half float planes against 16 bit planes, worst output code difference {worst:?}");
+    assert!(worst.iter().all(|d| *d <= 1), "{worst:?}");
 }
 
 fn plane16(values: &[u16], width: usize) -> Plane {

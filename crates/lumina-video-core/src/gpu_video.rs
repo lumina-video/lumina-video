@@ -187,11 +187,13 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
     }
 }
 
-fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
+fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
     use wgpu::TextureFormat as F;
     match format {
         PixelFormat::Yuv420p => [F::R8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Nv12 => [F::R8Unorm, F::Rg8Unorm, F::R8Unorm],
+        PixelFormat::Yuv420p10 if float_planes => [F::R16Float, F::R16Float, F::R16Float],
+        PixelFormat::P010 if float_planes => [F::R16Float, F::Rg16Float, F::R16Float],
         PixelFormat::Yuv420p10 => [F::R16Unorm, F::R16Unorm, F::R16Unorm],
         PixelFormat::P010 => [F::R16Unorm, F::Rg16Unorm, F::R16Unorm],
         PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
@@ -199,12 +201,30 @@ fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
     }
 }
 
-fn narrow_ten_bit(frame: &CpuFrame) -> Option<CpuFrame> {
-    let (format, shift) = match frame.format {
-        PixelFormat::Yuv420p10 => (PixelFormat::Yuv420p, 2),
-        PixelFormat::P010 => (PixelFormat::Nv12, 8),
+fn half_bits_of_ten_bit_code(code: u16) -> u16 {
+    let value = ((code as u32) << 6) as f32 / 65535.0;
+    if value == 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    let rounded = mantissa + 0xfff + ((mantissa >> 13) & 1);
+    let (exponent, mantissa) = if rounded & 0x80_0000 != 0 {
+        (exponent + 1, 0)
+    } else {
+        (exponent, rounded >> 13)
+    };
+    ((exponent as u16) << 10) | mantissa as u16
+}
+
+fn ten_bit_as_half_float(frame: &CpuFrame) -> Option<CpuFrame> {
+    let shift = match frame.format {
+        PixelFormat::Yuv420p10 => 0,
+        PixelFormat::P010 => 6,
         _ => return None,
     };
+    let table: Vec<u16> = (0..1024u16).map(half_bits_of_ten_bit_code).collect();
     let sizes = plane_sizes(frame.format, frame.width, frame.height);
     let samples_per_texel = |i: usize| {
         if frame.format == PixelFormat::P010 && i == 1 {
@@ -220,23 +240,24 @@ fn narrow_ten_bit(frame: &CpuFrame) -> Option<CpuFrame> {
         .map(|(i, plane)| {
             let row_samples = sizes[i].0 as usize * samples_per_texel(i);
             let rows = sizes[i].1 as usize;
-            let mut data = vec![0u8; row_samples * rows];
+            let mut data = vec![0u8; row_samples * rows * 2];
             for r in 0..rows {
                 let Some(row) = plane.data.get(r * plane.stride..) else {
                     break;
                 };
-                for (x, pair) in row.chunks_exact(2).take(row_samples).enumerate() {
-                    data[r * row_samples + x] =
-                        (u16::from_le_bytes([pair[0], pair[1]]) >> shift) as u8;
+                let out = &mut data[r * row_samples * 2..(r + 1) * row_samples * 2];
+                for (pair, dst) in row.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+                    let code = (u16::from_le_bytes([pair[0], pair[1]]) >> shift) & 1023;
+                    dst.copy_from_slice(&table[code as usize].to_le_bytes());
                 }
             }
             Plane {
                 data,
-                stride: row_samples,
+                stride: row_samples * 2,
             }
         })
         .collect();
-    Some(CpuFrame::new(format, frame.width, frame.height, planes))
+    Some(CpuFrame::new(frame.format, frame.width, frame.height, planes))
 }
 
 fn pad_rows(data: &[u8], stride: usize, row_bytes: usize, rows: u32) -> (u32, Cow<'_, [u8]>) {
@@ -393,29 +414,31 @@ impl VideoRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let sixteen_bit_planes = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         Ok(Self {
             device: device.clone(),
             pipeline_yuv420p: make("fs_yuv420p"),
             pipeline_nv12: make("fs_nv12"),
-            pipeline_yuv420p10: make("fs_yuv420p10"),
+            pipeline_yuv420p10: make(if sixteen_bit_planes {
+                "fs_yuv420p10"
+            } else {
+                "fs_yuv420p10_half"
+            }),
             pipeline_p010: make("fs_p010"),
             pipeline_rgb: make("fs_rgb"),
             layout,
             sampler,
             params,
             dummy,
-            sixteen_bit_planes: device
-                .features()
-                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            sixteen_bit_planes,
         })
     }
 
-    pub fn ten_bit_shown_as_eight(&self) -> bool {
+    pub fn ten_bit_in_half_float_planes(&self) -> bool {
         !self.sixteen_bit_planes
     }
-
-    pub const TEN_BIT_AS_EIGHT_REASON: &'static str =
-        "10 bit shown as 8 bit: this GPU has no 16 bit textures";
 
     pub fn set_color_params(&self, queue: &wgpu::Queue, params: ColorParams) {
         queue.write_buffer(&self.params, 0, &params.bytes());
@@ -490,7 +513,7 @@ impl VideoRenderer {
         format: PixelFormat,
     ) -> VideoTexture {
         let sizes = plane_sizes(format, width, height);
-        let formats = plane_formats(format);
+        let formats = plane_formats(format, !self.sixteen_bit_planes);
         let planes: [wgpu::Texture; 3] = std::array::from_fn(|i| {
             if i >= format.num_planes().max(1) {
                 return self.dummy.clone();
@@ -522,10 +545,10 @@ impl VideoRenderer {
         frame: &CpuFrame,
         reuse: Option<VideoTexture>,
     ) -> VideoTexture {
-        let narrowed = (!self.sixteen_bit_planes)
-            .then(|| narrow_ten_bit(frame))
+        let converted = (!self.sixteen_bit_planes)
+            .then(|| ten_bit_as_half_float(frame))
             .flatten();
-        let frame = narrowed.as_ref().unwrap_or(frame);
+        let frame = converted.as_ref().unwrap_or(frame);
         let reusable = reuse.filter(|t| {
             !t.zero_copy
                 && t.width == frame.width

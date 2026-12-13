@@ -273,6 +273,14 @@ fn fs_yuv420p10(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_yuv420p10_half(in: VertexOutput) -> @location(0) vec4<f32> {
+    let y = textureSample(y_texture, tex_sampler, in.tex_coord).r;
+    let u = textureSample(u_texture, tex_sampler, in.tex_coord).r;
+    let v = textureSample(v_texture, tex_sampler, in.tex_coord).r;
+    return finish(yuv10_to_rgb(y, u, v, P010_SCALE));
+}
+
+@fragment
 fn fs_p010(in: VertexOutput) -> @location(0) vec4<f32> {
     let y = textureSample(y_texture, tex_sampler, in.tex_coord).r;
     let uv = textureSample(u_texture, tex_sampler, in.tex_coord).rg;
