@@ -37,6 +37,8 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 ash = { version = "0.38" }
 cpal = { workspace = true, optional = true }
 libc = { version = "0.2" }
+libloading = "0.8"
+pollster = "0.4"
 wgpu = { version = "30" }
 
 # macOS native AVFoundation/VideoToolbox decoder + zero-copy
@@ -44,6 +46,7 @@ wgpu = { version = "30" }
 block2 = { workspace = true }
 dispatch2 = "0.3"
 cpal = { workspace = true }
+pollster = "0.4"
 objc2-io-surface = { version = "0.3" }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLAllocation", "MTLLibrary", "MTLTypes", "objc2-io-surface"] }
 objc2 = { workspace = true }

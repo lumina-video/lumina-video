@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::video::{CpuFrame, DecodedFrame, PixelFormat};
+use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 const COPY_ALIGN: u32 = 256;
 
@@ -164,6 +164,7 @@ impl VideoTexture {
 
 pub struct VideoRenderer {
     device: wgpu::Device,
+    sixteen_bit_planes: bool,
     pipeline_yuv420p: wgpu::RenderPipeline,
     pipeline_nv12: wgpu::RenderPipeline,
     pipeline_yuv420p10: wgpu::RenderPipeline,
@@ -186,16 +187,87 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
     }
 }
 
-fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
+fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
+    use crate::playback_plan::{ten_bit_layout, PlaneFormat as P};
     use wgpu::TextureFormat as F;
+    let wgpu_of = |p: P| match p {
+        P::R8 => F::R8Unorm,
+        P::Rg8 => F::Rg8Unorm,
+        P::R16Unorm => F::R16Unorm,
+        P::Rg16Unorm => F::Rg16Unorm,
+        P::R16Float => F::R16Float,
+        P::Rg16Float => F::Rg16Float,
+    };
+    let [luma, chroma] = ten_bit_layout(!float_planes).1.map(wgpu_of);
     match format {
         PixelFormat::Yuv420p => [F::R8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Nv12 => [F::R8Unorm, F::Rg8Unorm, F::R8Unorm],
-        PixelFormat::Yuv420p10 => [F::R16Unorm, F::R16Unorm, F::R16Unorm],
-        PixelFormat::P010 => [F::R16Unorm, F::Rg16Unorm, F::R16Unorm],
+        PixelFormat::Yuv420p10 => [luma, luma, luma],
+        PixelFormat::P010 => [luma, chroma, luma],
         PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Rgba | PixelFormat::Rgb24 => [F::Rgba8Unorm, F::R8Unorm, F::R8Unorm],
     }
+}
+
+fn half_bits_of_ten_bit_code(code: u16) -> u16 {
+    let value = ((code as u32) << 6) as f32 / 65535.0;
+    if value == 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    let rounded = mantissa + 0xfff + ((mantissa >> 13) & 1);
+    let (exponent, mantissa) = if rounded & 0x80_0000 != 0 {
+        (exponent + 1, 0)
+    } else {
+        (exponent, rounded >> 13)
+    };
+    ((exponent as u16) << 10) | mantissa as u16
+}
+
+fn ten_bit_as_half_float(frame: &CpuFrame) -> Option<CpuFrame> {
+    let shift = match frame.format {
+        PixelFormat::Yuv420p10 => 0,
+        PixelFormat::P010 => 6,
+        _ => return None,
+    };
+    let table: Vec<u16> = (0..1024u16).map(half_bits_of_ten_bit_code).collect();
+    let sizes = plane_sizes(frame.format, frame.width, frame.height);
+    let samples_per_texel = |i: usize| {
+        if frame.format == PixelFormat::P010 && i == 1 {
+            2
+        } else {
+            1
+        }
+    };
+    let planes = frame
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(i, plane)| {
+            let row_samples = sizes[i].0 as usize * samples_per_texel(i);
+            let rows = sizes[i].1 as usize;
+            let mut data = vec![0u8; row_samples * rows * 2];
+            for r in 0..rows {
+                let Some(row) = plane.data.get(r * plane.stride..) else {
+                    break;
+                };
+                let out = &mut data[r * row_samples * 2..(r + 1) * row_samples * 2];
+                let (src, _) = row.as_chunks::<2>();
+                let (dst, _) = out.as_chunks_mut::<2>();
+                for (pair, dst) in src.iter().zip(dst.iter_mut()) {
+                    let code = (u16::from_le_bytes(*pair) >> shift) & 1023;
+                    *dst = table[code as usize].to_le_bytes();
+                }
+            }
+            Plane {
+                data,
+                stride: row_samples * 2,
+            }
+        })
+        .collect();
+    Some(CpuFrame::new(frame.format, frame.width, frame.height, planes))
 }
 
 fn pad_rows(data: &[u8], stride: usize, row_bytes: usize, rows: u32) -> (u32, Cow<'_, [u8]>) {
@@ -352,18 +424,30 @@ impl VideoRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let sixteen_bit_planes = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         Ok(Self {
             device: device.clone(),
             pipeline_yuv420p: make("fs_yuv420p"),
             pipeline_nv12: make("fs_nv12"),
-            pipeline_yuv420p10: make("fs_yuv420p10"),
+            pipeline_yuv420p10: make(if sixteen_bit_planes {
+                "fs_yuv420p10"
+            } else {
+                "fs_yuv420p10_half"
+            }),
             pipeline_p010: make("fs_p010"),
             pipeline_rgb: make("fs_rgb"),
             layout,
             sampler,
             params,
             dummy,
+            sixteen_bit_planes,
         })
+    }
+
+    pub fn ten_bit_in_half_float_planes(&self) -> bool {
+        !self.sixteen_bit_planes
     }
 
     pub fn set_color_params(&self, queue: &wgpu::Queue, params: ColorParams) {
@@ -439,7 +523,7 @@ impl VideoRenderer {
         format: PixelFormat,
     ) -> VideoTexture {
         let sizes = plane_sizes(format, width, height);
-        let formats = plane_formats(format);
+        let formats = plane_formats(format, !self.sixteen_bit_planes);
         let planes: [wgpu::Texture; 3] = std::array::from_fn(|i| {
             if i >= format.num_planes().max(1) {
                 return self.dummy.clone();
@@ -471,6 +555,10 @@ impl VideoRenderer {
         frame: &CpuFrame,
         reuse: Option<VideoTexture>,
     ) -> VideoTexture {
+        let converted = (!self.sixteen_bit_planes)
+            .then(|| ten_bit_as_half_float(frame))
+            .flatten();
+        let frame = converted.as_ref().unwrap_or(frame);
         let reusable = reuse.filter(|t| {
             !t.zero_copy
                 && t.width == frame.width

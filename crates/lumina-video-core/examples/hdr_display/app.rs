@@ -334,13 +334,6 @@ impl App {
         let renderer = VideoRenderer::new(&device, format).map_err(|e| e.to_string())?;
         let params = ColorParams::from_colour(&self.colour, &display)
             .map_err(|status| format!("plan refused: {status:?}"))?;
-        report(
-            "plan",
-            format!(
-                "{:?}",
-                lumina_video_core::colour::plan(&self.colour, &display)
-            ),
-        );
         report("tone params", format!("{:?}", params.tone));
         Ok(Gpu {
             window,

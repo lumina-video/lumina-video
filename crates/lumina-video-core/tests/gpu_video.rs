@@ -138,6 +138,78 @@ fn close(a: [u8; 4], want: [u8; 3], tol: i32) -> bool {
     (0..3).all(|i| (a[i] as i32 - want[i] as i32).abs() <= tol)
 }
 
+fn device_without_sixteen_bit_textures() -> Option<(wgpu::Device, wgpu::Queue)> {
+    std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()?;
+    assert!(adapter.get_info().name.to_lowercase().contains("llvmpipe"));
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    assert!(!device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+    Some((device, queue))
+}
+
+#[test]
+fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_path_without_validation_errors() {
+    let Some((narrow_device, narrow_queue)) = device_without_sixteen_bit_textures() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    {
+        return;
+    }
+    let full = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let narrow = VideoRenderer::new(&narrow_device, TARGET).expect("renderer");
+    assert!(narrow.ten_bit_in_half_float_planes());
+    assert!(!full.ten_bit_in_half_float_planes());
+    let tone = pq_to_sdr_params();
+    let mut worst = [0i32; 3];
+    for format in [PixelFormat::Yuv420p10, PixelFormat::P010] {
+        for code in (64u16..=940).step_by(3) {
+            let frame = DecodedFrame::Cpu(ten_bit_frame(format, code, 512, 512, 64, 64));
+            let render = |device: &wgpu::Device, queue: &wgpu::Queue, r: &VideoRenderer| {
+                r.set_color_params(
+                    queue,
+                    ColorParams {
+                        bt2020: true,
+                        tone: Some(tone),
+                        ..ColorParams::default()
+                    },
+                );
+                let tex = r.import_frame(device, queue, &frame, None).expect("import");
+                let data = render_target(device, queue, |pass| r.draw(pass, &tex));
+                pixel_at(&data, SIZE / 2, SIZE / 2)
+            };
+            let scope = narrow_device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let b = render(&narrow_device, &narrow_queue, &narrow);
+            let error = pollster::block_on(scope.pop());
+            assert!(error.is_none(), "{format:?} {code}: {error:?}");
+            let a = render(&device, &queue, &full);
+            for i in 0..3 {
+                if (a[i] as i32 - b[i] as i32).abs() > 1 && worst[i] == 0 {
+                    eprintln!("first difference {format:?} code {code}: full {a:?} half {b:?}");
+                }
+                worst[i] = worst[i].max((a[i] as i32 - b[i] as i32).abs());
+            }
+        }
+    }
+    eprintln!("half float planes against 16 bit planes, worst output code difference {worst:?}");
+    assert!(worst.iter().all(|d| *d <= 1), "{worst:?}");
+}
+
 fn plane16(values: &[u16], width: usize) -> Plane {
     Plane {
         data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -449,6 +521,35 @@ fn pq_tone_map_render_matches_the_cpu_reference_within_the_aa_tolerance() {
     if let Ok(dir) = std::env::var("LUMINA_STILLS_DIR") {
         write_png(&std::path::Path::new(&dir).join("pq_to_sdr.png"), &first);
     }
+}
+
+#[test]
+fn pq_tone_map_on_a_device_without_16_bit_textures_matches_the_cpu_reference() {
+    let Some((device, queue)) = device_without_sixteen_bit_textures() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    assert!(renderer.ten_bit_in_half_float_planes());
+    let (frame, samples) = pq_bars_and_ramp_frame();
+    let tone = pq_to_sdr_params();
+    let got = render_pq_to_sdr(&device, &queue, &renderer, &frame, tone);
+    let mut mid_grey_checked = false;
+    for (at, yuv) in samples {
+        let want = expected_from_yuv10(yuv, &tone).map(|v| (v.clamp(0.0, 1.0) * 255.0).round());
+        let px = pixel_at(&got, at[0], at[1]);
+        for i in 0..3 {
+            let d = (px[i] as i32 - want[i] as i32).abs();
+            assert!(
+                d <= GOLDEN_TOLERANCE,
+                "at {at:?} yuv {yuv:?} channel {i}: gpu {} cpu {}",
+                px[i],
+                want[i]
+            );
+        }
+        mid_grey_checked |= want[0] > 40.0 && want[0] < 215.0 && want[0] == want[1] && want[1] == want[2];
+    }
+    assert!(mid_grey_checked, "no mid grey patch in the sample set");
 }
 
 fn write_png(path: &std::path::Path, rgba: &[u8]) {
