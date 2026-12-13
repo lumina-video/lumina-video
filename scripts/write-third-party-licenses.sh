@@ -19,6 +19,17 @@ if [ -n "$out" ]; then
     fi
 fi
 
+linked=""
+case "$configure" in
+    *--enable-libdav1d*)
+        linked="
+The libraries are linked with dav1d (BSD 2 clause licence, AV1 decoding) and
+libxml2 (MIT licence, DASH manifests). On Linux and macOS they also use the
+system TLS library (GnuTLS under LGPL 2.1 or later, or Secure Transport).
+"
+        ;;
+esac
+
 cat <<EOF
 Third party licences shipped with lumina-video binaries
 
@@ -41,11 +52,7 @@ the same major library versions. They are loaded dynamically: place the
 replacement shared libraries next to the executable (Windows), in the
 directory named by the executable's rpath (Linux and macOS), or in the
 system library path. Rebuilding the application is not needed.
-
-The libraries are linked with dav1d (BSD 2 clause licence, AV1 decoding) and
-libxml2 (MIT licence, DASH manifests). On Linux and macOS they also use the
-system TLS library (GnuTLS under LGPL 2.1 or later, or Secure Transport).
-
+$linked
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 This product includes software developed by the FFmpeg project
 (https://ffmpeg.org). The codecs H.264, HEVC and AAC may be covered by

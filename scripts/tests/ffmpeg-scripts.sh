@@ -69,6 +69,18 @@ fake_prefix() {
     echo './configure --disable-gpl --disable-nonfree --disable-version3' > "$dir/CONFIGURE_LINE.txt"
 }
 
+notice_names_dav1d_only_when_the_build_enables_it() {
+    local work
+    work=$(mktemp -d)
+    fake_prefix "$work/prefix"
+    local ok=0
+    bash "$root/scripts/write-third-party-licenses.sh" "$work/prefix" | grep -q dav1d && ok=1
+    echo './configure --disable-gpl --enable-libdav1d' > "$work/prefix/CONFIGURE_LINE.txt"
+    bash "$root/scripts/write-third-party-licenses.sh" "$work/prefix" | grep -q 'linked with dav1d' || ok=1
+    rm -rf "$work"
+    return $ok
+}
+
 licence_text_is_copied_next_to_the_third_party_notice() {
     local work
     work=$(mktemp -d)
@@ -264,6 +276,7 @@ check flatpak_manifest_matches_the_build_script flatpak_manifest_matches_the_bui
 check guard_passes_on_the_clean_tree guard_passes_on_the_clean_tree
 check guard_scans_cargo_manifests_for_gpl_ffmpeg_features guard_scans_cargo_manifests_for_gpl_ffmpeg_features
 check licence_text_is_copied_next_to_the_third_party_notice licence_text_is_copied_next_to_the_third_party_notice
+check notice_names_dav1d_only_when_the_build_enables_it notice_names_dav1d_only_when_the_build_enables_it
 check licence_script_refuses_a_prefix_without_the_licence_text licence_script_refuses_a_prefix_without_the_licence_text
 check windows_script_reuses_the_shared_configure_line windows_script_reuses_the_shared_configure_line
 check windows_script_checks_the_linker_is_msvc windows_script_checks_the_linker_is_msvc
