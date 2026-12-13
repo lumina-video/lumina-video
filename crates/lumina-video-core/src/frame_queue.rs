@@ -3418,6 +3418,24 @@ mod tests {
         }
 
         #[test]
+        fn a_six_channel_callback_applies_a_speed_change_at_its_sample() {
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 6);
+            handle.set_audio_base_pts(Duration::ZERO);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 16,
+                prefill_samples: 6,
+            });
+            let mut pump = OutputPump::new(consumer, handle.clone(), 6);
+            handle.start_playback_epoch();
+            producer.write(&vec![0.1f32; 480 * 6]);
+            assert!(producer.queue_rate(2.0));
+            producer.write(&vec![0.1f32; 480 * 6]);
+            pump.fill_with(&mut vec![0.0f32; 960 * 6], true, |s| s);
+            assert_eq!(handle.position(), Duration::from_millis(30));
+        }
+
+        #[test]
         fn a_six_channel_overflow_before_the_first_epoch_resumes_on_a_frame_boundary() {
             let handle = AudioHandle::new();
             handle.set_audio_format(RATE, 6);
