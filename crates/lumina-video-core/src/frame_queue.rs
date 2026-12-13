@@ -1118,6 +1118,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Continue(Some(false))
         }
         DecodeCommand::Seek(position) => {
+            handle.update_status(|s| s.ended = false);
             feed.flush();
             state.resume_at = Some(position);
             if let Err(e) = decoder.seek(position) {
@@ -1258,6 +1259,13 @@ fn audio_thread_main(
         crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
     AudioDecoder::set_output_channels(&mut decoder, channels);
 
+    handle.update_status(|s| {
+        let m = decoder.metadata();
+        s.codec = Some(m.codec.clone());
+        s.source_rate = m.sample_rate;
+        s.source_channels = u32::from(m.channels);
+        s.bitrate = m.bit_rate;
+    });
     let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
     let (mut player, producer) = match AudioPlayer::new_ring_buffer_with_channels(
         ring_config,
@@ -1373,6 +1381,9 @@ fn audio_thread_main(
             }
             Ok(None) => {
                 state.on_empty_decode(decoder.is_eof());
+                if decoder.is_eof() {
+                    handle.update_status(|s| s.ended = true);
+                }
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -1385,6 +1396,7 @@ fn audio_thread_main(
 
         // Write decoded samples to ring buffer
         feed.write(&samples);
+        handle.feed_meter(&samples.data, samples.channels);
 
         // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
         // so we must throttle the decode thread. When the buffer is comfortably full,

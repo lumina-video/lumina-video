@@ -264,6 +264,31 @@ impl CorePlayer {
         &self.audio_output
     }
 
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    ))]
+    pub fn attach_audio(&mut self) -> bool {
+        if self.audio_thread.is_some() {
+            return true;
+        }
+        let start_time = self.metadata.as_ref().and_then(|m| m.start_time);
+        let Some(audio_thread) = AudioThread::with_passthrough(
+            &self.url,
+            start_time,
+            self.media_info.clone(),
+            self.audio_output.clone(),
+            self.passthrough.take(),
+        ) else {
+            return false;
+        };
+        transfer_gain(&self.audio_handle, &audio_thread.handle());
+        self.audio_handle = audio_thread.handle();
+        self.scheduler.set_audio_handle(self.audio_handle.clone());
+        self.audio_thread = Some(audio_thread);
+        true
+    }
+
     /// Starts async initialization of the decoder.
     ///
     /// Spawns a background thread to open the video and prepare for playback.
