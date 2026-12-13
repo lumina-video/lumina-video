@@ -258,19 +258,23 @@ impl<S: PacketSink> PacketPlayer<S> {
         };
         for e in sink.poll()? {
             match e {
-                SinkEvent::Started => self.events.push_back(PacketEvent::Note("video started".into())),
+                SinkEvent::Started => self
+                    .events
+                    .push_back(PacketEvent::Note("video started".into())),
                 SinkEvent::FirstPresented { pts_us } => {
                     self.events.push_back(PacketEvent::Note(format!(
                         "video first presented at {pts_us} us"
                     )));
                     if !self.first_presented {
                         self.first_presented = true;
-                        self.events.push_back(PacketEvent::Position(secs_of(pts_us)));
+                        self.events
+                            .push_back(PacketEvent::Position(secs_of(pts_us)));
                     }
                 }
                 SinkEvent::Ended => {
                     self.video_ended = true;
-                    self.events.push_back(PacketEvent::Note("video ended".into()));
+                    self.events
+                        .push_back(PacketEvent::Note("video ended".into()));
                 }
             }
         }
@@ -287,9 +291,13 @@ impl<S: PacketSink> PacketPlayer<S> {
             self.events
                 .push_back(PacketEvent::Position(secs_of(self.position_us)));
         }
-        if self.demux_done && !self.audio_ended && self.audio.as_ref().is_some_and(|a| a.is_drained()) {
+        if self.demux_done
+            && !self.audio_ended
+            && self.audio.as_ref().is_some_and(|a| a.is_drained())
+        {
             self.audio_ended = true;
-            self.events.push_back(PacketEvent::Note("audio ended".into()));
+            self.events
+                .push_back(PacketEvent::Note("audio ended".into()));
         }
         if self.demux_done && self.video_ended && self.audio_ended {
             self.finished = true;
@@ -332,8 +340,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.first_presented = self.sink.is_none();
         self.position_us = (secs * 1_000_000.0) as i64;
         self.events.push_back(PacketEvent::Position(secs));
-        self.events
-            .push_back(PacketEvent::Note(format!("seek to {secs:.1} s, decoders reset")));
+        self.events.push_back(PacketEvent::Note(format!(
+            "seek to {secs:.1} s, decoders reset"
+        )));
         Ok(())
     }
 
@@ -526,7 +535,9 @@ mod tests {
             if !l.offered.is_empty() && !l.started {
                 l.started = true;
                 out.push(SinkEvent::Started);
-                out.push(SinkEvent::FirstPresented { pts_us: l.offered[0] });
+                out.push(SinkEvent::FirstPresented {
+                    pts_us: l.offered[0],
+                });
             }
             if l.finished {
                 out.push(SinkEvent::Ended);
@@ -584,8 +595,17 @@ mod tests {
         let l = log.lock().unwrap();
         assert_eq!(l.offered.len(), 10);
         assert!(l.offered.windows(2).all(|w| w[0] < w[1]));
-        assert!(matches!(events.last(), Some(PacketEvent::Ended)), "{events:?}");
-        assert_eq!(events.iter().filter(|e| matches!(e, PacketEvent::Ended)).count(), 1);
+        assert!(
+            matches!(events.last(), Some(PacketEvent::Ended)),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, PacketEvent::Ended))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -617,7 +637,10 @@ mod tests {
         }
         p.seek(120.0).unwrap();
         let events = run(&mut p);
-        assert_eq!(seeks.lock().unwrap().as_slice(), &[Duration::from_secs(120)]);
+        assert_eq!(
+            seeks.lock().unwrap().as_slice(),
+            &[Duration::from_secs(120)]
+        );
         assert_eq!(log.lock().unwrap().resets, 1);
         let notes: Vec<_> = events
             .iter()
@@ -626,8 +649,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(notes.contains(&"seek to 120.0 s, decoders reset"), "{notes:?}");
-        assert!(events.iter().any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0)));
+        assert!(
+            notes.contains(&"seek to 120.0 s, decoders reset"),
+            "{notes:?}"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0)));
     }
 
     #[test]
@@ -656,7 +684,10 @@ mod tests {
         let mut p: PacketPlayer<FakeSink> = PacketPlayer::new(d, 0, None, Some((1, audio())));
         let events = run(&mut p);
         assert!(events.iter().any(|e| matches!(e, PacketEvent::Position(_))));
-        assert!(matches!(events.last(), Some(PacketEvent::Ended)), "{events:?}");
+        assert!(
+            matches!(events.last(), Some(PacketEvent::Ended)),
+            "{events:?}"
+        );
     }
 
     #[test]

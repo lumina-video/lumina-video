@@ -924,7 +924,10 @@ mod cpal_impl {
 
         #[test]
         fn the_device_delay_counts_interleaved_samples_still_queued_in_the_server() {
-            assert_eq!(device_delay_samples(Duration::from_millis(250), 96_000), 24_000);
+            assert_eq!(
+                device_delay_samples(Duration::from_millis(250), 96_000),
+                24_000
+            );
             assert_eq!(device_delay_samples(Duration::ZERO, 96_000), 0);
             assert_eq!(device_delay_samples(Duration::from_micros(10), 2), 0);
         }

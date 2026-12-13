@@ -19,7 +19,11 @@ use poll_promise::Promise;
 use crate::audio::AudioHandle;
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
@@ -30,7 +34,11 @@ use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, V
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AudioSelectionRoute {
@@ -41,7 +49,11 @@ pub(crate) enum AudioSelectionRoute {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 pub(crate) fn audio_selection_route(
     has_audio_worker: bool,
@@ -56,7 +68,11 @@ pub(crate) fn audio_selection_route(
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
     to.set_volume(from.volume());
@@ -123,13 +139,21 @@ pub struct CorePlayer {
     /// Audio decode/playback thread (macOS FFmpeg audio)
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     audio_thread: Option<AudioThread>,
     audio_output: crate::audio_passthrough::AudioOutputCaps,
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
     /// Whether the player has completed initialization
@@ -170,13 +194,21 @@ impl CorePlayer {
             audio_handle,
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             passthrough: None,
             initialized: false,
@@ -222,13 +254,21 @@ impl CorePlayer {
             audio_handle,
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             passthrough: None,
             initialized: true,
@@ -249,7 +289,11 @@ impl CorePlayer {
 
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     pub fn set_passthrough_output(
         &mut self,
@@ -469,7 +513,11 @@ impl CorePlayer {
                 // Start FFmpeg audio thread on macOS if decoder doesn't handle audio
                 #[cfg(all(
                     feature = "ffmpeg",
-                    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                    any(
+                        all(target_os = "linux", feature = "device-audio"),
+                        target_os = "macos",
+                        target_os = "windows"
+                    )
                 ))]
                 if !uses_native_audio {
                     if let Some(audio_thread) = AudioThread::with_passthrough(
@@ -536,7 +584,11 @@ impl CorePlayer {
             };
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
@@ -563,7 +615,11 @@ impl CorePlayer {
             };
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.play();
@@ -581,7 +637,11 @@ impl CorePlayer {
             };
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.pause();
@@ -601,7 +661,11 @@ impl CorePlayer {
 
             #[cfg(all(
                 feature = "ffmpeg",
-                any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             ))]
             if let Some(ref audio_thread) = self.audio_thread {
                 audio_thread.seek(position);
@@ -903,7 +967,11 @@ impl CorePlayer {
     pub fn select_audio_track(&mut self, index: u32) {
         #[cfg(all(
             feature = "ffmpeg",
-            any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
         ))]
         if let Some(ref audio_thread) = self.audio_thread {
             if audio_selection_route(true, self.audio_handle.is_available())
@@ -939,7 +1007,11 @@ impl CorePlayer {
         }
         #[cfg(all(
             feature = "ffmpeg",
-            any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
         ))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.set_speed(speed);
@@ -982,7 +1054,11 @@ impl CorePlayer {
         }
         #[cfg(all(
             feature = "ffmpeg",
-            any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
         ))]
         if let Some(ref audio_thread) = self.audio_thread {
             audio_thread.stop();
@@ -1121,7 +1197,11 @@ mod tests {
 
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     #[test]
     fn an_unavailable_audio_worker_owns_the_selection_and_drops_it() {
@@ -1141,7 +1221,11 @@ mod tests {
 
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     #[test]
     fn gain_set_before_the_audio_worker_starts_carries_over() {

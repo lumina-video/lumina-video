@@ -1784,7 +1784,11 @@ mod tests {
 
     fn fake_providers(info: ContainerInfo, seek_works: bool) -> Arc<MediaProviders> {
         Arc::new(MediaProviders {
-            demuxer: Arc::new(FakeDemuxerProvider { info, seek_works, first_key_at: 0 }),
+            demuxer: Arc::new(FakeDemuxerProvider {
+                info,
+                seek_works,
+                first_key_at: 0,
+            }),
             hardware_video: Vec::new(),
             software_video: Arc::new(FakeVideoProvider),
             audio: Arc::new(FakeAudioProvider),
@@ -2067,7 +2071,10 @@ mod tests {
         decoder.key_interval_packets = 200;
         assert_eq!(decoder.silent_packet_limit(), 400);
         decoder.key_interval_packets = 5;
-        assert_eq!(decoder.silent_packet_limit(), HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT);
+        assert_eq!(
+            decoder.silent_packet_limit(),
+            HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT
+        );
     }
 
     #[test]

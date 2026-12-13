@@ -333,8 +333,11 @@ fn is_live_tuner_location(location: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("http") {
         return false;
     }
-    rest.split_once('?')
-        .is_some_and(|(_, query)| query.split('&').any(|p| p.starts_with("freq=") || p.starts_with("msys=")))
+    rest.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|p| p.starts_with("freq=") || p.starts_with("msys="))
+    })
 }
 
 impl DemuxerProvider for FfmpegDemuxerProvider {
@@ -1174,7 +1177,11 @@ fn ass_text(line: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    fn streams_with_parameters(file: &std::path::Path, analyze_us: u64, probe_bytes: u64) -> (usize, usize) {
+    fn streams_with_parameters(
+        file: &std::path::Path,
+        analyze_us: u64,
+        probe_bytes: u64,
+    ) -> (usize, usize) {
         let mut options = ffmpeg::Dictionary::new();
         options.set("analyzeduration", &analyze_us.to_string());
         options.set("probesize", &probe_bytes.to_string());
@@ -1203,14 +1210,38 @@ mod tests {
     }
 
     fn late_audio_ts(late_secs: f64) -> Option<std::path::PathBuf> {
-        let path = std::env::temp_dir().join(format!("lumina-live-probe-{}.ts", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("lumina-live-probe-{}.ts", std::process::id()));
         let ok = std::process::Command::new("ffmpeg")
             .args(["-loglevel", "error", "-y"])
-            .args(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=6"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=25:duration=6",
+            ])
             .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
-            .args(["-itsoffset", &late_secs.to_string(), "-f", "lavfi", "-i", "sine=frequency=880:duration=5"])
+            .args([
+                "-itsoffset",
+                &late_secs.to_string(),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=5",
+            ])
             .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
-            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "mp2", "-f", "mpegts"])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "24",
+                "-c:a",
+                "mp2",
+                "-f",
+                "mpegts",
+            ])
             .arg(&path)
             .status()
             .ok()?
@@ -1219,17 +1250,27 @@ mod tests {
     }
 
     #[test]
-    fn the_live_probe_still_finds_a_second_audio_track_that_starts_a_pmt_repeat_after_the_first_key_frame() {
+    fn the_live_probe_still_finds_a_second_audio_track_that_starts_a_pmt_repeat_after_the_first_key_frame(
+    ) {
         let Some(file) = late_audio_ts(1.2) else {
             eprintln!("skipped: no ffmpeg");
             return;
         };
         ffmpeg::init().unwrap();
-        let found = streams_with_parameters(&file, super::live_analyze_us(), super::live_probe_bytes());
+        let found =
+            streams_with_parameters(&file, super::live_analyze_us(), super::live_probe_bytes());
         let too_short = streams_with_parameters(&file, 500_000, 500_000);
         let _ = std::fs::remove_file(&file);
-        assert_eq!(found, (1, 2), "derived probe {} us", super::live_analyze_us());
-        assert!(too_short.1 < 2, "a 0.5 s probe should miss the late track: {too_short:?}");
+        assert_eq!(
+            found,
+            (1, 2),
+            "derived probe {} us",
+            super::live_analyze_us()
+        );
+        assert!(
+            too_short.1 < 2,
+            "a 0.5 s probe should miss the late track: {too_short:?}"
+        );
     }
 
     #[test]

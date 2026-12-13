@@ -68,7 +68,12 @@ impl PacketAudio {
             Some(OUTPUT_RATE),
             OUTPUT_CHANNELS,
         )?;
-        Ok(PacketAudio::new(decoder, producer, handle, Box::new(player)))
+        Ok(PacketAudio::new(
+            decoder,
+            producer,
+            handle,
+            Box::new(player),
+        ))
     }
 
     pub fn handle(&self) -> &AudioHandle {
@@ -153,7 +158,11 @@ impl PacketAudio {
         target_os = "windows",
         target_os = "android"
     ))]
-    pub fn open_null(decoder: Box<dyn AudioDecode>, handle: AudioHandle, speed: f32) -> PacketAudio {
+    pub fn open_null(
+        decoder: Box<dyn AudioDecode>,
+        handle: AudioHandle,
+        speed: f32,
+    ) -> PacketAudio {
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(Self::ring_config());
         let output = NullOutput::spawn(consumer, handle.clone(), speed);
         PacketAudio::new(decoder, producer, handle, Box::new(output))
@@ -369,7 +378,10 @@ mod tests {
             },
         ]);
         a.push(&packet()).unwrap();
-        assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_millis(1500)));
+        assert_eq!(
+            a.handle().audio_base_pts(),
+            Some(Duration::from_millis(1500))
+        );
         assert_eq!(a.fill_level(), 2048 * 2);
         assert!(a.has_room());
     }

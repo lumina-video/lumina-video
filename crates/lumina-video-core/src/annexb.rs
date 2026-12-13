@@ -221,7 +221,9 @@ mod tests {
     use super::*;
 
     fn avcc() -> Vec<u8> {
-        vec![1, 100, 0, 31, 0xff, 0xe1, 0, 3, 0x67, 1, 2, 1, 0, 2, 0x68, 9, 0xfd, 0xfc]
+        vec![
+            1, 100, 0, 31, 0xff, 0xe1, 0, 3, 0x67, 1, 2, 1, 0, 2, 0x68, 9, 0xfd, 0xfc,
+        ]
     }
 
     #[test]

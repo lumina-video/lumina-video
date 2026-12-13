@@ -16,10 +16,12 @@
 // === Universal modules (compile on all targets including wasm32) ===
 
 pub mod abr;
-pub mod annexb;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
+pub mod annexb;
 pub mod audio;
+pub mod audio_passthrough;
+pub mod audio_policy;
 #[cfg(any(
     target_os = "macos",
     target_os = "android",
@@ -27,8 +29,6 @@ pub mod audio;
     all(target_os = "linux", feature = "device-audio")
 ))]
 pub(crate) mod audio_pump;
-pub mod audio_passthrough;
-pub mod audio_policy;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;

@@ -14,7 +14,11 @@ use parking_lot::{Condvar, Mutex};
 use crate::audio::AudioHandle;
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 use crate::audio_decoder::AudioDecoder;
 use crate::sync_metrics::{StallType, SyncMetrics};
@@ -785,7 +789,11 @@ fn decode_loop<D: VideoDecoderBackend>(
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 pub struct AudioThread {
     /// Handle to the audio thread
@@ -800,7 +808,11 @@ pub struct AudioThread {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl AudioThread {
     /// Creates and starts a new audio decode thread.
@@ -930,7 +942,11 @@ impl AudioThread {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl Drop for AudioThread {
     fn drop(&mut self) {
@@ -944,7 +960,11 @@ impl Drop for AudioThread {
 /// Processes a single audio command. Returns the result to apply.
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 struct AudioCommandContext<'a> {
     media: &'a Option<crate::media_info::MediaInfoHandle>,
@@ -953,7 +973,11 @@ struct AudioCommandContext<'a> {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 trait AudioSource {
     fn seek(&mut self, position: Duration) -> Result<(), String>;
@@ -964,7 +988,11 @@ trait AudioSource {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl AudioSource for AudioDecoder {
     fn seek(&mut self, position: Duration) -> Result<(), String> {
@@ -986,7 +1014,11 @@ impl AudioSource for AudioDecoder {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 trait AudioTransport {
     fn play(&mut self);
@@ -995,7 +1027,11 @@ trait AudioTransport {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl AudioTransport for crate::audio::AudioPlayer {
     fn play(&mut self) {
@@ -1009,18 +1045,30 @@ impl AudioTransport for crate::audio::AudioPlayer {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 struct AudioWorkerState {
     resume_at: Option<Duration>,
@@ -1032,7 +1080,11 @@ struct AudioWorkerState {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl AudioWorkerState {
     fn new() -> Self {
@@ -1095,7 +1147,11 @@ impl AudioWorkerState {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 fn process_audio_command<P: AudioTransport, D: AudioSource>(
     cmd: DecodeCommand,
@@ -1156,7 +1212,11 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 fn publish_accepted_audio_track(
     accepted: bool,
@@ -1174,7 +1234,11 @@ fn publish_accepted_audio_track(
 /// The main audio thread function - creates player and runs decode loop.
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 struct PcmResume {
     track: Option<u32>,
@@ -1185,7 +1249,11 @@ struct PcmResume {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 fn run_passthrough(
     url: &str,
@@ -1216,7 +1284,11 @@ fn run_passthrough(
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 fn audio_thread_main(
     url: String,
@@ -3179,7 +3251,11 @@ impl Default for FrameScheduler {
 mod tests {
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     mod audio_worker {
         use super::super::*;
@@ -3463,7 +3539,11 @@ mod tests {
 
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     #[test]
     fn an_audio_track_is_published_only_after_the_audio_worker_accepts_it() {
@@ -3479,7 +3559,11 @@ mod tests {
 
     #[cfg(all(
         feature = "ffmpeg",
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     #[test]
     fn the_audio_clock_after_a_seek_at_double_speed_follows_the_device_rate() {
@@ -3496,10 +3580,12 @@ mod tests {
             pts: Duration::from_secs(10),
         };
         let mut feed = crate::ring_feed::RingFeed::new(
-            crate::audio_ring_buffer::audio_ring_buffer(crate::audio_ring_buffer::RingBufferConfig {
-                capacity_samples: 1 << 10,
-                prefill_samples: 0,
-            })
+            crate::audio_ring_buffer::audio_ring_buffer(
+                crate::audio_ring_buffer::RingBufferConfig {
+                    capacity_samples: 1 << 10,
+                    prefill_samples: 0,
+                },
+            )
             .0,
             handle.clone(),
             device_rate,
