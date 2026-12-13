@@ -62,6 +62,17 @@ pub fn alsa_output_id(pcm: &str) -> String {
     format!("alsa:{playable}")
 }
 
+pub fn find_output_id(needle: &str) -> Option<String> {
+    find_in(needle, &output_devices())
+}
+
+fn find_in(needle: &str, listed: &[OutputDevice]) -> Option<String> {
+    let exact = listed.iter().find(|d| d.id == needle || d.id.ends_with(&format!(":{needle}")));
+    exact
+        .or_else(|| listed.iter().find(|d| d.id.contains(needle)))
+        .map(|d| d.id.clone())
+}
+
 pub fn choose_device_id<'a>(wanted: Option<&str>, listed: &'a [OutputDevice]) -> Option<&'a OutputDevice> {
     wanted.and_then(|w| listed.iter().find(|d| d.id == w))
 }
@@ -174,6 +185,17 @@ mod tests {
         assert_eq!(alsa_output_id("hw:CARD=vc4hdmi0,DEV=0"), "alsa:plughw:CARD=vc4hdmi0,DEV=0");
         assert_eq!(alsa_output_id("plughw:CARD=x,DEV=0"), "alsa:plughw:CARD=x,DEV=0");
         assert_eq!(alsa_output_id("default"), "alsa:default");
+    }
+
+    #[test]
+    fn a_server_node_name_finds_the_device_whose_id_ends_with_it() {
+        let l = vec![
+            OutputDevice { id: "pipewire:alsa_output.hdmi".into(), name: "HDMI".into(), is_default: false },
+            OutputDevice { id: "pipewire:tvb-null".into(), name: "Null".into(), is_default: false },
+        ];
+        assert_eq!(find_in("tvb-null", &l).as_deref(), Some("pipewire:tvb-null"));
+        assert_eq!(find_in("hdmi", &l).as_deref(), Some("pipewire:alsa_output.hdmi"));
+        assert_eq!(find_in("gone", &l), None);
     }
 
     #[test]
