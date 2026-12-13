@@ -125,6 +125,7 @@ impl PacketAudio {
     pub fn finish(&mut self) -> Result<(), MediaError> {
         self.decoder.drain();
         self.drain_decoder()?;
+        self.feed.finish();
         self.ended = true;
         Ok(())
     }
@@ -464,6 +465,37 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(a.position(), paused);
         assert!(a.metrics().total_read > 0);
+    }
+
+    #[test]
+    fn a_tail_shorter_than_the_prefill_still_plays_out_after_finish() {
+        let (producer, mut consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let decoder = Fake {
+            blocks: Arc::new(Mutex::new(
+                vec![Block {
+                    pts: Duration::from_secs(59),
+                    frames: 100,
+                }]
+                .into(),
+            )),
+            flushes: Arc::new(Mutex::new(0)),
+        };
+        let mut a = PacketAudio::new(
+            Box::new(decoder),
+            producer,
+            AudioHandle::new(),
+            Box::new(Log::default()),
+        );
+        a.flush();
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        a.push(&packet()).unwrap();
+        a.finish().unwrap();
+        let mut got = 0;
+        while let ReadSample::Sample(_) = consumer.read_sample() {
+            got += 1;
+        }
+        assert_eq!(got, 200);
+        assert!(a.is_drained());
     }
 
     #[test]

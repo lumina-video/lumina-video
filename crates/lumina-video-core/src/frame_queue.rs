@@ -1444,7 +1444,11 @@ fn audio_thread_main(
                 samples
             }
             Ok(None) => {
-                state.on_empty_decode(decoder.is_eof());
+                let eof = decoder.is_eof();
+                if eof {
+                    feed.finish();
+                }
+                state.on_empty_decode(eof);
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }

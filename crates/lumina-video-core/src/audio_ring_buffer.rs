@@ -202,6 +202,10 @@ impl RingBufferProducer {
         s.flush_generation.fetch_add(1, Ordering::Release);
     }
 
+    pub fn release_prefill(&self) {
+        self.shared.prefilled.store(true, Ordering::Release);
+    }
+
     pub fn queue_rate(&self, speed: f32) -> bool {
         let s = &self.shared;
         let tail = s.rate_tail.load(Ordering::Relaxed);
