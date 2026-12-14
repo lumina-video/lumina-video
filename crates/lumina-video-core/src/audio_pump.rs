@@ -186,3 +186,125 @@ impl OutputPump {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::WallClock;
+    use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig, RingBufferProducer};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const RATE: u64 = 48_000;
+    const CHANNELS: u64 = 2;
+
+    struct FakeWall(AtomicU64);
+
+    impl FakeWall {
+        fn advance(&self, us: u64) {
+            self.0.fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    impl WallClock for FakeWall {
+        fn now_us(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    struct Rig {
+        wall: Arc<FakeWall>,
+        handle: AudioHandle,
+        pump: OutputPump,
+        producer: RingBufferProducer,
+        started_us: u64,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let wall = Arc::new(FakeWall(AtomicU64::new(1_000_000)));
+            let handle = AudioHandle::with_wall_clock(wall.clone());
+            handle.set_audio_format(RATE as u32, CHANNELS as u32);
+            handle.set_audio_base_pts(Duration::ZERO);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 20,
+                prefill_samples: 2,
+            });
+            let pump = OutputPump::new(consumer, handle.clone(), 2);
+            handle.start_playback_epoch();
+            let started_us = wall.0.load(Ordering::Relaxed);
+            Self {
+                wall,
+                handle,
+                pump,
+                producer,
+                started_us,
+            }
+        }
+
+        fn feed_ms(&self, ms: u64) {
+            let samples = (RATE * CHANNELS * ms / 1000) as usize;
+            self.producer.write(&vec![0.25f32; samples]);
+        }
+
+        fn callback_ms(&mut self, ms: u64) {
+            let samples = (RATE * CHANNELS * ms / 1000) as usize;
+            self.pump.fill_with(&mut vec![0.0f32; samples], true, |s| s);
+        }
+
+        fn wall_elapsed(&self) -> Duration {
+            Duration::from_micros(self.wall.0.load(Ordering::Relaxed) - self.started_us)
+        }
+
+        fn tolerance(&self) -> Duration {
+            Duration::from_millis(250) + self.handle.output_delay()
+        }
+    }
+
+    #[test]
+    fn a_sink_that_consumes_in_bursts_never_moves_the_clock_faster_than_wall_time() {
+        let mut rig = Rig::new();
+        rig.pump.set_device_delay(Duration::from_millis(14), 14 * 96);
+        for second in 0..120u64 {
+            rig.feed_ms(6_000);
+            rig.callback_ms(6_000);
+            rig.wall.advance(1_000_000);
+            let position = rig.handle.position();
+            let wall = rig.wall_elapsed();
+            assert!(
+                position <= wall + rig.tolerance(),
+                "after {second} s of wall time the clock reads {position:?} against {wall:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sink_that_underruns_every_callback_counts_events_and_not_samples() {
+        let mut rig = Rig::new();
+        let callbacks = 3_000u64;
+        for _ in 0..callbacks {
+            rig.feed_ms(2);
+            rig.callback_ms(10);
+            rig.wall.advance(10_000);
+        }
+        let position = rig.handle.position();
+        let wall = rig.wall_elapsed();
+        assert!(position <= wall + rig.tolerance(), "{position:?} against {wall:?}");
+        assert_eq!(rig.pump.consumer.metrics().stall_count, callbacks);
+        assert_eq!(rig.handle.underruns(), callbacks);
+    }
+
+    #[test]
+    fn a_long_dry_spell_is_one_underrun_however_many_callbacks_it_lasts() {
+        let mut rig = Rig::new();
+        rig.feed_ms(20);
+        rig.callback_ms(40);
+        for _ in 0..500 {
+            rig.callback_ms(10);
+            rig.wall.advance(10_000);
+        }
+        assert_eq!(rig.pump.consumer.metrics().stall_count, 1);
+        assert_eq!(rig.handle.underruns(), 1);
+    }
+}

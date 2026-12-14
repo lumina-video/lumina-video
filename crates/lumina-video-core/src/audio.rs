@@ -50,7 +50,24 @@ pub struct AudioHandle {
     inner: Arc<AudioHandleInner>,
 }
 
+pub trait WallClock: Send + Sync {
+    fn now_us(&self) -> u64;
+}
+
+struct SystemWallClock;
+
+impl WallClock for SystemWallClock {
+    fn now_us(&self) -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64
+    }
+}
+
 struct AudioHandleInner {
+    wall: Arc<dyn WallClock>,
     /// Volume level (0-100)
     volume: AtomicU32,
     /// Whether audio is muted
@@ -125,8 +142,13 @@ pub struct AudioOutputReport {
 impl AudioHandle {
     /// Creates a new audio handle.
     pub fn new() -> Self {
+        Self::with_wall_clock(Arc::new(SystemWallClock))
+    }
+
+    pub fn with_wall_clock(wall: Arc<dyn WallClock>) -> Self {
         Self {
             inner: Arc::new(AudioHandleInner {
+                wall,
                 volume: AtomicU32::new(100),
                 muted: AtomicBool::new(false),
                 available: AtomicBool::new(false),
@@ -536,16 +558,10 @@ impl AudioHandle {
     /// Resets samples_played to 0 so we only count samples from this point forward,
     /// avoiding drift from samples played while waiting for video's first frame.
     pub fn start_playback_epoch(&self) {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        // Reset sample counter - only count samples from epoch start
         self.inner.samples_played.store(0, Ordering::Release);
         self.reset_speed_anchor();
 
-        let now_us = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
+        let now_us = self.inner.wall.now_us();
         self.inner
             .playback_epoch_us
             .store(now_us, Ordering::Release);
