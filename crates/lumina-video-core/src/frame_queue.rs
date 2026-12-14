@@ -1638,7 +1638,6 @@ const STALE_GAP_THRESHOLD: Duration = Duration::from_secs(10);
 const MAX_FORCED_RESYNCS_PER_WINDOW: u32 = 2;
 /// Lead target after a discontinuity rebase.
 const OFFSET_REBASE_TARGET_LEAD: Duration = Duration::from_millis(150);
-const AUDIO_START_HOLD_LIMIT: Duration = Duration::from_secs(10);
 /// Minimum stable lead required before applying a one-shot rebase.
 const OFFSET_REBASE_MIN_LEAD: Duration = Duration::from_millis(2500);
 /// Consecutive stable reject samples required before rebasing.
@@ -2048,16 +2047,12 @@ impl FrameScheduler {
                     // Return playback_start_position to hold video at first frame
                     // while waiting for audio to buffer and start.
                     // This prevents video from racing ahead of audio.
-                    let elapsed = self
-                        .playback_start_time
-                        .map(|t| t.elapsed())
-                        .unwrap_or(Duration::ZERO);
-                    if elapsed < AUDIO_START_HOLD_LIMIT && audio.status().error.is_none() {
+                    if audio.status().error.is_none() {
                         return self.playback_start_position;
                     }
                     tracing::warn!(
-                        "sync_position: audio not started after {:?}ms, falling back to wall-clock",
-                        elapsed.as_millis()
+                        "sync_position: audio failed to start, falling back to wall-clock: {:?}",
+                        audio.status().error
                     );
                 }
             }

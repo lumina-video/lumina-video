@@ -320,8 +320,6 @@ pub struct MediaVideoDecoder {
     path_handle: crate::decode_path::DecodePathHandle,
     hardware_errors: u32,
     hardware_silent_packets: u32,
-    hardware_silent_since: Option<Instant>,
-    hardware_silence_floor: Duration,
     key_seen: bool,
     packets_since_key: u32,
     key_interval_packets: u32,
@@ -338,7 +336,6 @@ const PACING_SLICE: Duration = Duration::from_millis(10);
 const HARDWARE_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const H264_MAX_DPB_FRAMES: u32 = 16;
 const HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT: u32 = 3 * H264_MAX_DPB_FRAMES;
-const HARDWARE_MIN_SILENCE: Duration = Duration::from_secs(2);
 
 fn pacing_wait(
     anchor: Option<(Instant, Duration)>,
@@ -458,8 +455,6 @@ impl MediaVideoDecoder {
             path,
             hardware_errors: 0,
             hardware_silent_packets: 0,
-            hardware_silent_since: None,
-            hardware_silence_floor: HARDWARE_MIN_SILENCE,
             key_seen: false,
             packets_since_key: 0,
             key_interval_packets: 0,
@@ -798,16 +793,20 @@ impl MediaVideoDecoder {
     }
 
     fn silent_packet_limit(&self) -> u32 {
+        if self.key_interval_packets == 0 {
+            return u32::MAX;
+        }
         HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT.max(self.key_interval_packets.saturating_mul(2))
     }
 
-    fn note_packet_sent(&mut self, keyframe: bool) -> Result<(), VideoError> {
+    fn note_packet_sent(&mut self, packet: &Packet) -> Result<(), VideoError> {
+        let keyframe = packet.keyframe;
         if self.path.is_software() {
             return Ok(());
         }
         if keyframe {
-            if self.key_seen && self.packets_since_key > 0 {
-                self.key_interval_packets = self.packets_since_key;
+            if self.key_seen {
+                self.key_interval_packets = self.packets_since_key.saturating_add(1);
             }
             self.key_seen = true;
             self.packets_since_key = 0;
@@ -817,16 +816,8 @@ impl MediaVideoDecoder {
         if !self.key_seen {
             return Ok(());
         }
-        if self.hardware_silent_packets == 0 {
-            self.hardware_silent_since = Some(Instant::now());
-        }
         self.hardware_silent_packets += 1;
-        let silent_for = self
-            .hardware_silent_since
-            .map_or(Duration::ZERO, |t| t.elapsed());
-        if self.hardware_silent_packets >= self.silent_packet_limit()
-            && silent_for >= self.hardware_silence_floor
-        {
+        if self.hardware_silent_packets >= self.silent_packet_limit() {
             return self.hand_over_to_software(format!(
                 "no frame after {} packets",
                 self.hardware_silent_packets
@@ -905,7 +896,7 @@ impl MediaVideoDecoder {
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
                             }
-                            self.note_packet_sent(p.keyframe)?;
+                            self.note_packet_sent(&p)?;
                         }
                         Some(p) => self.subtitle_packet(&p),
                         None => {
@@ -1466,6 +1457,7 @@ mod tests {
         seek_works: bool,
         read_count: u64,
         first_key_at: u64,
+        key_every: u64,
         active: Arc<std::sync::Mutex<Vec<usize>>>,
     }
 
@@ -1485,7 +1477,8 @@ mod tests {
                 pts: Some(self.read_count as i64 * 40),
                 dts: None,
                 duration: 40,
-                keyframe: self.read_count >= self.first_key_at,
+                keyframe: self.read_count >= self.first_key_at
+                    && (self.read_count - self.first_key_at) % self.key_every == 0,
                 payload: Box::new(BytesPayload(vec![0u8; 64])),
             }))
         }
@@ -1792,6 +1785,7 @@ mod tests {
         info: ContainerInfo,
         seek_works: bool,
         first_key_at: u64,
+        key_every: u64,
     }
 
     impl crate::media_backend::DemuxerProvider for FakeDemuxerProvider {
@@ -1805,6 +1799,7 @@ mod tests {
                 seek_works: self.seek_works,
                 read_count: 0,
                 first_key_at: self.first_key_at,
+                key_every: self.key_every,
                 active: Arc::new(std::sync::Mutex::new(vec![first])),
             }))
         }
@@ -1816,6 +1811,7 @@ mod tests {
                 info,
                 seek_works,
                 first_key_at: 0,
+                key_every: 1,
             }),
             hardware_video: Vec::new(),
             software_video: Arc::new(FakeVideoProvider),
@@ -1968,6 +1964,7 @@ mod tests {
                 info: two_variant_info(),
                 seek_works: true,
                 first_key_at: join_at,
+                key_every: 1,
             }),
             hardware_video: vec![Arc::new(FlakyHardwareProvider {
                 warmup_packets: 0,
@@ -2080,7 +2077,6 @@ mod tests {
     fn a_hardware_decoder_that_stops_producing_frames_hands_over_to_software() {
         let mut decoder =
             MediaVideoDecoder::open("fake://vod", flaky_providers(None, Some(3))).expect("open");
-        decoder.hardware_silence_floor = Duration::ZERO;
         let pts = pull_pts(&mut decoder, 10);
         assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
         let info = decoder.decode_path();
@@ -2111,9 +2107,10 @@ mod tests {
                 info: two_variant_info(),
                 seek_works: true,
                 first_key_at: 0,
+                key_every: 100,
             }),
             hardware_video: vec![Arc::new(FlakyHardwareProvider {
-                warmup_packets: 2 * HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT,
+                warmup_packets: 120,
                 frames_before_failure: None,
                 stall_after: None,
             })],
