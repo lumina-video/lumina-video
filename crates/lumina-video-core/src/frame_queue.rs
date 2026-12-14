@@ -1154,6 +1154,10 @@ struct AudioWorkerState {
     )
 ))]
 impl AudioWorkerState {
+    fn gave_up_before_first_sample(&self, feed: &crate::ring_feed::RingFeed) -> bool {
+        !self.playing && !self.seeking && feed.awaiting_first()
+    }
+
     fn new() -> Self {
         Self {
             resume_at: None,
@@ -1571,11 +1575,17 @@ fn audio_thread_main(
                     handle.update_status(|s| s.ended = true);
                 }
                 state.on_empty_decode(eof);
+                if state.gave_up_before_first_sample(&feed) {
+                    handle.report_start_failure("the audio stream produced no samples");
+                }
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
             Err(e) => {
                 tracing::error!("Audio decode error: {}", e);
+                if feed.awaiting_first() {
+                    handle.report_start_failure(format!("audio decode failed before the first sample: {e}"));
+                }
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
@@ -1583,6 +1593,7 @@ fn audio_thread_main(
 
         // Write decoded samples to ring buffer
         feed.write(&samples);
+        handle.set_sink_silent(feed.sink_consumed_nothing().is_some());
         handle.feed_meter(&samples.data, samples.channels);
 
         // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
@@ -2047,7 +2058,7 @@ impl FrameScheduler {
                     // Return playback_start_position to hold video at first frame
                     // while waiting for audio to buffer and start.
                     // This prevents video from racing ahead of audio.
-                    if audio.status().error.is_none() {
+                    if !audio.start_failed() {
                         return self.playback_start_position;
                     }
                     tracing::warn!(
@@ -3695,6 +3706,26 @@ mod tests {
         }
 
         #[test]
+        fn an_audio_worker_that_gave_up_before_any_sample_says_so() {
+            let rig = Rig::new();
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            for _ in 0..MAX_EMPTY_DECODES_NORMAL {
+                state.on_empty_decode(false);
+            }
+            let mut feed = rig.feed;
+            feed.flush();
+            assert!(state.gave_up_before_first_sample(&feed));
+            feed.write(&crate::audio::AudioSamples {
+                data: vec![0.0; 4],
+                sample_rate: RATE,
+                channels: 2,
+                pts: Duration::ZERO,
+            });
+            assert!(!state.gave_up_before_first_sample(&feed));
+        }
+
+        #[test]
         fn a_terminal_eof_after_a_seek_stops_the_worker_until_the_next_command() {
             let mut state = AudioWorkerState::new();
             state.playing = true;
@@ -3983,6 +4014,65 @@ mod tests {
         }
         let shown = rig.present().unwrap();
         assert!(shown.abs_diff(rig.audio.position_for_sync()) <= STEP, "{shown:?}");
+    }
+
+    fn start_late_rig() -> (Rig, Duration) {
+        let first = Duration::from_millis(36_000);
+        let mut rig = Rig::new(first, first);
+        rig.audio.clear_audio_base_pts();
+        rig.decode(120);
+        assert_eq!(rig.present(), Some(first));
+        rig.scheduler.playback_start_time =
+            Some(std::time::Instant::now() - Duration::from_millis(1_500));
+        (rig, first)
+    }
+
+    fn assert_video_advances(rig: &mut Rig, first: Duration) {
+        std::thread::sleep(Duration::from_millis(700));
+        let mut shown = first;
+        for _ in 0..40 {
+            shown = rig.present().unwrap();
+        }
+        assert!(shown >= first + Duration::from_millis(500), "video still held at {shown:?}");
+    }
+
+    #[test]
+    fn video_holds_while_the_audio_has_reported_nothing() {
+        let (mut rig, first) = start_late_rig();
+        std::thread::sleep(Duration::from_millis(700));
+        let shown = rig.present().unwrap();
+        assert!(shown <= first + Duration::from_millis(500), "video ran to {shown:?}");
+    }
+
+    #[test]
+    fn a_sink_that_never_calls_back_releases_the_video_through_the_audio_report() {
+        let (mut rig, first) = start_late_rig();
+        rig.audio.set_sink_silent(true);
+        assert_video_advances(&mut rig, first);
+    }
+
+    #[test]
+    fn a_sink_that_starts_reading_again_holds_the_video_for_the_audio_clock() {
+        let (mut rig, first) = start_late_rig();
+        rig.audio.set_sink_silent(true);
+        rig.audio.set_sink_silent(false);
+        std::thread::sleep(Duration::from_millis(700));
+        let shown = rig.present().unwrap();
+        assert!(shown <= first + Duration::from_millis(500), "video ran to {shown:?}");
+    }
+
+    #[test]
+    fn a_device_error_releases_the_video_through_the_audio_report() {
+        let (mut rig, first) = start_late_rig();
+        rig.audio.report_start_failure("the output took no audio");
+        assert_video_advances(&mut rig, first);
+    }
+
+    #[test]
+    fn a_stream_without_decodable_audio_releases_the_video_through_the_audio_report() {
+        let (mut rig, first) = start_late_rig();
+        rig.audio.update_status(|s| s.ended = true);
+        assert_video_advances(&mut rig, first);
     }
 
     #[test]

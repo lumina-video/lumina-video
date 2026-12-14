@@ -84,6 +84,7 @@ struct AudioHandleInner {
     /// True when cpal callback detects sustained ring buffer underrun.
     /// Set by cpal callback (audio thread), read by FrameScheduler (UI thread).
     audio_stalled: AtomicBool,
+    sink_silent: AtomicBool,
     bitstream: AtomicBool,
     speed_bits: AtomicU32,
     media_elapsed_q16: AtomicU64,
@@ -139,6 +140,7 @@ impl AudioHandle {
                 timeline_origin_us_plus1: AtomicU64::new(0),
                 native_position_us: AtomicU64::new(0),
                 audio_stalled: AtomicBool::new(false),
+                sink_silent: AtomicBool::new(false),
                 bitstream: AtomicBool::new(false),
                 speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 media_elapsed_q16: AtomicU64::new(0),
@@ -273,6 +275,23 @@ impl AudioHandle {
 
     pub fn update_status(&self, f: impl FnOnce(&mut AudioStatus)) {
         f(&mut self.inner.status.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn report_start_failure(&self, reason: impl Into<String>) {
+        self.update_status(|s| {
+            if s.error.is_none() {
+                s.error = Some(reason.into());
+            }
+        });
+    }
+
+    pub fn start_failed(&self) -> bool {
+        let s = self.status();
+        s.error.is_some() || s.ended || self.inner.sink_silent.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sink_silent(&self, silent: bool) {
+        self.inner.sink_silent.store(silent, Ordering::Relaxed);
     }
 
     pub fn feed_meter(&self, samples: &[f32], channels: u16) {
@@ -971,6 +990,8 @@ mod cpal_impl {
             self.playing.store(true, Ordering::Release);
             if let Err(e) = self._stream.play() {
                 tracing::error!("cpal stream play failed: {e}");
+                self.handle
+                    .report_start_failure(format!("cpal stream play failed: {e}"));
             }
             self.state = AudioState::Playing;
         }
@@ -1043,7 +1064,8 @@ mod cpal_impl {
     where
         T: SizedSample + FromSample<f32>,
     {
-        let mut pump = OutputPump::new(consumer, handle, config.channels as usize);
+        let mut pump = OutputPump::new(consumer, handle.clone(), config.channels as usize);
+        let error_handle = handle;
         let config_channels = config.channels;
         let callback_policy = policy.clone();
         let samples_per_sec = u64::from(config.sample_rate) * u64::from(config.channels);
@@ -1058,7 +1080,10 @@ mod cpal_impl {
                     pump.set_device_delay(delay, device_delay_samples(delay, samples_per_sec));
                     pump.fill_with(data, playing.load(Ordering::Acquire), T::from_sample);
                 },
-                |err| tracing::error!("cpal audio error: {err}"),
+                move |err| {
+                    tracing::error!("cpal audio error: {err}");
+                    error_handle.report_start_failure(format!("cpal audio error: {err}"));
+                },
                 None,
             )
             .map_err(|e| format!("Failed to build cpal stream: {e}"))?;

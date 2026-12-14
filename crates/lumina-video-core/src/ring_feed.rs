@@ -6,6 +6,7 @@ pub struct RingFeed {
     handle: AudioHandle,
     rate: u32,
     awaiting_first: bool,
+    overflow_at_epoch: Option<u64>,
 }
 
 impl RingFeed {
@@ -15,7 +16,20 @@ impl RingFeed {
             handle,
             rate,
             awaiting_first: true,
+            overflow_at_epoch: None,
         }
+    }
+
+    pub fn sink_consumed_nothing(&mut self) -> Option<String> {
+        self.handle.playback_epoch()?;
+        let m = self.producer.metrics();
+        let baseline = *self.overflow_at_epoch.get_or_insert(m.overflow_count);
+        (m.total_read == 0 && m.overflow_count > baseline).then(|| {
+            format!(
+                "the output took no audio while {} samples were offered past a full buffer",
+                m.capacity_samples
+            )
+        })
     }
 
     pub fn handle(&self) -> &AudioHandle {
@@ -47,6 +61,7 @@ impl RingFeed {
     pub fn flush(&mut self) {
         self.producer.request_flush();
         self.awaiting_first = true;
+        self.overflow_at_epoch = None;
     }
 
     pub fn finish(&self) {
@@ -95,6 +110,41 @@ mod tests {
             channels: 2,
             pts,
         }
+    }
+
+    #[test]
+    fn a_sink_that_takes_nothing_is_reported_once_the_buffer_overflows() {
+        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 10,
+            prefill_samples: 0,
+        });
+        let handle = AudioHandle::new();
+        let mut f = RingFeed::new(producer, handle.clone(), 48_000);
+        handle.start_playback_epoch();
+        f.write(&block(Duration::from_secs(5), 100));
+        assert_eq!(f.sink_consumed_nothing(), None);
+        for _ in 0..40 {
+            f.write(&block(Duration::from_secs(5), 100));
+        }
+        assert!(f.sink_consumed_nothing().is_some());
+    }
+
+    #[test]
+    fn a_sink_that_is_reading_is_never_reported() {
+        use crate::audio_ring_buffer::ReadSample;
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 10,
+            prefill_samples: 0,
+        });
+        let handle = AudioHandle::new();
+        let mut f = RingFeed::new(producer, handle.clone(), 48_000);
+        handle.start_playback_epoch();
+        f.write(&block(Duration::from_secs(5), 100));
+        assert!(matches!(consumer.read_sample(), ReadSample::Sample(_)));
+        for _ in 0..40 {
+            f.write(&block(Duration::from_secs(5), 100));
+        }
+        assert_eq!(f.sink_consumed_nothing(), None);
     }
 
     #[test]
