@@ -50,6 +50,8 @@ pub struct AudioHandle {
     inner: Arc<AudioHandleInner>,
 }
 
+const CLOCK_TOLERANCE: Duration = Duration::from_millis(250);
+
 pub trait WallClock: Send + Sync {
     fn now_us(&self) -> u64;
 }
@@ -68,6 +70,9 @@ impl WallClock for SystemWallClock {
 
 struct AudioHandleInner {
     wall: Arc<dyn WallClock>,
+    clock_anchor_us: AtomicU64,
+    wall_bounded: AtomicBool,
+    fastest_speed_bits: AtomicU32,
     /// Volume level (0-100)
     volume: AtomicU32,
     /// Whether audio is muted
@@ -149,6 +154,9 @@ impl AudioHandle {
         Self {
             inner: Arc::new(AudioHandleInner {
                 wall,
+                clock_anchor_us: AtomicU64::new(0),
+                wall_bounded: AtomicBool::new(false),
+                fastest_speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 volume: AtomicU32::new(100),
                 muted: AtomicBool::new(false),
                 available: AtomicBool::new(false),
@@ -346,7 +354,25 @@ impl AudioHandle {
         }
     }
 
+    pub fn bound_to_wall_clock(&self) {
+        self.inner.wall_bounded.store(true, Ordering::Relaxed);
+    }
+
     fn media_elapsed(&self) -> Duration {
+        let raw = self.unbounded_media_elapsed();
+        let anchor = self.inner.clock_anchor_us.load(Ordering::Acquire);
+        if anchor == 0 || !self.inner.wall_bounded.load(Ordering::Relaxed) {
+            return raw;
+        }
+        let wall_us = self.inner.wall.now_us().saturating_sub(anchor) as f64;
+        let fastest = f32::from_bits(self.inner.fastest_speed_bits.load(Ordering::Relaxed)) as f64;
+        let bound = Duration::from_micros((wall_us * fastest) as u64)
+            + CLOCK_TOLERANCE
+            + self.output_delay();
+        raw.min(bound)
+    }
+
+    fn unbounded_media_elapsed(&self) -> Duration {
         let sample_rate = self.inner.sample_rate.load(Ordering::Relaxed) as u128;
         let channels = self.inner.channels.load(Ordering::Relaxed) as u128;
         if sample_rate == 0 || channels == 0 {
@@ -366,6 +392,12 @@ impl AudioHandle {
             self.inner
                 .speed_bits
                 .store(speed.to_bits(), Ordering::Relaxed);
+            let fastest = f32::from_bits(self.inner.fastest_speed_bits.load(Ordering::Relaxed));
+            if speed > fastest {
+                self.inner
+                    .fastest_speed_bits
+                    .store(speed.to_bits(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -562,6 +594,8 @@ impl AudioHandle {
         self.reset_speed_anchor();
 
         let now_us = self.inner.wall.now_us();
+        self.inner.fastest_speed_bits.store(self.speed().to_bits(), Ordering::Relaxed);
+        self.inner.clock_anchor_us.store(now_us, Ordering::Release);
         self.inner
             .playback_epoch_us
             .store(now_us, Ordering::Release);
@@ -1073,6 +1107,7 @@ mod cpal_impl {
         T: SizedSample + FromSample<f32>,
     {
         let mut pump = OutputPump::new(consumer, handle.clone(), config.channels as usize);
+        handle.bound_to_wall_clock();
         let error_handle = handle;
         let config_channels = config.channels;
         let callback_policy = policy.clone();

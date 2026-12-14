@@ -119,6 +119,7 @@ pub struct RingBufferConsumer {
     /// Tracks the last observed flush generation.
     consumer_generation: u64,
     frame_channels: usize,
+    starved: bool,
 }
 
 /// Metrics snapshot for observability.
@@ -186,6 +187,7 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
             shared,
             consumer_generation: 0,
             frame_channels: 1,
+            starved: false,
         },
     )
 }
@@ -365,9 +367,13 @@ impl RingBufferConsumer {
 
         // Buffer empty
         if rp == wp {
-            s.underrun_count.fetch_add(1, Ordering::Relaxed);
+            if !self.starved {
+                self.starved = true;
+                s.underrun_count.fetch_add(1, Ordering::Relaxed);
+            }
             return ReadSample::Empty;
         }
+        self.starved = false;
 
         // Check if producer has lapped us (overflow overwrote our data).
         // If so, skip forward to the oldest valid data (wp - capacity/2,
