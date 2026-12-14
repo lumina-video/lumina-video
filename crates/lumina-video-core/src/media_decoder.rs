@@ -1478,7 +1478,7 @@ mod tests {
                 dts: None,
                 duration: 40,
                 keyframe: self.read_count >= self.first_key_at
-                    && (self.read_count - self.first_key_at) % self.key_every == 0,
+                    && (self.read_count - self.first_key_at).is_multiple_of(self.key_every),
                 payload: Box::new(BytesPayload(vec![0u8; 64])),
             }))
         }
