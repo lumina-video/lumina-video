@@ -17,14 +17,18 @@ const SECONDS: u32 = 10;
 const JOIN_STEP_SECONDS: u32 = 3;
 
 fn broadcast_ts(dir: &Path) -> Option<PathBuf> {
-    let out = dir.join("broadcast.ts");
+    broadcast_ts_with(dir, "aac")
+}
+
+fn broadcast_ts_with(dir: &Path, audio_codec: &str) -> Option<PathBuf> {
+    let out = dir.join(format!("broadcast-{audio_codec}.ts"));
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "lavfi", "-i", &format!("testsrc=s=320x180:r=25:d={SECONDS}")])
         .args(["-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={SECONDS}")])
         .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-b:v", "300k"])
         .args(["-minrate", "300k", "-maxrate", "300k", "-bufsize", "300k"])
-        .args(["-c:a", "aac", "-b:a", "96k"])
+        .args(["-c:a", audio_codec, "-b:a", "96k"])
         .args(["-muxrate", "600k", "-output_ts_offset", "36000", "-f", "mpegts"])
         .arg(&out)
         .status()
@@ -104,5 +108,37 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
     assert!(
         joined_later_by > step / 2 && joined_later_by < step * 2,
         "the audio connection joined the broadcast about {step:?} after the video one, so its first sample must sit that far along the video timeline: first video {first_video:?}, first audio {audio_base:?}"
+    );
+}
+
+#[test]
+fn a_passthrough_reader_joined_later_adopts_the_video_origin() {
+    use lumina_video_core::audio_passthrough::BitstreamReader;
+    use lumina_video_core::media_backend::default_providers;
+    use lumina_video_core::media_decoder::MediaVideoDecoder;
+    use lumina_video_core::video::VideoDecoderBackend;
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("live-join-bitstream");
+    let Some(ts) = broadcast_ts_with(&dir, "ac3") else {
+        common::fixture_failed("the AC-3 broadcast fixture could not be made");
+        return;
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let port = serve_joining_later(std::fs::read(&ts).unwrap(), stop.clone());
+    let url = format!("http://127.0.0.1:{port}/?src=1&freq=10847");
+    let providers = Arc::new(default_providers().expect("providers"));
+    let video = MediaVideoDecoder::open_with(&url, providers.clone(), true).expect("video open");
+    let origin = video.timeline_origin().expect("the video decoder names its origin");
+    let mut reader = BitstreamReader::open(&url, &providers, true).expect("bitstream open");
+    reader.adopt_origin(origin);
+    let first = reader.read().expect("read").and_then(|f| f.pts).expect("a timed frame");
+    stop.store(true, Ordering::Relaxed);
+    std::fs::remove_dir_all(dir).ok();
+    let step = Duration::from_secs(u64::from(JOIN_STEP_SECONDS));
+    assert!(
+        first > step / 2 && first < step * 2,
+        "the bitstream connection joined about {step:?} after the video one, its first frame sits at {first:?} on the video timeline"
     );
 }
