@@ -320,6 +320,8 @@ pub struct MediaVideoDecoder {
     path_handle: crate::decode_path::DecodePathHandle,
     hardware_errors: u32,
     hardware_silent_packets: u32,
+    hardware_silent_since: Option<Instant>,
+    hardware_silence_floor: Duration,
     key_seen: bool,
     packets_since_key: u32,
     key_interval_packets: u32,
@@ -336,6 +338,7 @@ const PACING_SLICE: Duration = Duration::from_millis(10);
 const HARDWARE_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const H264_MAX_DPB_FRAMES: u32 = 16;
 const HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT: u32 = 3 * H264_MAX_DPB_FRAMES;
+const HARDWARE_MIN_SILENCE: Duration = Duration::from_secs(2);
 
 fn pacing_wait(
     anchor: Option<(Instant, Duration)>,
@@ -455,6 +458,8 @@ impl MediaVideoDecoder {
             path,
             hardware_errors: 0,
             hardware_silent_packets: 0,
+            hardware_silent_since: None,
+            hardware_silence_floor: HARDWARE_MIN_SILENCE,
             key_seen: false,
             packets_since_key: 0,
             key_interval_packets: 0,
@@ -812,8 +817,16 @@ impl MediaVideoDecoder {
         if !self.key_seen {
             return Ok(());
         }
+        if self.hardware_silent_packets == 0 {
+            self.hardware_silent_since = Some(Instant::now());
+        }
         self.hardware_silent_packets += 1;
-        if self.hardware_silent_packets >= self.silent_packet_limit() {
+        let silent_for = self
+            .hardware_silent_since
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        if self.hardware_silent_packets >= self.silent_packet_limit()
+            && silent_for >= self.hardware_silence_floor
+        {
             return self.hand_over_to_software(format!(
                 "no frame after {} packets",
                 self.hardware_silent_packets
@@ -1829,6 +1842,8 @@ mod tests {
     }
 
     struct FlakyHardwareDecoder {
+        warmup_packets: u32,
+        since_sync: u32,
         queued: Option<Duration>,
         frames_before_failure: Option<u32>,
         stall_after: Option<u32>,
@@ -1846,6 +1861,7 @@ mod tests {
             }
             if self.synced {
                 self.queued = Some(Duration::from_millis(packet.pts.unwrap_or(0) as u64));
+                self.since_sync += 1;
             }
             Ok(())
         }
@@ -1866,6 +1882,10 @@ mod tests {
                     self.queued = None;
                     return Ok(Receive::NeedInput);
                 }
+            }
+            if self.since_sync <= self.warmup_packets {
+                self.queued = None;
+                return Ok(Receive::NeedInput);
             }
             match self.queued.take() {
                 Some(pts) => {
@@ -1890,6 +1910,7 @@ mod tests {
     }
 
     struct FlakyHardwareProvider {
+        warmup_packets: u32,
         frames_before_failure: Option<u32>,
         stall_after: Option<u32>,
     }
@@ -1917,6 +1938,8 @@ mod tests {
             _: crate::media_backend::DecoderOptions,
         ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
             Ok(Box::new(FlakyHardwareDecoder {
+                warmup_packets: self.warmup_packets,
+                since_sync: 0,
                 queued: None,
                 frames_before_failure: self.frames_before_failure,
                 stall_after: self.stall_after,
@@ -1947,6 +1970,7 @@ mod tests {
                 first_key_at: join_at,
             }),
             hardware_video: vec![Arc::new(FlakyHardwareProvider {
+                warmup_packets: 0,
                 frames_before_failure,
                 stall_after,
             })],
@@ -2056,6 +2080,7 @@ mod tests {
     fn a_hardware_decoder_that_stops_producing_frames_hands_over_to_software() {
         let mut decoder =
             MediaVideoDecoder::open("fake://vod", flaky_providers(None, Some(3))).expect("open");
+        decoder.hardware_silence_floor = Duration::ZERO;
         let pts = pull_pts(&mut decoder, 10);
         assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
         let info = decoder.decode_path();
@@ -2074,6 +2099,29 @@ mod tests {
             flaky_providers_joined_at(None, None, join_at),
         )
         .expect("open");
+        let pts = pull_pts(&mut decoder, 5);
+        assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
+        assert!(!decoder.decode_path().is_software());
+    }
+
+    #[test]
+    fn a_hardware_decoder_still_filling_its_pipeline_is_not_a_failure() {
+        let providers = Arc::new(MediaProviders {
+            demuxer: Arc::new(FakeDemuxerProvider {
+                info: two_variant_info(),
+                seek_works: true,
+                first_key_at: 0,
+            }),
+            hardware_video: vec![Arc::new(FlakyHardwareProvider {
+                warmup_packets: 2 * HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT,
+                frames_before_failure: None,
+                stall_after: None,
+            })],
+            software_video: Arc::new(FakeVideoProvider),
+            audio: Arc::new(FakeAudioProvider),
+            subtitle: Arc::new(FakeSubtitleProvider),
+        });
+        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
         let pts = pull_pts(&mut decoder, 5);
         assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
         assert!(!decoder.decode_path().is_software());

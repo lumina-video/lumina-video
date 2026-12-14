@@ -1638,6 +1638,7 @@ const STALE_GAP_THRESHOLD: Duration = Duration::from_secs(10);
 const MAX_FORCED_RESYNCS_PER_WINDOW: u32 = 2;
 /// Lead target after a discontinuity rebase.
 const OFFSET_REBASE_TARGET_LEAD: Duration = Duration::from_millis(150);
+const AUDIO_START_HOLD_LIMIT: Duration = Duration::from_secs(10);
 /// Minimum stable lead required before applying a one-shot rebase.
 const OFFSET_REBASE_MIN_LEAD: Duration = Duration::from_millis(2500);
 /// Consecutive stable reject samples required before rebasing.
@@ -2051,12 +2052,9 @@ impl FrameScheduler {
                         .playback_start_time
                         .map(|t| t.elapsed())
                         .unwrap_or(Duration::ZERO);
-                    if elapsed < Duration::from_millis(500) {
-                        // During initial startup, hold at start position
+                    if elapsed < AUDIO_START_HOLD_LIMIT && audio.status().error.is_none() {
                         return self.playback_start_position;
                     }
-                    // If we've been waiting too long (>500ms), something is wrong
-                    // with audio - fall back to wall-clock to avoid stall
                     tracing::warn!(
                         "sync_position: audio not started after {:?}ms, falling back to wall-clock",
                         elapsed.as_millis()
@@ -3963,6 +3961,33 @@ mod tests {
             worst = worst.max(shown.abs_diff(audio));
         }
         assert!(worst <= STEP, "worst offset {worst:?}");
+    }
+
+    #[test]
+    fn video_waits_for_an_audio_clock_that_starts_late_instead_of_racing_on_the_wall_clock() {
+        let first = Duration::from_millis(36_000);
+        let mut rig = Rig::new(first, first);
+        rig.audio.clear_audio_base_pts();
+        rig.decode(60);
+        assert_eq!(rig.present(), Some(first));
+        rig.scheduler.playback_start_time =
+            Some(std::time::Instant::now() - Duration::from_millis(1_500));
+        for _ in 0..20 {
+            let shown = rig.present().unwrap();
+            assert!(
+                shown <= first + Duration::from_millis(600),
+                "video ran {shown:?} ahead of an audio clock that has not started"
+            );
+        }
+        rig.audio.set_audio_base_pts(first);
+        rig.play_audio(Duration::from_millis(200));
+        let tick = Duration::from_millis(20);
+        for _ in 0..100 {
+            rig.play_audio(tick);
+            rig.present();
+        }
+        let shown = rig.present().unwrap();
+        assert!(shown.abs_diff(rig.audio.position_for_sync()) <= STEP, "{shown:?}");
     }
 
     #[test]
