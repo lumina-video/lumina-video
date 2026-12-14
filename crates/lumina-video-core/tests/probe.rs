@@ -120,7 +120,7 @@ fn plan_follows_the_modes_and_channel_limit_the_app_hands_it() {
         return;
     };
     let options = ProbeOptions {
-        display_refresh_mhz: Some(vec![59_950, 50_000]),
+        refresh_for: Some(lumina_video_core::probe::RefreshPolicy(std::sync::Arc::new(|_, _| vec![50_000]))),
         sink_max_channels: Some(2),
         ..masked()
     };

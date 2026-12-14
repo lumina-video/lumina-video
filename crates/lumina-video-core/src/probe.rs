@@ -16,6 +16,15 @@ use crate::playback_plan::{
     PlaybackPlan, SinkRange, VideoSource,
 };
 
+#[derive(Clone)]
+pub struct RefreshPolicy(pub Arc<dyn Fn(f32, u32) -> Vec<u32> + Send + Sync>);
+
+impl std::fmt::Debug for RefreshPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefreshPolicy")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions {
     pub selection: GpuSelection,
@@ -23,7 +32,7 @@ pub struct ProbeOptions {
     pub preferred_language: Option<String>,
     pub drm_dir: Option<std::path::PathBuf>,
     pub audio_history: Option<std::path::PathBuf>,
-    pub display_refresh_mhz: Option<Vec<u32>>,
+    pub refresh_for: Option<RefreshPolicy>,
     pub sink_max_channels: Option<u32>,
     pub start_secs: f64,
 }
@@ -305,14 +314,21 @@ fn url_of(source: &str) -> String {
     }
 }
 
-fn pick_display(options: &ProbeOptions, notes: &mut Vec<String>) -> DisplayModes {
+fn pick_display(
+    options: &ProbeOptions,
+    video: Option<&VideoSource>,
+    notes: &mut Vec<String>,
+) -> DisplayModes {
     let drm = options
         .drm_dir
         .clone()
         .unwrap_or_else(|| "/sys/class/drm".into());
     let shown = connected_displays(&drm).into_iter().next();
     notes.push("window surface: not opened headless, reported as unread".into());
-    let refresh = |edid: Vec<u32>| options.display_refresh_mhz.clone().unwrap_or(edid);
+    let refresh = |edid: Vec<u32>| match (&options.refresh_for, video) {
+        (Some(policy), Some(v)) => (policy.0)(v.frame_rate, v.height),
+        _ => edid,
+    };
     match shown {
         Some(d) => {
             let refresh_mhz = refresh(d.refresh_mhz.clone());
@@ -398,7 +414,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let (adapter, device, _queue) = open_gpu(&instance, None, &options.selection)
         .map_err(|e| format!("gpu: {e}"))?;
     let gpu = gpu_caps(&adapter, &device);
-    let display = pick_display(options, &mut notes);
+    let display = pick_display(options, video.as_ref(), &mut notes);
     let (mut sink, sink_unread) = match pick_sink(&mut notes) {
         Ok(r) => (r, None),
         Err(why) => (
