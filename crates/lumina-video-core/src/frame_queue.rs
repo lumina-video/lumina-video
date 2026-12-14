@@ -806,6 +806,12 @@ pub struct AudioThread {
     audio_handle: crate::audio::AudioHandle,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoTimeline {
+    pub start_time: Option<Duration>,
+    pub origin: Option<Duration>,
+}
+
 #[cfg(all(
     feature = "ffmpeg",
     any(
@@ -857,13 +863,35 @@ impl AudioThread {
         passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     ) -> Option<Self> {
+        Self::on_timeline(
+            url,
+            VideoTimeline {
+                start_time: video_start_time,
+                origin: None,
+            },
+            media,
+            caps,
+            passthrough,
+            buffer_policy,
+        )
+    }
+
+    pub fn on_timeline(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+    ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_handle = crate::audio::AudioHandle::new();
         audio_handle.set_available(true);
 
         // Set video start time BEFORE thread spawn to avoid race with finalize_stream_pts_offset
-        audio_handle.set_video_start_time(video_start_time);
+        audio_handle.set_video_start_time(video.start_time);
+        audio_handle.set_timeline_origin(video.origin);
 
         let stop = Arc::clone(&stop_flag);
         let handle_clone = audio_handle.clone();
@@ -1380,7 +1408,12 @@ fn audio_thread_main(
         device_sample_rate,
         Arc::clone(&stop_flag),
     ) {
-        Ok(d) => d,
+        Ok(mut d) => {
+            if let Some(origin) = handle.timeline_origin() {
+                d.adopt_origin(origin);
+            }
+            d
+        }
         Err(e) => {
             tracing::error!("Failed to create audio decoder: {}", e);
             handle.update_status(|s| s.error = Some(e.to_string()));

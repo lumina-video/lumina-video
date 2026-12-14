@@ -58,6 +58,10 @@ impl BitstreamReader {
         &self.stream
     }
 
+    pub fn adopt_origin(&mut self, origin: Duration) {
+        self.origin = origin;
+    }
+
     pub fn source(&self) -> AudioSource {
         source_of(&self.stream)
     }

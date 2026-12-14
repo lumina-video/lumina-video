@@ -129,6 +129,7 @@ pub struct CorePlayer {
     state: VideoState,
     /// Video metadata (populated after init)
     metadata: Option<VideoMetadata>,
+    timeline_origin: Option<Duration>,
     /// Frame queue for decoded frames
     frame_queue: Arc<FrameQueue>,
     /// Background decode thread
@@ -190,6 +191,7 @@ impl CorePlayer {
             decode_path_handle: None,
             speed: 1.0,
             metadata: None,
+            timeline_origin: None,
             frame_queue: Arc::new(FrameQueue::with_default_capacity()),
             decode_thread: None,
             scheduler,
@@ -237,6 +239,7 @@ impl CorePlayer {
         let audio_handle = AudioHandle::new();
         let scheduler = FrameScheduler::with_audio_handle(audio_handle.clone());
         let metadata = decoder.metadata().clone();
+        let timeline_origin = decoder.timeline_origin();
         let media_info = decoder.media_info();
         let decode_path = Some(decoder.decode_path());
         let decode_path_handle = decoder.decode_path_handle();
@@ -251,6 +254,7 @@ impl CorePlayer {
             decode_path_handle,
             speed: 1.0,
             metadata: Some(metadata),
+            timeline_origin,
             frame_queue,
             decode_thread: Some(decode_thread),
             scheduler,
@@ -325,9 +329,12 @@ impl CorePlayer {
             return true;
         }
         let start_time = self.metadata.as_ref().and_then(|m| m.start_time);
-        let Some(audio_thread) = AudioThread::with_passthrough(
+        let Some(audio_thread) = AudioThread::on_timeline(
             &self.url,
-            start_time,
+            crate::frame_queue::VideoTimeline {
+                start_time,
+                origin: self.timeline_origin,
+            },
             self.media_info.clone(),
             self.audio_output.clone(),
             self.passthrough.take(),
@@ -503,6 +510,7 @@ impl CorePlayer {
         match result {
             Ok(decoder) => {
                 let metadata = decoder.metadata().clone();
+                self.timeline_origin = decoder.timeline_origin();
                 self.media_info = decoder.media_info();
                 self.decode_path = Some(decoder.decode_path());
                 self.decode_path_handle = decoder.decode_path_handle();
@@ -554,9 +562,12 @@ impl CorePlayer {
                     )
                 ))]
                 if !uses_native_audio {
-                    if let Some(audio_thread) = AudioThread::with_passthrough(
+                    if let Some(audio_thread) = AudioThread::on_timeline(
                         &self.url,
-                        metadata.start_time,
+                        crate::frame_queue::VideoTimeline {
+                            start_time: metadata.start_time,
+                            origin: self.timeline_origin,
+                        },
                         self.media_info.clone(),
                         self.audio_output.clone(),
                         self.passthrough.take(),

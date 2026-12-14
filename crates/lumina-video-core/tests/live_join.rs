@@ -1,0 +1,108 @@
+#![cfg(all(feature = "ffmpeg", feature = "device-audio", target_os = "linux"))]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lumina_video_core::player::CorePlayer;
+use lumina_video_core::video::VideoState;
+
+mod common;
+
+const SECONDS: u32 = 10;
+const JOIN_STEP_SECONDS: u32 = 3;
+
+fn broadcast_ts(dir: &Path) -> Option<PathBuf> {
+    let out = dir.join("broadcast.ts");
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", &format!("testsrc=s=320x180:r=25:d={SECONDS}")])
+        .args(["-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={SECONDS}")])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-b:v", "300k"])
+        .args(["-minrate", "300k", "-maxrate", "300k", "-bufsize", "300k"])
+        .args(["-c:a", "aac", "-b:a", "96k"])
+        .args(["-muxrate", "600k", "-output_ts_offset", "36000", "-f", "mpegts"])
+        .arg(&out)
+        .status()
+        .ok()
+        .filter(|s| s.success())
+        .map(|_| out)
+}
+
+fn serve_joining_later(body: Vec<u8>, stop: Arc<AtomicBool>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = Arc::new(body);
+    let joins = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let (body, joins) = (body.clone(), joins.clone());
+            std::thread::spawn(move || {
+                stream.set_nonblocking(false).ok();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let join = joins.fetch_add(1, Ordering::Relaxed);
+                let per_second = body.len() / SECONDS as usize;
+                let start = (join * JOIN_STEP_SECONDS as usize * per_second / 188 * 188).min(body.len());
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\n\r\n");
+                let _ = stream.write_all(&body[start..]);
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("live-join");
+    let Some(ts) = broadcast_ts(&dir) else {
+        common::fixture_failed("the broadcast fixture could not be made");
+        return;
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let port = serve_joining_later(std::fs::read(&ts).unwrap(), stop.clone());
+    lumina_video_core::audio_output::set_null_output(true);
+    std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
+    let mut player = CorePlayer::new(format!("http://127.0.0.1:{port}/?src=1&freq=10847"));
+    player.init_decoder();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !player.check_init_complete() {
+        assert!(Instant::now() < deadline, "init timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!matches!(player.state(), VideoState::Error(_)));
+    player.play();
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut first_video = None;
+    while Instant::now() < until {
+        if let Some(f) = player.poll_frame() {
+            first_video.get_or_insert(f.pts);
+        }
+        if first_video.is_some() && player.audio_handle().audio_base_pts().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stop.store(true, Ordering::Relaxed);
+    std::fs::remove_dir_all(dir).ok();
+    let first_video = first_video.expect("a video frame");
+    let audio_base = player.audio_handle().audio_base_pts().expect("audio started");
+    let joined_later_by = audio_base.saturating_sub(first_video);
+    let step = Duration::from_secs(u64::from(JOIN_STEP_SECONDS));
+    assert!(
+        joined_later_by > step / 2 && joined_later_by < step * 2,
+        "the audio connection joined the broadcast about {step:?} after the video one, so its first sample must sit that far along the video timeline: first video {first_video:?}, first audio {audio_base:?}"
+    );
+}

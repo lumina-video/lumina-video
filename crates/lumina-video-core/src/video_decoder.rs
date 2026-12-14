@@ -150,6 +150,10 @@ mod real_impl {
             self.inner.cancel_handle()
         }
 
+        fn timeline_origin(&self) -> Option<Duration> {
+            self.inner.timeline_origin()
+        }
+
         fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
             self.inner.select_audio_track(index)
         }

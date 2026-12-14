@@ -76,6 +76,7 @@ struct AudioHandleInner {
     /// Video stream start time (stored as us+1, 0 = not set).
     /// Set by video player after video decoder init.
     video_start_time_us_plus1: AtomicU64,
+    timeline_origin_us_plus1: AtomicU64,
     /// Direct position override in microseconds (for native platforms like macOS).
     /// When non-zero, position() returns this value instead of calculating from samples.
     /// This allows native players (AVPlayer, ExoPlayer) to directly report their position.
@@ -135,6 +136,7 @@ impl AudioHandle {
                 audio_base_pts_us_plus1: AtomicU64::new(0),
                 stream_pts_offset_us: AtomicI64::new(0),
                 video_start_time_us_plus1: AtomicU64::new(0),
+                timeline_origin_us_plus1: AtomicU64::new(0),
                 native_position_us: AtomicU64::new(0),
                 audio_stalled: AtomicBool::new(false),
                 bitstream: AtomicBool::new(false),
@@ -448,6 +450,20 @@ impl AudioHandle {
         self.inner
             .video_start_time_us_plus1
             .store(us_plus1, Ordering::Relaxed);
+    }
+
+    pub fn set_timeline_origin(&self, origin: Option<Duration>) {
+        let us_plus1 = origin.map(|d| d.as_micros() as u64 + 1).unwrap_or(0);
+        self.inner
+            .timeline_origin_us_plus1
+            .store(us_plus1, Ordering::Relaxed);
+    }
+
+    pub fn timeline_origin(&self) -> Option<Duration> {
+        match self.inner.timeline_origin_us_plus1.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(Duration::from_micros(v - 1)),
+        }
     }
 
     /// Finalizes the stream PTS offset using the stored video start time.

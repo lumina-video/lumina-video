@@ -231,6 +231,10 @@ impl VideoDecoderBackend for FallbackDecoder {
         self.active.metadata()
     }
 
+    fn timeline_origin(&self) -> Option<Duration> {
+        self.active.timeline_origin()
+    }
+
     fn pause(&mut self) -> Result<(), VideoError> {
         self.active.pause()
     }

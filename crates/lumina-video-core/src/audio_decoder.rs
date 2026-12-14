@@ -136,6 +136,10 @@ mod imp {
             self.inner.set_output_rate(sample_rate);
         }
 
+        pub fn adopt_origin(&mut self, origin: Duration) {
+            self.inner.adopt_origin(origin);
+        }
+
         pub fn set_output_channels(&mut self, channels: u16) {
             self.inner.set_output_channels(channels);
         }

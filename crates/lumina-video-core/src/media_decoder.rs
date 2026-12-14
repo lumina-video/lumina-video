@@ -974,6 +974,10 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         Some(self.path_handle.clone())
     }
 
+    fn timeline_origin(&self) -> Option<Duration> {
+        Some(self.origin)
+    }
+
     fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
         if !self
             .media
@@ -1128,6 +1132,10 @@ impl MediaAudioDecoder {
 
     pub fn stream(&self) -> &StreamInfo {
         &self.stream
+    }
+
+    pub fn adopt_origin(&mut self, origin: Duration) {
+        self.origin = origin;
     }
 
     pub fn output(&self) -> AudioOutput {

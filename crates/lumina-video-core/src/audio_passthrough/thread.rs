@@ -74,7 +74,12 @@ impl PassthroughThread<'_> {
             true,
             self.stop.clone(),
         ) {
-            Ok(r) => r,
+            Ok(mut r) => {
+                if let Some(origin) = self.handle.timeline_origin() {
+                    r.adopt_origin(origin);
+                }
+                r
+            }
             Err(e) => {
                 tracing::warn!("Audio passthrough open failed: {e}");
                 return pcm_from_start;

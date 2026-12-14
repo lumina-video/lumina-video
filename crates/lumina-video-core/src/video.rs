@@ -1240,6 +1240,10 @@ pub trait VideoDecoderBackend: Send {
         None
     }
 
+    fn timeline_origin(&self) -> Option<Duration> {
+        None
+    }
+
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         match self.hw_accel_type() {
             HwAccelType::None => crate::decode_path::DecodePathInfo::software(
@@ -1370,6 +1374,10 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         (**self).cancel_handle()
+    }
+
+    fn timeline_origin(&self) -> Option<Duration> {
+        (**self).timeline_origin()
     }
 
     fn take_audio_feed(&mut self) -> Option<crate::media_backend::AudioFeed> {
