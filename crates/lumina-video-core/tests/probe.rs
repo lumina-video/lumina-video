@@ -98,3 +98,34 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
     assert_eq!(j["plan"]["video"]["colour_path"], "TenBitInHalfFloat");
     let _ = std::fs::remove_file(clip);
 }
+
+fn surround_clip() -> Option<std::path::PathBuf> {
+    let path = std::env::temp_dir().join(format!("lumina-probe-51-{}.mkv", std::process::id()));
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=320x180:r=25:d=1")
+        .args(["-f", "lavfi", "-i", "anullsrc=channel_layout=5.1:sample_rate=48000"])
+        .args(["-t", "1", "-c:v", "libx264", "-c:a", "ac3", "-b:a", "384k"])
+        .arg(&path)
+        .status()
+        .ok()?
+        .success()
+        .then_some(path)
+}
+
+#[test]
+fn plan_follows_the_modes_and_channel_limit_the_app_hands_it() {
+    lavapipe();
+    let Some(clip) = surround_clip() else {
+        return;
+    };
+    let options = ProbeOptions {
+        display_refresh_mhz: Some(vec![59_950, 50_000]),
+        sink_max_channels: Some(2),
+        ..masked()
+    };
+    let report = plan(clip.to_str().unwrap(), &options).expect("plan");
+    assert_eq!(report.json["plan"]["video"]["refresh_mhz"], 50_000);
+    assert_eq!(report.json["plan"]["audio"]["channels"], 2);
+    let _ = std::fs::remove_file(clip);
+}

@@ -23,6 +23,9 @@ pub struct ProbeOptions {
     pub preferred_language: Option<String>,
     pub drm_dir: Option<std::path::PathBuf>,
     pub audio_history: Option<std::path::PathBuf>,
+    pub display_refresh_mhz: Option<Vec<u32>>,
+    pub sink_max_channels: Option<u32>,
+    pub start_secs: f64,
 }
 
 pub struct Report {
@@ -178,7 +181,8 @@ fn eld_rows(asound: &Path) -> Vec<Value> {
             let eld = crate::audio_passthrough::Eld::parse_proc_text(&text);
             Some(json!({
                 "file": path.display().to_string(),
-                "connected": eld.connected,
+                "connected": crate::audio_passthrough::Eld::proc_monitor_present(&text).unwrap_or(eld.connected),
+                "eld_valid": eld.connected,
                 "monitor": eld.monitor_name,
                 "formats": eld
                     .descriptors()
@@ -308,22 +312,25 @@ fn pick_display(options: &ProbeOptions, notes: &mut Vec<String>) -> DisplayModes
         .unwrap_or_else(|| "/sys/class/drm".into());
     let shown = connected_displays(&drm).into_iter().next();
     notes.push("window surface: not opened headless, reported as unread".into());
+    let refresh = |edid: Vec<u32>| options.display_refresh_mhz.clone().unwrap_or(edid);
     match shown {
         Some(d) => {
+            let refresh_mhz = refresh(d.refresh_mhz.clone());
             notes.push(format!("display: {}", d.connector));
             DisplayModes {
                 caps: display_caps(d.hdr.as_ref(), SurfaceHdr { pq: true, hlg: true, scrgb: false }),
                 surface: None,
-                refresh_mhz: d.refresh_mhz.clone(),
+                refresh_mhz,
                 link_bit_depths: Vec::new(),
             }
         }
         None => {
             notes.push("display: none connected, planning for SDR".into());
+            let refresh_mhz = refresh(Vec::new());
             DisplayModes {
                 caps: DisplayCaps::sdr(),
                 surface: None,
-                refresh_mhz: Vec::new(),
+                refresh_mhz,
                 link_bit_depths: Vec::new(),
             }
         }
@@ -392,7 +399,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         .map_err(|e| format!("gpu: {e}"))?;
     let gpu = gpu_caps(&adapter, &device);
     let display = pick_display(options, &mut notes);
-    let (sink, sink_unread) = match pick_sink(&mut notes) {
+    let (mut sink, sink_unread) = match pick_sink(&mut notes) {
         Ok(r) => (r, None),
         Err(why) => (
             SinkRange {
@@ -404,6 +411,10 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             Some(why),
         ),
     };
+    if let Some(limit) = options.sink_max_channels {
+        sink.caps.max_channels = sink.caps.max_channels.min(limit.max(1));
+        notes.push(format!("audio sink limited to {limit} channels by the app's speaker setting"));
+    }
     #[cfg(feature = "hwmedia")]
     let decoders = crate::capabilities::video_decoders(&hwmedia::default_backend().capabilities());
     #[cfg(not(feature = "hwmedia"))]
@@ -559,6 +570,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut meter = VideoPresentMeter::default();
     meter.set_source_fps(player.frame_rate());
     let limit = Duration::from_secs_f64(options.seconds);
+    if options.probe.start_secs > 0.0 {
+        player.seek(Duration::from_secs_f64(options.probe.start_secs));
+    }
     player.play_with_muted(false);
     let play_start = Instant::now();
     let deadline = play_start + limit + Duration::from_secs(30);
