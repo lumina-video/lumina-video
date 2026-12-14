@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferChoice {
@@ -26,11 +26,76 @@ pub struct BufferHistory {
     pub devices: BTreeMap<String, Vec<Trial>>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Refusals {
+    pub sizes: Vec<(u32, String)>,
+    pub accepted_range: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AudioBufferPolicy {
     pub history: BufferHistory,
     pub forced: Option<BufferChoice>,
     pub callback_frames: Arc<AtomicUsize>,
+    pub refusals: Arc<Mutex<BTreeMap<String, Refusals>>>,
+}
+
+pub fn accepted_range_in(error: &str) -> Option<(u32, u32)> {
+    let tail = error.split("supported range").nth(1)?;
+    let (min, max) = tail.trim().split_once("..=")?;
+    let digits = |s: &str| {
+        s.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .ok()
+    };
+    let max_digits: String = max.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((digits(min)?, max_digits.parse().ok()?))
+}
+
+pub fn plan(
+    device: &str,
+    range: Option<(u32, u32)>,
+    history: &BufferHistory,
+    refusals: &Refusals,
+) -> Vec<BufferDecision> {
+    let default = |reason: String| BufferDecision {
+        choice: BufferChoice::DeviceDefault,
+        reason,
+    };
+    let Some((reported_min, reported_max)) = range else {
+        return vec![default(format!(
+            "{device} reports no buffer range, using its default buffer"
+        ))];
+    };
+    let (min, max) = match refusals.accepted_range {
+        Some((lo, hi)) => (reported_min.max(lo), reported_max.min(hi)),
+        None => (reported_min, reported_max),
+    };
+    let refused = |frames: u32| refusals.sizes.iter().any(|(f, _)| *f == frames);
+    let mut out: Vec<BufferDecision> = Vec::new();
+    if min <= max {
+        let first = decide(device, Some((min, max)), history);
+        let mut candidates = vec![first];
+        candidates.extend(ladder(min, max).into_iter().map(|frames| BufferDecision {
+            choice: BufferChoice::Fixed(frames),
+            reason: format!("{device}: {frames} frames is the next size in its range"),
+        }));
+        for c in candidates {
+            let skip = match c.choice {
+                BufferChoice::Fixed(frames) => refused(frames) || out.iter().any(|o| o.choice == c.choice),
+                BufferChoice::DeviceDefault => true,
+            };
+            if !skip {
+                out.push(c);
+            }
+        }
+    }
+    out.push(default(format!(
+        "{device}: every fixed size was refused or none is offered, using its default buffer"
+    )));
+    out
 }
 
 impl AudioBufferPolicy {
@@ -59,7 +124,44 @@ impl AudioBufferPolicy {
                 choice,
                 reason: format!("{device}: the size was set by the caller"),
             },
-            None => decide(device, range, &self.history),
+            None => self.plan_for(device, range).remove(0),
+        }
+    }
+
+    pub fn refusals_of(&self, device: &str) -> Refusals {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn plan_for(&self, device: &str, range: Option<(u32, u32)>) -> Vec<BufferDecision> {
+        plan(device, range, &self.history, &self.refusals_of(device))
+    }
+
+    pub fn describe_plan(&self, device: &str, range: Option<(u32, u32)>) -> Vec<String> {
+        let refusals = self.refusals_of(device);
+        let mut lines: Vec<String> = self
+            .plan_for(device, range)
+            .iter()
+            .map(|d| format!("{:?}: {}", d.choice, d.reason))
+            .collect();
+        for (frames, why) in &refusals.sizes {
+            lines.push(format!("rejected Fixed({frames}): {why}"));
+        }
+        lines
+    }
+
+    pub fn note_refused(&self, device: &str, frames: u32, error: &str) {
+        let mut all = self.refusals.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = all.entry(device.to_string()).or_default();
+        if !entry.sizes.iter().any(|(f, _)| *f == frames) {
+            entry.sizes.push((frames, error.to_string()));
+        }
+        if let Some(range) = accepted_range_in(error) {
+            entry.accepted_range = Some(range);
         }
     }
 
@@ -266,6 +368,51 @@ mod tests {
                 .collect(),
         );
         h
+    }
+
+    #[test]
+    fn a_range_the_builder_refuses_is_replanned_from_the_accepted_range_and_remembered() {
+        let policy = AudioBufferPolicy::default();
+        let reported = Some((2, 4096));
+        assert_eq!(policy.choose("tv", reported).choice, BufferChoice::Fixed(2));
+        let error = "Failed to build cpal stream: Buffer size 2 is not in the supported range 128..=256";
+        assert_eq!(accepted_range_in(error), Some((128, 256)));
+        policy.note_refused("tv", 2, error);
+        let plan = policy.plan_for("tv", reported);
+        let choices: Vec<_> = plan.iter().map(|d| d.choice).collect();
+        assert_eq!(
+            choices,
+            vec![
+                BufferChoice::Fixed(128),
+                BufferChoice::Fixed(256),
+                BufferChoice::DeviceDefault
+            ]
+        );
+        assert_eq!(policy.choose("tv", reported).choice, BufferChoice::Fixed(128));
+        assert_eq!(policy.choose("other", reported).choice, BufferChoice::Fixed(2));
+        let lines = policy.describe_plan("tv", reported);
+        assert!(lines.iter().any(|l| l.contains("rejected Fixed(2)") && l.contains("128..=256")));
+    }
+
+    #[test]
+    fn a_refusal_without_a_range_drops_only_that_size_and_the_default_is_always_last() {
+        let policy = AudioBufferPolicy::default();
+        policy.note_refused("tv", 128, "Buffer size 128 not accepted");
+        let plan = policy.plan_for("tv", Some((128, 512)));
+        let choices: Vec<_> = plan.iter().map(|d| d.choice).collect();
+        assert_eq!(
+            choices,
+            vec![
+                BufferChoice::Fixed(256),
+                BufferChoice::Fixed(512),
+                BufferChoice::DeviceDefault
+            ]
+        );
+        policy.note_refused("tv", 256, "x");
+        policy.note_refused("tv", 512, "x");
+        let plan = policy.plan_for("tv", Some((128, 512)));
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].choice, BufferChoice::DeviceDefault);
     }
 
     #[test]

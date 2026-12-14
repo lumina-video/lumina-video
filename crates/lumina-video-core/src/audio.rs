@@ -894,54 +894,46 @@ mod cpal_impl {
             // Build stream config: use device channels (clamped to 1-2).
             // Sample rate is either the caller's override (MoQ content rate) or device native.
             // cpal/OS audio handles resampling if stream rate != device native rate.
-            let mut stream_config = output_stream_config(
-                device_channels,
-                stream_sample_rate,
-                supported_config.buffer_size(),
-                &crate::audio_output::device_name_of(&device),
-                policy,
-            );
-            tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
-
+            let device_name = crate::audio_output::device_name_of(&device);
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
-            handle.set_output_name(Some(crate::audio_output::device_name_of(&device)));
-
-            let (mut producer, consumer) = audio_ring_buffer(ring_config.clone());
-
+            handle.set_output_name(Some(device_name.clone()));
             let playing = Arc::new(AtomicBool::new(false));
-            let stream = match build_cpal_stream(
-                &device,
-                &stream_config,
-                sample_format,
-                consumer,
-                handle.clone(),
-                playing.clone(),
-                policy,
-            ) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    if !is_buffer_size_error(&error)
-                        || stream_config.buffer_size == cpal::BufferSize::Default
-                    {
-                        return Err(error);
+            let mut first_attempt = true;
+            let (producer, stream) = loop {
+                let stream_config = output_stream_config(
+                    device_channels,
+                    stream_sample_rate,
+                    supported_config.buffer_size(),
+                    &device_name,
+                    policy,
+                    first_attempt,
+                );
+                first_attempt = false;
+                tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
+                let (producer, consumer) = audio_ring_buffer(ring_config.clone());
+                match build_cpal_stream(
+                    &device,
+                    &stream_config,
+                    sample_format,
+                    consumer,
+                    handle.clone(),
+                    playing.clone(),
+                    policy,
+                ) {
+                    Ok(stream) => break (producer, stream),
+                    Err(error) => {
+                        let cpal::BufferSize::Fixed(frames) = stream_config.buffer_size else {
+                            return Err(error);
+                        };
+                        if !is_buffer_size_error(&error) {
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            "Audio buffer {frames} frames refused on {device_name} ({error}), re-planning"
+                        );
+                        policy.note_refused(&device_name, frames, &error);
                     }
-                    tracing::warn!(
-                        "Audio buffer {:?} refused ({error}), retrying with the device default",
-                        stream_config.buffer_size
-                    );
-                    stream_config.buffer_size = cpal::BufferSize::Default;
-                    let (retry_producer, retry_consumer) = audio_ring_buffer(ring_config);
-                    producer = retry_producer;
-                    build_cpal_stream(
-                        &device,
-                        &stream_config,
-                        sample_format,
-                        retry_consumer,
-                        handle.clone(),
-                        playing.clone(),
-                        policy,
-                    )?
                 }
             };
 
@@ -1114,11 +1106,12 @@ mod cpal_impl {
         supported: &cpal::SupportedBufferSize,
         device_name: &str,
         policy: &crate::audio_buffer::AudioBufferPolicy,
+        log_plan: bool,
     ) -> cpal::StreamConfig {
         cpal::StreamConfig {
             channels,
             sample_rate,
-            buffer_size: device_buffer_size(supported, device_name, policy),
+            buffer_size: device_buffer_size(supported, device_name, policy, log_plan),
         }
     }
 
@@ -1126,6 +1119,7 @@ mod cpal_impl {
         supported: &cpal::SupportedBufferSize,
         device_name: &str,
         policy: &crate::audio_buffer::AudioBufferPolicy,
+        log_plan: bool,
     ) -> cpal::BufferSize {
         use crate::audio_buffer::BufferChoice;
         let range = match supported {
@@ -1133,6 +1127,11 @@ mod cpal_impl {
             cpal::SupportedBufferSize::Unknown => None,
         };
         let decision = policy.choose(device_name, range);
+        if log_plan {
+            for line in policy.describe_plan(device_name, range) {
+                tracing::info!("Audio buffer plan: {line}");
+            }
+        }
         tracing::info!("Audio buffer: {}", decision.reason);
         match decision.choice {
             BufferChoice::Fixed(frames) => cpal::BufferSize::Fixed(frames),
@@ -1178,10 +1177,10 @@ mod cpal_impl {
         fn a_device_with_no_measured_history_starts_at_the_smallest_size_it_reports_and_a_rangeless_one_gets_its_default() {
             let policy = crate::audio_buffer::AudioBufferPolicy::default();
             let config =
-                output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink", &policy);
+                output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink", &policy, false);
             assert_eq!(config.buffer_size, cpal::BufferSize::Fixed(128));
             assert_eq!(
-                device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink", &policy),
+                device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink", &policy, false),
                 cpal::BufferSize::Default
             );
         }
@@ -1192,7 +1191,7 @@ mod cpal_impl {
                 crate::audio_buffer::BufferChoice::Fixed(384),
             );
             assert_eq!(
-                device_buffer_size(&range(1, 8192), "sink", &policy),
+                device_buffer_size(&range(1, 8192), "sink", &policy, false),
                 cpal::BufferSize::Fixed(384)
             );
         }
