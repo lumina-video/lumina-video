@@ -134,8 +134,62 @@ impl lumina_video_core::media_backend::Demuxer for NoDemuxer {
     }
 }
 
+fn run_core_player_clock(path: &Path, seconds: f64) -> Vec<(f64, f64)> {
+    use lumina_video_core::player::CorePlayer;
+    use lumina_video_core::video::VideoState;
+    lumina_video_core::audio_output::set_null_output(true);
+    std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
+    let mut player = CorePlayer::new(format!("file://{}", path.display()));
+    player.init_decoder();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !player.check_init_complete() {
+        assert!(Instant::now() < deadline, "init timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!matches!(player.state(), VideoState::Error(_)));
+    player.play();
+    let began = Instant::now();
+    let mut samples = Vec::new();
+    while began.elapsed() < Duration::from_secs_f64(seconds) {
+        if player.poll_frame().is_some() {
+            samples.push((began.elapsed().as_secs_f64(), player.position().as_secs_f64()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    samples
+}
+
+fn assert_late_audio_clock(path: &str, samples: &[(f64, f64)]) {
+    assert!(samples.len() > 20, "{path}: {} position events", samples.len());
+    let first = samples.first().unwrap().1;
+    assert!(first.abs() < 0.5, "{path}: the first position was {first} s");
+    for (wall, position) in samples {
+        assert!(
+            *position >= -0.1 && *position <= wall + 1.0,
+            "{path}: position {position} s after {wall} s of wall time: {samples:?}"
+        );
+    }
+    let backwards = samples.windows(2).filter(|w| w[1].1 + 0.05 < w[0].1).count();
+    assert_eq!(backwards, 0, "{path}: the position went backwards {backwards} times");
+    let (w0, p0) = samples[samples.len() / 3];
+    let (w1, p1) = *samples.last().unwrap();
+    let pace = (p1 - p0) / (w1 - w0);
+    let sparse: Vec<_> = samples.iter().step_by(samples.len() / 12 + 1).collect();
+    assert!(
+        (0.8..=1.2).contains(&pace),
+        "{path}: pace {pace} s per wall second: {sparse:?}"
+    );
+}
+
+type ClockPath = fn(&Path, f64) -> Vec<(f64, f64)>;
+
+const CLOCK_PATHS: [(&str, ClockPath); 2] = [
+    ("packet player", run_clock),
+    ("core player", run_core_player_clock),
+];
+
 #[test]
-fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_at_zero_and_keeps_wall_pace() {
+fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_at_zero_and_keeps_wall_pace_on_every_path() {
     if !common::ffmpeg_available() {
         return;
     }
@@ -144,22 +198,34 @@ fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_
         common::fixture_failed("late audio transport stream");
         return;
     };
-    let samples = run_clock(&ts, 7.0);
-    assert!(samples.len() > 20, "{} position events", samples.len());
-    let first = samples.first().unwrap().1;
-    assert!(first.abs() < 0.5, "the first position was {first} s");
-    for (wall, position) in &samples {
-        assert!(
-            *position >= -0.1 && *position <= wall + 1.0,
-            "position {position} s after {wall} s of wall time: {samples:?}"
-        );
+    let mut failures = Vec::new();
+    for (name, run) in CLOCK_PATHS {
+        let samples = run(&ts, 7.0);
+        let outcome = std::panic::catch_unwind(|| assert_late_audio_clock(name, &samples));
+        if let Err(e) = outcome {
+            let text = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            failures.push(text);
+        }
     }
-    let backwards = samples.windows(2).filter(|w| w[1].1 + 0.05 < w[0].1).count();
-    assert_eq!(backwards, 0, "the position went backwards {backwards} times");
-    let (w0, p0) = samples[samples.len() / 3];
-    let (w1, p1) = *samples.last().unwrap();
-    let pace = (p1 - p0) / (w1 - w0);
-    assert!((0.8..=1.2).contains(&pace), "pace {pace} s per wall second");
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_core_player_harness_itself_keeps_wall_pace_when_the_audio_is_on_time() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("live-clock-ontime-core");
+    let Some(ts) = late_audio_ts(&dir, 4096, "0") else {
+        common::fixture_failed("on time audio transport stream");
+        return;
+    };
+    assert_late_audio_clock("core player", &run_core_player_clock(&ts, 7.0));
     let _ = std::fs::remove_dir_all(dir);
 }
 
