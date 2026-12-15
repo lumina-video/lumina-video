@@ -187,7 +187,7 @@ impl PassthroughThread<'_> {
             };
             pending_seek = None;
             self.handle
-                .set_native_position(position.max(Duration::from_micros(1)));
+                .set_paced_position(position.max(Duration::from_micros(1)), MAX_LEAD);
             let (since, from) = *wall.get_or_insert((Instant::now(), position));
             let ahead = position
                 .saturating_sub(from)

@@ -70,6 +70,8 @@ struct AudioHandleInner {
     wall: Arc<dyn WallClock>,
     clock_anchor_us: AtomicU64,
     wall_bounded: AtomicBool,
+    paced_anchor_wall_us: AtomicU64,
+    paced_anchor_pos_us: AtomicU64,
     largest_callback_us: AtomicU64,
     fastest_speed_bits: AtomicU32,
     /// Volume level (0-100)
@@ -155,6 +157,8 @@ impl AudioHandle {
                 wall,
                 clock_anchor_us: AtomicU64::new(0),
                 wall_bounded: AtomicBool::new(false),
+                paced_anchor_wall_us: AtomicU64::new(0),
+                paced_anchor_pos_us: AtomicU64::new(0),
                 largest_callback_us: AtomicU64::new(0),
                 fastest_speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 volume: AtomicU32::new(100),
@@ -439,6 +443,23 @@ impl AudioHandle {
     /// Clears the native position (for seek/stop).
     pub fn clear_native_position(&self) {
         self.inner.native_position_us.store(0, Ordering::Relaxed);
+        self.inner.paced_anchor_wall_us.store(0, Ordering::Relaxed);
+    }
+
+    pub fn set_paced_position(&self, position: Duration, lead: Duration) {
+        let now = self.inner.wall.now_us();
+        let pos_us = position.as_micros() as u64;
+        if self.inner.paced_anchor_wall_us.load(Ordering::Relaxed) == 0 {
+            self.inner.paced_anchor_pos_us.store(pos_us, Ordering::Relaxed);
+            self.inner.paced_anchor_wall_us.store(now.max(1), Ordering::Relaxed);
+        }
+        let anchor_wall = self.inner.paced_anchor_wall_us.load(Ordering::Relaxed);
+        let anchor_pos = self.inner.paced_anchor_pos_us.load(Ordering::Relaxed);
+        let limit = anchor_pos
+            + now.saturating_sub(anchor_wall)
+            + lead.as_micros() as u64
+            + self.output_delay().as_micros() as u64;
+        self.set_native_position(Duration::from_micros(pos_us.min(limit)).max(Duration::from_micros(1)));
     }
 
     /// Sets the base PTS for audio position calculation (first sample's PTS).
@@ -1354,6 +1375,33 @@ pub fn fill_interleaved<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct StepWall(AtomicU64);
+
+    impl WallClock for StepWall {
+        fn now_us(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn a_passthrough_sink_that_reports_a_burst_cannot_move_the_clock_past_wall_time_plus_its_lead() {
+        let wall = Arc::new(StepWall(AtomicU64::new(5_000_000)));
+        let h = AudioHandle::with_wall_clock(wall.clone());
+        h.start_playback_epoch();
+        let lead = Duration::from_millis(120);
+        h.set_paced_position(Duration::from_secs(100), lead);
+        assert_eq!(h.position(), Duration::from_secs(100));
+        wall.0.fetch_add(1_000_000, Ordering::Relaxed);
+        h.set_paced_position(Duration::from_secs(160), lead);
+        assert_eq!(h.position(), Duration::from_millis(101_120));
+        wall.0.fetch_add(1_000_000, Ordering::Relaxed);
+        h.set_paced_position(Duration::from_millis(102_050), lead);
+        assert_eq!(h.position(), Duration::from_millis(102_050));
+        h.clear_native_position();
+        h.set_paced_position(Duration::from_secs(10), lead);
+        assert_eq!(h.position(), Duration::from_secs(10));
+    }
 
     #[test]
     fn the_user_delay_moves_the_clock_later_or_earlier() {
