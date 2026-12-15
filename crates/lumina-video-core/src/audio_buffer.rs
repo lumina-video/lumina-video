@@ -53,6 +53,10 @@ pub fn settle_window(period: Option<Duration>, gap: RefillGap) -> Duration {
     gap.span.max(period.unwrap_or_default() * P99_DENOMINATOR as u32)
 }
 
+pub fn first_window_floor(prefill_samples: usize, channels: u16) -> u32 {
+    (prefill_samples / usize::from(channels.max(1))).min(u32::MAX as usize) as u32
+}
+
 pub fn frames_covering(gap: Duration, rate: u32) -> u32 {
     ((gap.as_micros() * u128::from(rate)).div_ceil(1_000_000)).min(u128::from(u32::MAX)) as u32
 }
@@ -344,17 +348,10 @@ pub fn plan_hosted(
         reason,
     };
     let mut out: Vec<BufferDecision> = Vec::new();
-    if server_floor.is_some() && !default_failed(device, history, refusals) {
-        out.push(default(format!(
-            "{device}: a sound server owns this device, so its own default buffer is the first choice because the server picked its latency for a reason"
-        )));
-    }
     let Some((reported_min, reported_max)) = range else {
-        if out.is_empty() {
-            out.push(default(format!(
-                "{device} reports no buffer range, using its default buffer"
-            )));
-        }
+        out.push(default(format!(
+            "{device} reports no buffer range, using its default buffer"
+        )));
         return out;
     };
     let (min, max) = match refusals.accepted_range {
@@ -382,7 +379,7 @@ pub fn plan_hosted(
             choice: BufferChoice::Fixed(frames),
             reason: match server_floor {
                 Some(floor) => format!(
-                    "{device}: {frames} frames, the ladder starts at {floor} frames so one producer refill gap fits in a callback"
+                    "{device}: {frames} frames, a sound server's own default buffer can hold seconds of audio, so the ladder starts at the larger of the device minimum and the measured refill gap ({floor} frames)"
                 ),
                 None => format!("{device}: {frames} frames is the next size in its range"),
             },
@@ -399,7 +396,7 @@ pub fn plan_hosted(
             }
         }
     }
-    if server_floor.is_none() || out.is_empty() {
+    if !default_failed(device, history, refusals) || out.is_empty() {
         out.push(default(format!(
             "{device}: every fixed size was refused or none is offered, using its default buffer"
         )));
@@ -717,6 +714,7 @@ fn run_trial(device: cpal::Device, frames: u32, seconds: u64) -> Result<Trial, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_ring_buffer::RingBufferConfig;
 
     fn history(device: &str, trials: &[(u32, u64)]) -> BufferHistory {
         let mut h = BufferHistory::default();
@@ -818,16 +816,30 @@ mod tests {
     }
 
     #[test]
-    fn a_server_host_starts_at_its_default_buffer_then_a_ladder_that_covers_one_refill_gap() {
-        let policy = AudioBufferPolicy::default().with_server_floor(Some(frames_covering(Duration::from_millis(68), 48_000)));
+    fn a_server_host_never_starts_on_its_own_default_buffer_and_keeps_it_as_the_last_candidate() {
+        let ring = RingBufferConfig::for_vod(48_000, 2);
+        let floor = first_window_floor(ring.prefill_samples, 2);
+        assert_eq!(floor, 2_400);
+        let policy = AudioBufferPolicy::default().with_server_floor(Some(floor));
         let range = Some((1, 100_000));
         let plan = policy.plan_for("pulse sink", range);
-        assert_eq!(plan[0].choice, BufferChoice::DeviceDefault);
-        assert!(plan[0].reason.contains("sound server"), "{}", plan[0].reason);
-        assert_eq!(plan[1].choice, BufferChoice::Fixed(3_264));
-        assert!(plan[1].reason.contains("refill gap"), "{}", plan[1].reason);
+        assert_eq!(plan[0].choice, BufferChoice::Fixed(2_400));
+        assert!(plan[0].reason.contains("can hold seconds"), "{}", plan[0].reason);
+        assert_eq!(plan.last().unwrap().choice, BufferChoice::DeviceDefault);
+        assert_eq!(
+            plan.iter().filter(|d| d.choice == BufferChoice::DeviceDefault).count(),
+            1
+        );
+        let measured = AudioBufferPolicy::default()
+            .with_server_floor(Some(frames_covering(Duration::from_millis(68), 48_000)));
+        assert_eq!(measured.choose("pulse sink", range).choice, BufferChoice::Fixed(3_264));
+        assert_eq!(
+            measured.plan_for("pulse sink", range).last().unwrap().choice,
+            BufferChoice::DeviceDefault
+        );
         policy.note_default_refused("pulse sink", "underran");
-        assert_eq!(policy.choose("pulse sink", range).choice, BufferChoice::Fixed(3_264));
+        let after = policy.plan_for("pulse sink", range);
+        assert!(after.iter().all(|d| d.choice != BufferChoice::DeviceDefault));
         assert!(policy
             .describe_plan("pulse sink", range)
             .iter()

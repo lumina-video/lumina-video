@@ -976,7 +976,9 @@ mod cpal_impl {
             let device_name = crate::audio_output::device_name_of(&device);
             let host_name = device.id().ok().map(|i| i.host().name()).unwrap_or("unknown");
             let server_host = crate::audio_buffer::is_server_host(host_name);
-            let policy = &policy.with_server_floor(server_host.then_some(0));
+            let policy = &policy.with_server_floor(server_host.then(|| {
+                crate::audio_buffer::first_window_floor(ring_config.prefill_samples, device_channels)
+            }));
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
             handle.set_output_name(Some(device_name.clone()));
