@@ -44,6 +44,48 @@ pub enum PacketEvent {
     Ended,
 }
 
+pub const SILENCE_AFTER: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SilenceReading {
+    pub fill: usize,
+    pub packets_pushed: u64,
+    pub written: u64,
+    pub read: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct SilenceWatch {
+    since: Option<(Duration, SilenceReading)>,
+    reported: bool,
+}
+
+impl SilenceWatch {
+    pub fn observe(&mut self, now: Duration, r: SilenceReading) -> Option<String> {
+        if r.fill > 0 {
+            self.since = None;
+            self.reported = false;
+            return None;
+        }
+        let (start, at_start) = *self.since.get_or_insert((now, r));
+        if self.reported || now.saturating_sub(start) < SILENCE_AFTER {
+            return None;
+        }
+        self.reported = true;
+        let reason = if r.packets_pushed == at_start.packets_pushed {
+            "no audio packets were read from the container"
+        } else if r.written == at_start.written {
+            "the audio decoder produced no samples from the packets it was given"
+        } else {
+            "the sink drained everything the decoder wrote"
+        };
+        Some(format!(
+            "audio ring empty for {} ms while the sink is open: {reason}",
+            now.saturating_sub(start).as_millis()
+        ))
+    }
+}
+
 pub struct PacketPlayer<S: PacketSink> {
     demux: ReadAhead,
     info: ContainerInfo,
@@ -54,6 +96,10 @@ pub struct PacketPlayer<S: PacketSink> {
     audio_time_base: (i32, i32),
     audio_started: bool,
     held: Option<Packet>,
+    video_queue: VecDeque<Packet>,
+    silence: SilenceWatch,
+    audio_packets: u64,
+    started_at: std::time::Instant,
     demux_done: bool,
     first_presented: bool,
     video_ended: bool,
@@ -116,6 +162,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             audio_time_base,
             audio_started: false,
             held: None,
+            video_queue: VecDeque::new(),
+            silence: SilenceWatch::default(),
+            audio_packets: 0,
+            started_at: std::time::Instant::now(),
             demux_done: false,
             position_us: start_us,
             paused: false,
@@ -193,6 +243,7 @@ impl<S: PacketSink> PacketPlayer<S> {
                 return Ok(Some(packet));
             }
             audio.push(&packet).map_err(|e| e.to_string())?;
+            self.audio_packets += 1;
             if !self.audio_started {
                 self.audio_started = true;
                 audio.start();
@@ -208,6 +259,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             return Ok(None);
         };
         if packet.stream != sink.stream() {
+            return Ok(None);
+        }
+        if !self.video_queue.is_empty() || sink.backlog() > MAX_SINK_BACKLOG {
+            self.video_queue.push_back(packet);
             return Ok(None);
         }
         match sink.offer(&packet)? {
@@ -231,14 +286,36 @@ impl<S: PacketSink> PacketPlayer<S> {
         Ok(())
     }
 
+    fn flush_video_queue(&mut self) -> Result<(), String> {
+        while let Some(packet) = self.video_queue.front() {
+            let Some(sink) = self.sink.as_mut() else {
+                break;
+            };
+            if sink.backlog() > MAX_SINK_BACKLOG {
+                break;
+            }
+            match sink.offer(packet)? {
+                Offer::Taken { pts_us } => {
+                    self.position_us = pts_us;
+                    self.video_queue.pop_front();
+                }
+                Offer::Skipped => {
+                    self.video_queue.pop_front();
+                }
+                Offer::Busy => break,
+            }
+        }
+        Ok(())
+    }
+
     fn pump(&mut self) -> Result<(), String> {
         if self.paused {
             return Ok(());
         }
         self.share_clock();
+        self.flush_video_queue()?;
         for _ in 0..PACKETS_PER_POLL {
-            let backlog = self.sink.as_ref().map(|s| s.backlog()).unwrap_or(0);
-            if self.demux_done || backlog > MAX_SINK_BACKLOG {
+            if self.demux_done || self.video_queue.len() > MAX_SINK_BACKLOG {
                 break;
             }
             let next = match self.held.take() {
@@ -291,12 +368,35 @@ impl<S: PacketSink> PacketPlayer<S> {
         Ok(())
     }
 
+    fn watch_silence(&mut self) {
+        if self.paused || !self.audio_started {
+            return;
+        }
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+        if audio.is_drained() {
+            return;
+        }
+        let m = audio.metrics();
+        let reading = SilenceReading {
+            fill: m.fill_samples,
+            packets_pushed: self.audio_packets,
+            written: m.total_written,
+            read: m.total_read,
+        };
+        if let Some(note) = self.silence.observe(self.started_at.elapsed(), reading) {
+            self.events.push_back(PacketEvent::Note(note));
+        }
+    }
+
     pub fn poll(&mut self) -> Result<Vec<PacketEvent>, String> {
         if self.finished {
             return Ok(self.events.drain(..).collect());
         }
         self.pump()?;
         self.drain_sink()?;
+        self.watch_silence();
         if self.first_presented && !self.paused {
             self.events
                 .push_back(PacketEvent::Position(secs_of(self.position_us)));
@@ -343,6 +443,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             a.flush();
         }
         self.held = None;
+        self.video_queue.clear();
         self.demux_done = false;
         self.finished = false;
         self.video_ended = self.sink.is_none();
@@ -509,6 +610,7 @@ mod tests {
         finished: bool,
         paused: Vec<bool>,
         busy: bool,
+        backlog: usize,
         closed: bool,
         started: bool,
     }
@@ -518,6 +620,9 @@ mod tests {
     impl PacketSink for FakeSink {
         fn stream(&self) -> usize {
             0
+        }
+        fn backlog(&self) -> usize {
+            self.0.lock().unwrap().backlog
         }
         fn offer(&mut self, packet: &Packet) -> Result<Offer, String> {
             let mut l = self.0.lock().unwrap();
@@ -621,6 +726,79 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn audio_keeps_being_read_while_the_video_backlog_is_full() {
+        struct Steady(usize);
+        impl AudioDecode for Steady {
+            fn send(&mut self, _p: &Packet) -> Result<(), MediaError> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                if self.0 == 0 {
+                    return Ok(Receive::NeedInput);
+                }
+                self.0 -= 1;
+                Ok(Receive::Item(AudioSamples {
+                    data: vec![0.1; 1_536 * 2],
+                    sample_rate: 48_000,
+                    channels: 2,
+                    pts: Duration::ZERO,
+                }))
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_output_channels(&mut self, _c: u16) {}
+        }
+        struct Null;
+        impl crate::packet_audio::Transport for Null {
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+        }
+        let (producer, _consumer) =
+            crate::audio_ring_buffer::audio_ring_buffer(PacketAudio::ring_config());
+        let audio = PacketAudio::new(Box::new(Steady(0)), producer, AudioHandle::new(), Box::new(Null));
+        let (d, _) = source(60);
+        let log = Arc::new(Mutex::new(SinkLog {
+            backlog: MAX_SINK_BACKLOG + 1,
+            ..SinkLog::default()
+        }));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), Some((1, audio)));
+        for _ in 0..20 {
+            let _ = p.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let audio = p.audio().unwrap();
+        assert!(
+            audio.fill_level() > 0,
+            "the audio ring holds {} of {} samples while the video backlog is full",
+            audio.fill_level(),
+            audio.capacity()
+        );
+    }
+
+    #[test]
+    fn silence_is_reported_once_per_episode_with_its_reason() {
+        let ms = Duration::from_millis;
+        let empty = |pushed, written, read| SilenceReading { fill: 0, packets_pushed: pushed, written, read };
+        let mut w = SilenceWatch::default();
+        assert!(w.observe(ms(0), empty(0, 0, 0)).is_none());
+        assert!(w.observe(ms(900), empty(0, 0, 0)).is_none());
+        let note = w.observe(ms(1_100), empty(0, 0, 0)).unwrap();
+        assert!(note.contains("no audio packets were read"), "{note}");
+        assert!(w.observe(ms(5_000), empty(0, 0, 0)).is_none());
+        let live = SilenceReading { fill: 10, ..SilenceReading::default() };
+        assert!(w.observe(ms(5_100), live).is_none());
+        assert!(w.observe(ms(5_200), empty(5, 100, 100)).is_none());
+        let note = w.observe(ms(6_300), empty(9, 100, 100)).unwrap();
+        assert!(note.contains("decoder produced no samples"), "{note}");
+        assert!(w.observe(ms(6_400), live).is_none());
+        assert!(w.observe(ms(6_500), empty(9, 100, 100)).is_none());
+        let note = w.observe(ms(7_700), empty(12, 400, 400)).unwrap();
+        assert!(note.contains("sink drained everything"), "{note}");
     }
 
     #[test]
