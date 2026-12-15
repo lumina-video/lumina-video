@@ -97,6 +97,7 @@ pub struct PacketPlayer<S: PacketSink> {
     audio_started: bool,
     held: Option<Packet>,
     video_queue: VecDeque<Packet>,
+    clock_noted: bool,
     silence: SilenceWatch,
     audio_packets: u64,
     started_at: std::time::Instant,
@@ -163,6 +164,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             audio_started: false,
             held: None,
             video_queue: VecDeque::new(),
+            clock_noted: false,
             silence: SilenceWatch::default(),
             audio_packets: 0,
             started_at: std::time::Instant::now(),
@@ -226,6 +228,18 @@ impl<S: PacketSink> PacketPlayer<S> {
 
     fn share_clock(&mut self) {
         let clock = self.audio_clock_us();
+        if !self.clock_noted
+            && let Some(c) = clock.filter(|c| *c < DRAINED_US)
+        {
+            self.clock_noted = true;
+            let base = self.audio.as_ref().and_then(|a| a.handle().audio_base_pts());
+            self.events.push_back(PacketEvent::Note(format!(
+                "audio clock ready at {c} us: origin {} us, audio base {:?}, last video position {} us",
+                self.origin.as_micros(),
+                base,
+                self.position_us
+            )));
+        }
         if let Some(sink) = self.sink.as_mut() {
             sink.set_clock(clock);
         }
@@ -444,6 +458,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         self.held = None;
         self.video_queue.clear();
+        self.clock_noted = false;
         self.demux_done = false;
         self.finished = false;
         self.video_ended = self.sink.is_none();
