@@ -40,6 +40,64 @@ pub struct AudioBufferPolicy {
     pub refusals: Arc<Mutex<BTreeMap<String, Refusals>>>,
 }
 
+pub const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(4);
+pub const MAX_UNDERRUNS_IN_WINDOW: u64 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuneVerdict {
+    Wait,
+    Settled { frames: u32 },
+    StepUp { frames: u32, reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct BufferTuner {
+    frames: Option<u32>,
+    began: Option<(std::time::Duration, u64)>,
+    done: bool,
+}
+
+impl BufferTuner {
+    pub fn new(choice: BufferChoice) -> Self {
+        let frames = match choice {
+            BufferChoice::Fixed(f) => Some(f),
+            BufferChoice::DeviceDefault => None,
+        };
+        Self {
+            frames,
+            began: None,
+            done: frames.is_none(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn observe(&mut self, now: std::time::Duration, underruns: u64) -> TuneVerdict {
+        let Some(frames) = self.frames.filter(|_| !self.done) else {
+            return TuneVerdict::Wait;
+        };
+        let (start, base) = *self.began.get_or_insert((now, underruns));
+        let elapsed = now.saturating_sub(start);
+        if elapsed < SETTLE_WINDOW {
+            return TuneVerdict::Wait;
+        }
+        let in_window = underruns.saturating_sub(base);
+        if in_window <= MAX_UNDERRUNS_IN_WINDOW {
+            self.done = true;
+            return TuneVerdict::Settled { frames };
+        }
+        TuneVerdict::StepUp {
+            frames,
+            reason: format!(
+                "{frames} frames underran {in_window} times in {} ms of playback",
+                elapsed.as_millis()
+            ),
+        }
+    }
+}
+
 pub fn accepted_range_in(error: &str) -> Option<(u32, u32)> {
     let tail = error.split("supported range").nth(1)?;
     let (min, max) = tail.trim().split_once("..=")?;
@@ -368,6 +426,63 @@ mod tests {
                 .collect(),
         );
         h
+    }
+
+    #[test]
+    fn a_size_that_underruns_is_stepped_up_the_ladder_until_the_device_keeps_up() {
+        use std::time::Duration;
+        let policy = AudioBufferPolicy::default();
+        let range = Some((128, 2048));
+        let threshold = 512u32;
+        let mut chosen = Vec::new();
+        let mut choice = policy.choose("tv", range).choice;
+        for _ in 0..8 {
+            let BufferChoice::Fixed(frames) = choice else { break };
+            chosen.push(frames);
+            let mut tuner = BufferTuner::new(choice);
+            let mut underruns = 0u64;
+            let mut verdict = TuneVerdict::Wait;
+            for second in 0..=8u64 {
+                if frames < threshold {
+                    underruns += 32;
+                }
+                verdict = tuner.observe(Duration::from_secs(second), underruns);
+                if verdict != TuneVerdict::Wait {
+                    break;
+                }
+            }
+            match verdict {
+                TuneVerdict::Settled { frames } => {
+                    assert!(frames >= threshold);
+                    break;
+                }
+                TuneVerdict::StepUp { frames, reason } => {
+                    assert!(reason.contains("underran"), "{reason}");
+                    policy.note_refused("tv", frames, &reason);
+                    choice = policy.choose("tv", range).choice;
+                }
+                TuneVerdict::Wait => panic!("no verdict in 8 s"),
+            }
+        }
+        assert_eq!(chosen, vec![128, 256, 512]);
+        assert!(policy
+            .describe_plan("tv", range)
+            .iter()
+            .any(|l| l.contains("rejected Fixed(256)") && l.contains("underran")));
+    }
+
+    #[test]
+    fn a_device_default_buffer_and_a_clean_run_are_never_stepped() {
+        use std::time::Duration;
+        let mut t = BufferTuner::new(BufferChoice::DeviceDefault);
+        assert!(t.is_done());
+        assert_eq!(t.observe(Duration::from_secs(60), 9_999), TuneVerdict::Wait);
+        let mut t = BufferTuner::new(BufferChoice::Fixed(256));
+        assert_eq!(t.observe(Duration::from_secs(0), 5), TuneVerdict::Wait);
+        assert_eq!(
+            t.observe(Duration::from_secs(5), 7),
+            TuneVerdict::Settled { frames: 256 }
+        );
     }
 
     #[test]
