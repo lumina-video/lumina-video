@@ -964,12 +964,7 @@ mod cpal_impl {
             let device_name = crate::audio_output::device_name_of(&device);
             let host_name = device.id().ok().map(|i| i.host().name()).unwrap_or("unknown");
             let server_host = crate::audio_buffer::is_server_host(host_name);
-            let policy = &policy.with_server_floor(server_host.then(|| {
-                crate::audio_buffer::frames_covering(
-                    Some(crate::audio_buffer::OBSERVED_TV_REFILL_GAP_P99),
-                    stream_sample_rate,
-                )
-            }));
+            let policy = &policy.with_server_floor(server_host.then_some(0));
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
             handle.set_output_name(Some(device_name.clone()));
@@ -1035,7 +1030,13 @@ mod cpal_impl {
             let session = crate::audio_buffer::TuningSession::new(
                 &device_name,
                 buffer_range,
-                stream_sample_rate,
+                crate::audio_buffer::StreamTiming {
+                    rate: stream_sample_rate,
+                    ring_span: Duration::from_secs_f64(
+                        ring_config.capacity_samples as f64
+                            / (f64::from(stream_sample_rate) * f64::from(device_channels.max(1))),
+                    ),
+                },
                 policy.clone(),
                 chosen,
                 stream,
@@ -1134,7 +1135,7 @@ mod cpal_impl {
             self.state
         }
 
-        pub fn tune(&mut self, refill_gap: Option<Duration>) -> Option<String> {
+        pub fn tune(&mut self, refill_gap: Option<crate::audio_buffer::RefillGap>) -> Option<String> {
             let note = self
                 .session
                 .tick(self.began.elapsed(), self.handle.underruns(), refill_gap);

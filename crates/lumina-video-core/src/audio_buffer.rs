@@ -8,9 +8,15 @@ pub fn is_server_host(name: &str) -> bool {
     matches!(name, "PulseAudio" | "PipeWire" | "JACK")
 }
 
-pub const REFILLS_OBSERVED: u32 = 100;
-pub const OBSERVED_TV_REFILL_GAP_P99: Duration = Duration::from_millis(68);
-const GAP_MEMORY: usize = 512;
+pub const P99_DENOMINATOR: usize = 100;
+pub const TAIL_EVENTS_NEEDED: usize = 50;
+pub const REFILLS_NEEDED: usize = TAIL_EVENTS_NEEDED * P99_DENOMINATOR;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefillGap {
+    pub p99: Duration,
+    pub span: Duration,
+}
 
 #[derive(Debug, Default)]
 pub struct GapTracker {
@@ -21,7 +27,7 @@ pub struct GapTracker {
 impl GapTracker {
     pub fn note(&mut self, now: Duration) {
         if let Some(last) = self.last {
-            if self.gaps.len() == GAP_MEMORY {
+            if self.gaps.len() == REFILLS_NEEDED {
                 self.gaps.pop_front();
             }
             self.gaps.push_back(now.saturating_sub(last));
@@ -29,23 +35,25 @@ impl GapTracker {
         self.last = Some(now);
     }
 
-    pub fn p99(&self) -> Option<Duration> {
-        if self.gaps.len() < REFILLS_OBSERVED as usize {
+    pub fn measured(&self) -> Option<RefillGap> {
+        if self.gaps.len() < REFILLS_NEEDED {
             return None;
         }
         let mut sorted: Vec<Duration> = self.gaps.iter().copied().collect();
         sorted.sort();
-        sorted.get(sorted.len() * 99 / 100).copied()
+        let p99 = sorted[sorted.len() * (P99_DENOMINATOR - 1) / P99_DENOMINATOR];
+        Some(RefillGap {
+            p99,
+            span: self.gaps.iter().sum(),
+        })
     }
 }
 
-pub fn settle_window(period: Option<Duration>, refill_gap: Option<Duration>) -> Duration {
-    let gap = refill_gap.unwrap_or(OBSERVED_TV_REFILL_GAP_P99);
-    period.unwrap_or_default().max(gap) * REFILLS_OBSERVED
+pub fn settle_window(period: Option<Duration>, gap: RefillGap) -> Duration {
+    gap.span.max(period.unwrap_or_default() * P99_DENOMINATOR as u32)
 }
 
-pub fn frames_covering(gap: Option<Duration>, rate: u32) -> u32 {
-    let gap = gap.unwrap_or(OBSERVED_TV_REFILL_GAP_P99);
+pub fn frames_covering(gap: Duration, rate: u32) -> u32 {
     ((gap.as_micros() * u128::from(rate)).div_ceil(1_000_000)).min(u128::from(u32::MAX)) as u32
 }
 
@@ -101,12 +109,13 @@ pub enum TuneVerdict {
 pub struct BufferTuner {
     choice: BufferChoice,
     period: Option<Duration>,
+    ring_span: Duration,
     began: Option<(Duration, u64)>,
     done: bool,
 }
 
 impl BufferTuner {
-    pub fn new(choice: BufferChoice, rate: u32) -> Self {
+    pub fn new(choice: BufferChoice, rate: u32, ring_span: Duration) -> Self {
         let period = match choice {
             BufferChoice::Fixed(frames) if rate > 0 => {
                 Some(Duration::from_micros(u64::from(frames) * 1_000_000 / u64::from(rate)))
@@ -116,6 +125,7 @@ impl BufferTuner {
         Self {
             choice,
             period,
+            ring_span,
             began: None,
             done: false,
         }
@@ -129,48 +139,58 @@ impl BufferTuner {
         self.done = true;
     }
 
-    pub fn window(&self, refill_gap: Option<Duration>) -> Duration {
-        settle_window(self.period, refill_gap)
+    pub fn window(&self, gap: RefillGap) -> Duration {
+        settle_window(self.period, gap)
     }
 
     pub fn observe(
         &mut self,
         now: Duration,
         underruns: u64,
-        refill_gap: Option<Duration>,
+        refill_gap: Option<RefillGap>,
     ) -> TuneVerdict {
         if self.done {
             return TuneVerdict::Wait;
         }
         let (start, base) = *self.began.get_or_insert((now, underruns));
         let elapsed = now.saturating_sub(start);
-        if elapsed < self.window(refill_gap) {
-            return TuneVerdict::Wait;
-        }
         let heard = underruns.saturating_sub(base);
-        if heard == 0 {
+        if heard > 0 && elapsed >= self.ring_span.max(self.period.unwrap_or_default()) {
+            return TuneVerdict::StepUp {
+                choice: self.choice,
+                underruns: heard,
+                reason: format!(
+                    "{:?} underran {heard} times in {} ms of playback",
+                    self.choice,
+                    elapsed.as_millis()
+                ),
+            };
+        }
+        let Some(gap) = refill_gap else {
+            return TuneVerdict::Wait;
+        };
+        if heard == 0 && elapsed >= self.window(gap) {
             self.done = true;
             return TuneVerdict::Settled {
                 choice: self.choice,
                 underruns: 0,
             };
         }
-        TuneVerdict::StepUp {
-            choice: self.choice,
-            underruns: heard,
-            reason: format!(
-                "{:?} underran {heard} times in {} ms of playback",
-                self.choice,
-                elapsed.as_millis()
-            ),
-        }
+        TuneVerdict::Wait
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTiming {
+    pub rate: u32,
+    pub ring_span: Duration,
 }
 
 pub struct TuningSession<S> {
     device: String,
     range: Option<(u32, u32)>,
     rate: u32,
+    ring_span: Duration,
     policy: AudioBufferPolicy,
     tuner: BufferTuner,
     choice: BufferChoice,
@@ -182,18 +202,20 @@ impl<S> TuningSession<S> {
     pub fn new(
         device: &str,
         range: Option<(u32, u32)>,
-        rate: u32,
+        timing: StreamTiming,
         policy: AudioBufferPolicy,
         choice: BufferChoice,
         sink: S,
         build: Box<dyn FnMut(BufferChoice) -> Result<S, String> + Send>,
     ) -> Self {
+        let StreamTiming { rate, ring_span } = timing;
         Self {
             device: device.to_string(),
             range,
             rate,
+            ring_span,
             policy,
-            tuner: BufferTuner::new(choice, rate),
+            tuner: BufferTuner::new(choice, rate, ring_span),
             choice,
             sink,
             build,
@@ -212,15 +234,23 @@ impl<S> TuningSession<S> {
         self.tuner.is_done()
     }
 
-    pub fn tick(&mut self, now: Duration, underruns: u64, gap: Option<Duration>) -> Option<String> {
+    pub fn tick(
+        &mut self,
+        now: Duration,
+        underruns: u64,
+        gap: Option<RefillGap>,
+    ) -> Option<String> {
+        if let (Some(g), Some(floor)) = (gap, self.policy.server_floor.as_mut()) {
+            *floor = frames_covering(g.p99, self.rate);
+        }
         match self.tuner.observe(now, underruns, gap) {
             TuneVerdict::Wait => None,
             TuneVerdict::Settled { choice, underruns } => {
                 self.policy.record_trial(&self.device, choice, underruns);
+                let window = gap.map(|g| self.tuner.window(g).as_millis()).unwrap_or(0);
                 Some(format!(
-                    "{}: {choice:?} ran {} ms without an underrun and is kept",
-                    self.device,
-                    self.tuner.window(gap).as_millis()
+                    "{}: {choice:?} ran {window} ms without an underrun and is kept",
+                    self.device
                 ))
             }
             TuneVerdict::StepUp {
@@ -249,7 +279,7 @@ impl<S> TuningSession<S> {
                     Ok(sink) => {
                         self.sink = sink;
                         self.choice = next;
-                        self.tuner = BufferTuner::new(next, self.rate);
+                        self.tuner = BufferTuner::new(next, self.rate, self.ring_span);
                         Some(format!(
                             "{}: {reason}, stepping to {next:?}",
                             self.device
@@ -704,33 +734,92 @@ mod tests {
     }
 
     #[test]
-    fn the_window_scales_with_the_callback_period_and_the_measured_refill_gap() {
+    fn the_window_covers_every_refill_the_estimate_used_and_as_many_callbacks_as_refills() {
         let ms = Duration::from_millis;
-        let small = settle_window(Some(ms(3)), Some(ms(20)));
-        let slow_refill = settle_window(Some(ms(3)), Some(ms(68)));
-        let long_period = settle_window(Some(ms(200)), Some(ms(68)));
-        assert_eq!(small, ms(2_000));
-        assert_eq!(slow_refill, ms(6_800));
-        assert_eq!(long_period, ms(20_000));
-        assert_eq!(settle_window(None, None), OBSERVED_TV_REFILL_GAP_P99 * REFILLS_OBSERVED);
-        assert_eq!(frames_covering(Some(ms(68)), 48_000), 3_264);
+        let gap = |p99, span| RefillGap { p99: ms(p99), span: ms(span) };
+        assert_eq!(settle_window(Some(ms(3)), gap(20, 20_000)), ms(20_000));
+        assert_eq!(settle_window(Some(ms(3_000)), gap(68, 20_000)), ms(300_000));
+        assert_eq!(settle_window(None, gap(20, 25_000)), ms(25_000));
+        assert_eq!(frames_covering(ms(68), 48_000), 3_264);
+        assert_eq!(frames_covering(ms(0), 48_000), 0);
     }
 
     #[test]
-    fn the_refill_gap_is_the_99th_percentile_of_what_was_seen() {
+    fn nothing_is_measured_until_the_tracker_holds_the_derived_number_of_refills() {
         let mut g = GapTracker::default();
         let mut t = Duration::ZERO;
-        assert!(g.p99().is_none());
-        for i in 0..300u64 {
+        assert!(g.measured().is_none());
+        for i in 0..=REFILLS_NEEDED {
+            assert!(g.measured().is_none() || i == REFILLS_NEEDED, "measured too early at {i}");
             t += if i % 50 == 0 { Duration::from_millis(68) } else { Duration::from_millis(20) };
             g.note(t);
         }
-        assert_eq!(g.p99(), Some(Duration::from_millis(68)));
+        let m = g.measured().unwrap();
+        assert_eq!(m.p99, Duration::from_millis(68));
+        assert!(m.span > Duration::from_secs(20));
+        let mut t2 = BufferTuner::new(BufferChoice::Fixed(128), 48_000, Duration::from_millis(500));
+        assert_eq!(t2.observe(Duration::from_secs(1_000), 0, None), TuneVerdict::Wait);
+        let mut t3 = BufferTuner::new(BufferChoice::Fixed(128), 48_000, Duration::from_millis(500));
+        assert_eq!(t3.observe(Duration::ZERO, 0, None), TuneVerdict::Wait);
+        assert!(matches!(
+            t3.observe(Duration::from_millis(600), 7, None),
+            TuneVerdict::StepUp { underruns: 7, .. }
+        ));
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn modelled_p99_spread(refills: usize, windows: usize, period: Duration) -> Duration {
+        let mut rng = Lcg(0x9e37_79b9_7f4a_7c15);
+        let mut p99s = Vec::new();
+        for _ in 0..windows {
+            let mut g = GapTracker::default();
+            let mut now = Duration::ZERO;
+            g.note(now);
+            let mut sorted: Vec<Duration> = Vec::new();
+            for _ in 0..refills {
+                let stall = if rng.unit() < 0.03 { period.mul_f64(4.0 * rng.unit()) } else { Duration::ZERO };
+                let gap = period + stall;
+                now += gap;
+                sorted.push(gap);
+            }
+            sorted.sort();
+            p99s.push(sorted[sorted.len() * (P99_DENOMINATOR - 1) / P99_DENOMINATOR]);
+            let _ = g;
+        }
+        *p99s.iter().max().unwrap() - *p99s.iter().min().unwrap()
+    }
+
+    #[test]
+    fn the_refill_count_is_the_smallest_where_the_p99_holds_still_to_one_producer_period() {
+        let period = Duration::from_micros(21_333);
+        let spread = |n| modelled_p99_spread(n, 200, period);
+        let few = spread(P99_DENOMINATOR);
+        let derived = spread(REFILLS_NEEDED);
+        let fewer_tail_events = spread(REFILLS_NEEDED / 2);
+        assert!(few > period, "{few:?} with {P99_DENOMINATOR} refills");
+        assert!(derived <= period, "{derived:?} with {REFILLS_NEEDED} refills");
+        assert!(fewer_tail_events > period, "{fewer_tail_events:?} with {} refills", REFILLS_NEEDED / 2);
+    }
+
+    #[test]
+    fn print_spreads() {
+        let period = Duration::from_micros(21_333);
+        for n in [100usize, 300, 1_000, 3_000, 10_000, 30_000, 100_000] {
+            eprintln!("SPREAD {n} {:?}", modelled_p99_spread(n, 200, period));
+        }
     }
 
     #[test]
     fn a_server_host_starts_at_its_default_buffer_then_a_ladder_that_covers_one_refill_gap() {
-        let policy = AudioBufferPolicy::default().with_server_floor(Some(frames_covering(Some(Duration::from_millis(68)), 48_000)));
+        let policy = AudioBufferPolicy::default().with_server_floor(Some(frames_covering(Duration::from_millis(68), 48_000)));
         let range = Some((1, 100_000));
         let plan = policy.plan_for("pulse sink", range);
         assert_eq!(plan[0].choice, BufferChoice::DeviceDefault);
@@ -758,7 +847,7 @@ mod tests {
         TuningSession::new(
             "tv",
             range,
-            48_000,
+            StreamTiming { rate: 48_000, ring_span: Duration::from_millis(500) },
             policy.clone(),
             first,
             first,
@@ -786,7 +875,11 @@ mod tests {
             if below {
                 underruns += 3;
             }
-            if let Some(n) = session.tick(now, underruns, Some(Duration::from_millis(20))) {
+            if let Some(n) = session.tick(
+                now,
+                underruns,
+                Some(RefillGap { p99: Duration::from_millis(20), span: Duration::from_secs(8) }),
+            ) {
                 notes.push(n);
             }
         }
@@ -800,7 +893,7 @@ mod tests {
         let policy = AudioBufferPolicy::from_history_file(Some(&file));
         let builds = Arc::new(Mutex::new(Vec::new()));
         let mut session = fake_session(512, &policy, builds.clone());
-        let notes = run_fake(&mut session, 512, 40);
+        let notes = run_fake(&mut session, 512, 80);
         assert_eq!(
             *builds.lock().unwrap(),
             vec![BufferChoice::Fixed(256), BufferChoice::Fixed(512)]
@@ -823,7 +916,7 @@ mod tests {
         let policy = AudioBufferPolicy::default();
         let builds = Arc::new(Mutex::new(Vec::new()));
         let mut session = fake_session(0, &policy, builds.clone());
-        let notes = run_fake(&mut session, 0, 30);
+        let notes = run_fake(&mut session, 0, 40);
         assert!(session.is_settled());
         assert_eq!(session.choice(), BufferChoice::Fixed(128));
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -833,7 +926,7 @@ mod tests {
         let mut broken = TuningSession::new(
             "bad",
             range,
-            48_000,
+            StreamTiming { rate: 48_000, ring_span: Duration::from_millis(500) },
             policy.clone(),
             first,
             first,

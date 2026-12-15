@@ -12,7 +12,7 @@ pub trait Transport: Send {
     fn play(&mut self);
     fn pause(&mut self);
     fn flush(&mut self) {}
-    fn tune(&mut self, _refill_gap: Option<Duration>) {}
+    fn tune(&mut self, _refill_gap: Option<crate::audio_buffer::RefillGap>) {}
 }
 
 #[cfg(any(
@@ -30,7 +30,7 @@ impl Transport for crate::audio::AudioPlayer {
         crate::audio::AudioPlayer::pause(self)
     }
 
-    fn tune(&mut self, refill_gap: Option<Duration>) {
+    fn tune(&mut self, refill_gap: Option<crate::audio_buffer::RefillGap>) {
         crate::audio::AudioPlayer::tune(self, refill_gap);
     }
 }
@@ -113,7 +113,7 @@ impl PacketAudio {
     }
 
     pub fn tune(&mut self) {
-        let gap = self.refills.p99();
+        let gap = self.refills.measured();
         self.transport.tune(gap);
     }
 
