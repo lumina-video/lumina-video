@@ -64,6 +64,8 @@ impl OutputPump {
         convert: impl Fn(f32) -> T,
     ) {
         let zero = convert(0.0f32);
+        self.handle
+            .note_callback_frames(data.len() / self.output_channels);
         if !playing {
             data.fill(zero);
             return;
@@ -255,7 +257,7 @@ mod tests {
         }
 
         fn tolerance(&self) -> Duration {
-            Duration::from_millis(250) + self.handle.output_delay()
+            self.handle.clock_tolerance()
         }
     }
 
@@ -265,7 +267,9 @@ mod tests {
         rig.pump.set_device_delay(Duration::from_millis(14), 14 * 96);
         for second in 0..120u64 {
             rig.feed_ms(6_000);
-            rig.callback_ms(6_000);
+            for _ in 0..600 {
+                rig.callback_ms(10);
+            }
             rig.wall.advance(1_000_000);
             let position = rig.handle.position();
             let wall = rig.wall_elapsed();
@@ -274,6 +278,17 @@ mod tests {
                 "after {second} s of wall time the clock reads {position:?} against {wall:?}"
             );
         }
+        assert!(rig.tolerance() <= Duration::from_millis(40));
+    }
+
+    #[test]
+    fn a_legitimately_large_callback_is_inside_the_derived_tolerance() {
+        let mut rig = Rig::new();
+        rig.feed_ms(1_000);
+        rig.callback_ms(100);
+        let position = rig.handle.position();
+        assert_eq!(position, Duration::from_millis(100));
+        assert!(rig.tolerance() >= Duration::from_millis(200));
     }
 
     #[test]

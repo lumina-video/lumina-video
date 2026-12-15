@@ -50,8 +50,6 @@ pub struct AudioHandle {
     inner: Arc<AudioHandleInner>,
 }
 
-const CLOCK_TOLERANCE: Duration = Duration::from_millis(250);
-
 pub trait WallClock: Send + Sync {
     fn now_us(&self) -> u64;
 }
@@ -72,6 +70,7 @@ struct AudioHandleInner {
     wall: Arc<dyn WallClock>,
     clock_anchor_us: AtomicU64,
     wall_bounded: AtomicBool,
+    largest_callback_us: AtomicU64,
     fastest_speed_bits: AtomicU32,
     /// Volume level (0-100)
     volume: AtomicU32,
@@ -156,6 +155,7 @@ impl AudioHandle {
                 wall,
                 clock_anchor_us: AtomicU64::new(0),
                 wall_bounded: AtomicBool::new(false),
+                largest_callback_us: AtomicU64::new(0),
                 fastest_speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 volume: AtomicU32::new(100),
                 muted: AtomicBool::new(false),
@@ -358,6 +358,20 @@ impl AudioHandle {
         self.inner.wall_bounded.store(true, Ordering::Relaxed);
     }
 
+    pub fn note_callback_frames(&self, frames: usize) {
+        let rate = u64::from(self.inner.sample_rate.load(Ordering::Relaxed));
+        if rate == 0 {
+            return;
+        }
+        let us = frames as u64 * 1_000_000 / rate;
+        self.inner.largest_callback_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub fn clock_tolerance(&self) -> Duration {
+        let callback = Duration::from_micros(self.inner.largest_callback_us.load(Ordering::Relaxed));
+        callback * 2 + self.output_delay()
+    }
+
     fn media_elapsed(&self) -> Duration {
         let raw = self.unbounded_media_elapsed();
         let anchor = self.inner.clock_anchor_us.load(Ordering::Acquire);
@@ -366,9 +380,7 @@ impl AudioHandle {
         }
         let wall_us = self.inner.wall.now_us().saturating_sub(anchor) as f64;
         let fastest = f32::from_bits(self.inner.fastest_speed_bits.load(Ordering::Relaxed)) as f64;
-        let bound = Duration::from_micros((wall_us * fastest) as u64)
-            + CLOCK_TOLERANCE
-            + self.output_delay();
+        let bound = Duration::from_micros((wall_us * fastest) as u64) + self.clock_tolerance();
         raw.min(bound)
     }
 
