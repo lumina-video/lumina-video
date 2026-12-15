@@ -92,7 +92,15 @@ impl PacketAudio {
     }
 
     pub fn has_room(&self) -> bool {
-        self.feed.fill_level() < self.feed.capacity() / 2
+        self.feed.fill_level() + self.feed.pending_samples() < self.feed.capacity() / 2
+    }
+
+    pub fn expect_start(&mut self, start: Option<Duration>) {
+        self.feed.expect_start(start);
+    }
+
+    pub fn service(&mut self) {
+        self.feed.service();
     }
 
     pub fn fill_level(&self) -> usize {
@@ -150,7 +158,7 @@ impl PacketAudio {
     }
 
     pub fn is_drained(&self) -> bool {
-        self.ended && self.feed.fill_level() == 0
+        self.ended && self.feed.fill_level() == 0 && self.feed.pending_samples() == 0
     }
 
     pub fn flush(&mut self) {

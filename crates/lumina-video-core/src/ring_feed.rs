@@ -1,3 +1,6 @@
+use std::collections::VecDeque;
+use std::time::Duration;
+
 use crate::audio::{AudioHandle, AudioSamples};
 use crate::audio_ring_buffer::{RingBufferMetrics, RingBufferProducer};
 
@@ -7,6 +10,10 @@ pub struct RingFeed {
     rate: u32,
     awaiting_first: bool,
     overflow_at_epoch: Option<u64>,
+    expected_start: Option<Duration>,
+    lead_remaining: usize,
+    held: VecDeque<AudioSamples>,
+    channels: usize,
 }
 
 impl RingFeed {
@@ -17,6 +24,42 @@ impl RingFeed {
             rate,
             awaiting_first: true,
             overflow_at_epoch: None,
+            expected_start: None,
+            lead_remaining: 0,
+            held: VecDeque::new(),
+            channels: 2,
+        }
+    }
+
+    pub fn expect_start(&mut self, start: Option<Duration>) {
+        self.expected_start = start;
+    }
+
+    pub fn held_samples(&self) -> usize {
+        self.held.iter().map(|b| b.data.len()).sum()
+    }
+
+    fn room(&self) -> usize {
+        (self.producer.capacity() / 2).saturating_sub(self.producer.fill_level())
+    }
+
+    pub fn service(&mut self) {
+        loop {
+            let room = self.room();
+            if room == 0 {
+                break;
+            }
+            if self.lead_remaining > 0 {
+                let channels = self.channels.max(1);
+                let n = (room.min(self.lead_remaining) / channels).max(1) * channels;
+                let n = n.min(self.lead_remaining);
+                self.producer.write(&vec![0.0f32; n]);
+                self.lead_remaining -= n;
+            } else if let Some(block) = self.held.pop_front() {
+                self.producer.write(&block.data);
+            } else {
+                break;
+            }
         }
     }
 
@@ -51,17 +94,38 @@ impl RingFeed {
     pub fn write(&mut self, samples: &AudioSamples) {
         if self.awaiting_first {
             self.awaiting_first = false;
+            self.channels = usize::from(samples.channels).max(1);
             self.handle
                 .set_audio_format(self.rate, u32::from(samples.channels));
-            self.handle.set_audio_base_pts(samples.pts);
+            let lead = self
+                .expected_start
+                .take()
+                .and_then(|start| samples.pts.checked_sub(start))
+                .filter(|lead| !lead.is_zero());
+            match lead {
+                Some(lead) => {
+                    let frames = (lead.as_secs_f64() * f64::from(self.rate)).round() as usize;
+                    self.lead_remaining = frames * self.channels;
+                    self.handle.set_audio_base_pts(samples.pts.saturating_sub(lead));
+                }
+                None => self.handle.set_audio_base_pts(samples.pts),
+            }
         }
-        self.producer.write(&samples.data);
+        if self.lead_remaining > 0 || !self.held.is_empty() {
+            self.held.push_back(samples.clone());
+            self.service();
+        } else {
+            self.producer.write(&samples.data);
+        }
     }
 
     pub fn flush(&mut self) {
         self.producer.request_flush();
         self.awaiting_first = true;
         self.overflow_at_epoch = None;
+        self.expected_start = None;
+        self.lead_remaining = 0;
+        self.held.clear();
     }
 
     pub fn finish(&self) {
@@ -74,6 +138,10 @@ impl RingFeed {
             self.handle.set_speed(speed);
         }
         rate
+    }
+
+    pub fn pending_samples(&self) -> usize {
+        self.lead_remaining + self.held_samples()
     }
 
     pub fn fill_level(&self) -> usize {

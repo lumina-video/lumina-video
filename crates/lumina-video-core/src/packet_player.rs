@@ -143,6 +143,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             .chain(audio_stream)
             .collect();
         let _ = inner.set_active_streams(&active);
+        let mut audio = audio;
         let mut start_us = 0;
         let mut events = VecDeque::new();
         if start_secs > 0 {
@@ -152,6 +153,9 @@ impl<S: PacketSink> PacketPlayer<S> {
                     "start at {start_secs} s refused, playing from 0: {e}"
                 ))),
             }
+        }
+        if let Some((_, a)) = audio.as_mut() {
+            a.expect_start(Some(origin + Duration::from_micros(start_us as u64)));
         }
         let audio_time_base = audio_stream
             .and_then(|i| info.streams.get(i))
@@ -293,7 +297,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         match sink.offer(&packet)? {
             Offer::Taken { pts_us } => {
-                self.position_us = pts_us;
+                if self.audio.is_none() {
+                    self.position_us = pts_us;
+                }
                 Ok(None)
             }
             Offer::Busy => Ok(Some(packet)),
@@ -322,7 +328,9 @@ impl<S: PacketSink> PacketPlayer<S> {
             }
             match sink.offer(packet)? {
                 Offer::Taken { pts_us } => {
-                    self.position_us = pts_us;
+                    if self.audio.is_none() {
+                        self.position_us = pts_us;
+                    }
                     self.video_queue.pop_front();
                 }
                 Offer::Skipped => {
@@ -340,6 +348,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         self.share_clock();
         self.flush_video_queue()?;
+        if let Some(a) = self.audio.as_mut() {
+            a.service();
+        }
         for _ in 0..PACKETS_PER_POLL {
             if self.demux_done || self.video_queue.len() > self.backlog_limit {
                 break;

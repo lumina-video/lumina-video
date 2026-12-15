@@ -135,6 +135,35 @@ impl lumina_video_core::media_backend::Demuxer for NoDemuxer {
 }
 
 #[test]
+fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_at_zero_and_keeps_wall_pace() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("live-clock-late");
+    let Some(ts) = late_audio_ts(&dir, 4096, "2.6") else {
+        common::fixture_failed("late audio transport stream");
+        return;
+    };
+    let samples = run_clock(&ts, 7.0);
+    assert!(samples.len() > 20, "{} position events", samples.len());
+    let first = samples.first().unwrap().1;
+    assert!(first.abs() < 0.5, "the first position was {first} s");
+    for (wall, position) in &samples {
+        assert!(
+            *position >= -0.1 && *position <= wall + 1.0,
+            "position {position} s after {wall} s of wall time: {samples:?}"
+        );
+    }
+    let backwards = samples.windows(2).filter(|w| w[1].1 + 0.05 < w[0].1).count();
+    assert_eq!(backwards, 0, "the position went backwards {backwards} times");
+    let (w0, p0) = samples[samples.len() / 3];
+    let (w1, p1) = *samples.last().unwrap();
+    let pace = (p1 - p0) / (w1 - w0);
+    assert!((0.8..=1.2).contains(&pace), "pace {pace} s per wall second");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_live_channel_with_a_large_first_pts_and_late_audio_keeps_the_position_near_zero() {
     if !common::ffmpeg_available() {
         return;
