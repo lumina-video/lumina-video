@@ -77,6 +77,104 @@ pub fn choose_device_id<'a>(wanted: Option<&str>, listed: &'a [OutputDevice]) ->
     wanted.and_then(|w| listed.iter().find(|d| d.id == w))
 }
 
+pub const PULSE_SOCKET_CANDIDATES: [&str; 2] = ["/var/run/pulse/native", "/run/pulse/native"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PulseChoice {
+    FromEnvironment(String),
+    Found(std::path::PathBuf),
+    Unavailable(Vec<String>),
+}
+
+pub fn probe_pulse_socket(path: &std::path::Path) -> Result<(), String> {
+    std::os::unix::net::UnixStream::connect(path)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn choose_pulse_server(
+    pulse_server: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    candidates: &[std::path::PathBuf],
+    probe: impl Fn(&std::path::Path) -> Result<(), String>,
+) -> PulseChoice {
+    if let Some(server) = pulse_server.filter(|s| !s.is_empty()) {
+        return PulseChoice::FromEnvironment(server.to_string());
+    }
+    let mut all: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = xdg_runtime_dir.filter(|d| !d.is_empty()) {
+        all.push(std::path::Path::new(dir).join("pulse/native"));
+    }
+    all.extend(candidates.iter().cloned());
+    let mut reasons = Vec::new();
+    for path in all {
+        match probe(&path) {
+            Ok(()) => return PulseChoice::Found(path),
+            Err(reason) => reasons.push(reason),
+        }
+    }
+    PulseChoice::Unavailable(reasons)
+}
+
+pub fn dead_end_warning(host: &str, choice: &PulseChoice) -> Option<String> {
+    if host == "ALSA" {
+        if let PulseChoice::FromEnvironment(_) | PulseChoice::Found(_) = choice {
+            return Some(format!(
+                "audio host ALSA chosen while a PulseAudio server is reachable ({choice:?}): sound sent to ALSA may never reach the speakers"
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "pulse-audio")]
+#[allow(unsafe_code)]
+pub fn system_host() -> cpal::Host {
+    static CHOSEN: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
+    let id = *CHOSEN.get_or_init(|| {
+        let candidates: Vec<std::path::PathBuf> =
+            PULSE_SOCKET_CANDIDATES.iter().map(std::path::PathBuf::from).collect();
+        let choice = choose_pulse_server(
+            std::env::var("PULSE_SERVER").ok().as_deref(),
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+            &candidates,
+            probe_pulse_socket,
+        );
+        if let PulseChoice::Found(path) = &choice {
+            unsafe { std::env::set_var("PULSE_SERVER", format!("unix:{}", path.display())) };
+        }
+        let hosts = cpal::available_hosts();
+        let pulse_listed = hosts.contains(&cpal::HostId::PulseAudio);
+        let mut chosen = cpal::default_host().id();
+        let mut rejected: Vec<String> = Vec::new();
+        if pulse_listed {
+            match &choice {
+                PulseChoice::Unavailable(reasons) => {
+                    rejected.push(format!("PulseAudio: no server socket ({})", reasons.join("; ")));
+                }
+                _ => chosen = cpal::HostId::PulseAudio,
+            }
+        } else {
+            rejected.push("PulseAudio: not built into this binary".to_string());
+        }
+        let name = chosen.name();
+        tracing::info!("Audio host {name} chosen from {hosts:?}, PulseAudio server {choice:?}");
+        for r in &rejected {
+            tracing::info!("Audio host rejected: {r}");
+        }
+        if let Some(w) = dead_end_warning(name, &choice) {
+            tracing::warn!("{w}");
+        }
+        chosen
+    });
+    cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
+}
+
+#[cfg(not(feature = "pulse-audio"))]
+pub fn system_host() -> cpal::Host {
+    cpal::default_host()
+}
+
 pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, String> {
     if let Some(wanted) = preferred_output() {
         let found = host.output_devices().ok().and_then(|mut it| {
@@ -162,6 +260,55 @@ pub fn play_test_tone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn pretend_only(live: &'static str) -> impl Fn(&Path) -> Result<(), String> {
+        move |p| {
+            if p == Path::new(live) {
+                Ok(())
+            } else {
+                Err(format!("{}: no such socket", p.display()))
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_pulse_server_in_the_environment_the_system_socket_is_found_and_chosen() {
+        let dir = std::env::temp_dir().join(format!("lumina-pulse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("native");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let candidates = vec![PathBuf::from("/nonexistent/pulse/native"), socket.clone()];
+        let choice = choose_pulse_server(None, Some("/tmp/xdg-none"), &candidates, probe_pulse_socket);
+        assert_eq!(choice, PulseChoice::Found(socket));
+        drop(listener);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_environment_server_wins_and_a_missing_socket_lists_every_reason() {
+        let candidates = vec![PathBuf::from("/a/native"), PathBuf::from("/b/native")];
+        assert_eq!(
+            choose_pulse_server(Some("unix:/x"), None, &candidates, pretend_only("/b/native")),
+            PulseChoice::FromEnvironment("unix:/x".into())
+        );
+        assert_eq!(
+            choose_pulse_server(None, None, &candidates, pretend_only("/b/native")),
+            PulseChoice::Found(PathBuf::from("/b/native"))
+        );
+        match choose_pulse_server(None, Some("/run/user/1"), &candidates, pretend_only("/nowhere")) {
+            PulseChoice::Unavailable(reasons) => assert_eq!(reasons.len(), 3, "{reasons:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn alsa_beside_a_reachable_pulse_server_is_called_a_dead_end() {
+        let found = PulseChoice::Found(PathBuf::from("/run/pulse/native"));
+        assert!(dead_end_warning("ALSA", &found).is_some());
+        assert!(dead_end_warning("PulseAudio", &found).is_none());
+        assert!(dead_end_warning("ALSA", &PulseChoice::Unavailable(vec![])).is_none());
+    }
 
     #[test]
     fn the_test_tone_has_one_value_per_channel_and_the_asked_length() {

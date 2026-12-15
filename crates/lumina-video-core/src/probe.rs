@@ -210,7 +210,7 @@ fn eld_rows(asound: &Path) -> Vec<Value> {
 #[cfg(feature = "device-audio")]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
     use cpal::traits::HostTrait;
-    let host = cpal::default_host();
+    let host = crate::audio_output::system_host();
     let Ok(devices) = host.output_devices() else {
         unread.push("audio sinks: the cpal host lists no output devices".into());
         return Vec::new();
@@ -356,7 +356,7 @@ fn pick_display(
 fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
     #[cfg(feature = "device-audio")]
     {
-        let host = cpal::default_host();
+        let host = crate::audio_output::system_host();
         let device = crate::audio_output::open_output_device(&host)?;
         crate::capabilities::sink_range(&device).map_err(|why| {
             let name = crate::audio_output::device_name_of(&device);
@@ -732,7 +732,7 @@ pub fn measure_audio(
     history_file: Option<&std::path::Path>,
 ) -> Result<Report, String> {
     use cpal::traits::HostTrait;
-    let host = cpal::default_host();
+    let host = crate::audio_output::system_host();
     let device = crate::audio_output::open_output_device(&host)?;
     let name = crate::audio_output::device_name_of(&device);
     let trials = crate::audio_buffer::measure_device(device, seconds_per_size, |_| {})?;
