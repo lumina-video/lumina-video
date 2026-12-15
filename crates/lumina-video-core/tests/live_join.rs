@@ -90,11 +90,16 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
     player.play();
     let until = Instant::now() + Duration::from_secs(20);
     let mut first_video = None;
+    let mut clock: Vec<(Duration, Duration)> = Vec::new();
+    let began = Instant::now();
     while Instant::now() < until {
         if let Some(f) = player.poll_frame() {
             first_video.get_or_insert(f.pts);
         }
-        if first_video.is_some() && player.audio_handle().audio_base_pts().is_some() {
+        if player.audio_handle().audio_base_pts().is_some() {
+            clock.push((began.elapsed(), player.audio_handle().position()));
+        }
+        if first_video.is_some() && clock.len() > 60 {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -103,11 +108,32 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
     std::fs::remove_dir_all(dir).ok();
     let first_video = first_video.expect("a video frame");
     let audio_base = player.audio_handle().audio_base_pts().expect("audio started");
-    let joined_later_by = audio_base.saturating_sub(first_video);
+    let lead = player.audio_handle().audio_lead();
+    let first_real_sample = audio_base + lead;
+    let joined_later_by = first_real_sample.saturating_sub(first_video);
     let step = Duration::from_secs(u64::from(JOIN_STEP_SECONDS));
     assert!(
         joined_later_by > step / 2 && joined_later_by < step * 2,
-        "the audio connection joined the broadcast about {step:?} after the video one, so its first sample must sit that far along the video timeline: first video {first_video:?}, first audio {audio_base:?}"
+        "the audio connection joined the broadcast about {step:?} after the video one, so its first real sample must sit that far along the video timeline: first video {first_video:?}, audio base {audio_base:?} plus padded lead {lead:?}"
+    );
+    let sample_period = Duration::from_secs_f64(1.0 / 48_000.0);
+    assert!(
+        lead.abs_diff(first_real_sample.saturating_sub(audio_base)) <= sample_period,
+        "the padded lead {lead:?} and the base {audio_base:?} must give the first real sample {first_real_sample:?} to within one sample period {sample_period:?}"
+    );
+    assert!(
+        clock.windows(2).all(|w| w[1].1 >= w[0].1),
+        "the audio clock stepped backwards: {clock:?}"
+    );
+    let callback = Duration::from_millis(100);
+    let worst_step = clock
+        .windows(2)
+        .map(|w| w[1].1.saturating_sub(w[0].1).saturating_sub(w[1].0.saturating_sub(w[0].0)))
+        .max()
+        .unwrap_or_default();
+    assert!(
+        worst_step <= callback + lead,
+        "the audio clock jumped by {worst_step:?} beyond the wall time between two reads, more than one callback period {callback:?} plus the padded lead {lead:?}"
     );
 }
 

@@ -155,7 +155,8 @@ impl<S: PacketSink> PacketPlayer<S> {
             }
         }
         if let Some((_, a)) = audio.as_mut() {
-            a.expect_start(Some(origin + Duration::from_micros(start_us as u64)));
+            a.feed_mut()
+                .expect_start(Some(origin + Duration::from_micros(start_us as u64)));
         }
         let audio_time_base = audio_stream
             .and_then(|i| info.streams.get(i))
@@ -349,7 +350,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.share_clock();
         self.flush_video_queue()?;
         if let Some(a) = self.audio.as_mut() {
-            a.service();
+            a.feed_mut().service();
         }
         for _ in 0..PACKETS_PER_POLL {
             if self.demux_done || self.video_queue.len() > self.backlog_limit {

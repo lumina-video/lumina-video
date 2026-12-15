@@ -1247,6 +1247,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
         DecodeCommand::Seek(position) => {
             handle.update_status(|s| s.ended = false);
             feed.flush();
+            feed.expect_start(Some(position));
             state.resume_at = Some(position);
             if let Err(e) = decoder.seek(position) {
                 tracing::error!("Audio seek failed: {}", e);
@@ -1269,6 +1270,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             }
             decoder.set_output_channels(context.player_channels);
             feed.flush();
+            feed.expect_start(Some(resume));
             state.resume_at = Some(resume);
             if let Err(e) = decoder.seek(resume) {
                 tracing::debug!("Audio reseek after track change: {e}");
@@ -1479,6 +1481,7 @@ fn audio_thread_main(
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
     let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), device_sample_rate);
+    feed.expect_start(Some(Duration::ZERO));
     let mut state = AudioWorkerState::new();
     if let Some(resume) = resume {
         let context = AudioCommandContext {
@@ -1533,6 +1536,8 @@ fn audio_thread_main(
                 return;
             }
         }
+
+        feed.service();
 
         // When paused, wait for commands
         if !state.playing {

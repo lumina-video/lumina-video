@@ -95,12 +95,8 @@ impl PacketAudio {
         self.feed.fill_level() + self.feed.pending_samples() < self.feed.capacity() / 2
     }
 
-    pub fn expect_start(&mut self, start: Option<Duration>) {
-        self.feed.expect_start(start);
-    }
-
-    pub fn service(&mut self) {
-        self.feed.service();
+    pub fn feed_mut(&mut self) -> &mut RingFeed {
+        &mut self.feed
     }
 
     pub fn fill_level(&self) -> usize {

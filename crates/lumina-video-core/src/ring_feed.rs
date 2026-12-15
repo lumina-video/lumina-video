@@ -106,6 +106,7 @@ impl RingFeed {
                 Some(lead) => {
                     let frames = (lead.as_secs_f64() * f64::from(self.rate)).round() as usize;
                     self.lead_remaining = frames * self.channels;
+                    self.handle.set_audio_lead(lead);
                     self.handle.set_audio_base_pts(samples.pts.saturating_sub(lead));
                 }
                 None => self.handle.set_audio_base_pts(samples.pts),
@@ -125,6 +126,7 @@ impl RingFeed {
         self.overflow_at_epoch = None;
         self.expected_start = None;
         self.lead_remaining = 0;
+        self.handle.set_audio_lead(Duration::ZERO);
         self.held.clear();
     }
 
