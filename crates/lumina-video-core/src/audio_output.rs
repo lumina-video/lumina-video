@@ -152,7 +152,14 @@ pub fn system_host() -> cpal::Host {
                 PulseChoice::Unavailable(reasons) => {
                     rejected.push(format!("PulseAudio: no server socket ({})", reasons.join("; ")));
                 }
-                _ => chosen = cpal::HostId::PulseAudio,
+                _ => match cpal::host_from_id(cpal::HostId::PulseAudio) {
+                    Ok(_) => chosen = cpal::HostId::PulseAudio,
+                    Err(e) => {
+                        let text = e.to_string();
+                        tracing::error!("PulseAudio host refused to open: {text}");
+                        rejected.push(format!("PulseAudio: server socket found but the host failed to open: {text}"));
+                    }
+                },
             }
         } else {
             rejected.push("PulseAudio: not built into this binary".to_string());

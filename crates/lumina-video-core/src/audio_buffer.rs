@@ -1,7 +1,53 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub fn is_server_host(name: &str) -> bool {
+    matches!(name, "PulseAudio" | "PipeWire" | "JACK")
+}
+
+pub const REFILLS_OBSERVED: u32 = 100;
+pub const OBSERVED_TV_REFILL_GAP_P99: Duration = Duration::from_millis(68);
+const GAP_MEMORY: usize = 512;
+
+#[derive(Debug, Default)]
+pub struct GapTracker {
+    last: Option<Duration>,
+    gaps: VecDeque<Duration>,
+}
+
+impl GapTracker {
+    pub fn note(&mut self, now: Duration) {
+        if let Some(last) = self.last {
+            if self.gaps.len() == GAP_MEMORY {
+                self.gaps.pop_front();
+            }
+            self.gaps.push_back(now.saturating_sub(last));
+        }
+        self.last = Some(now);
+    }
+
+    pub fn p99(&self) -> Option<Duration> {
+        if self.gaps.len() < REFILLS_OBSERVED as usize {
+            return None;
+        }
+        let mut sorted: Vec<Duration> = self.gaps.iter().copied().collect();
+        sorted.sort();
+        sorted.get(sorted.len() * 99 / 100).copied()
+    }
+}
+
+pub fn settle_window(period: Option<Duration>, refill_gap: Option<Duration>) -> Duration {
+    let gap = refill_gap.unwrap_or(OBSERVED_TV_REFILL_GAP_P99);
+    period.unwrap_or_default().max(gap) * REFILLS_OBSERVED
+}
+
+pub fn frames_covering(gap: Option<Duration>, rate: u32) -> u32 {
+    let gap = gap.unwrap_or(OBSERVED_TV_REFILL_GAP_P99);
+    ((gap.as_micros() * u128::from(rate)).div_ceil(1_000_000)).min(u128::from(u32::MAX)) as u32
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferChoice {
@@ -30,43 +76,48 @@ pub struct BufferHistory {
 pub struct Refusals {
     pub sizes: Vec<(u32, String)>,
     pub accepted_range: Option<(u32, u32)>,
+    pub default_refused: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct AudioBufferPolicy {
     pub history: BufferHistory,
+    pub history_path: Option<PathBuf>,
     pub forced: Option<BufferChoice>,
     pub callback_frames: Arc<AtomicUsize>,
     pub refusals: Arc<Mutex<BTreeMap<String, Refusals>>>,
+    pub server_floor: Option<u32>,
+    pub learned: Arc<Mutex<BufferHistory>>,
 }
-
-pub const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(4);
-pub const MAX_UNDERRUNS_IN_WINDOW: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuneVerdict {
     Wait,
-    Settled { frames: u32 },
-    StepUp { frames: u32, reason: String },
+    Settled { choice: BufferChoice, underruns: u64 },
+    StepUp { choice: BufferChoice, underruns: u64, reason: String },
 }
 
 #[derive(Debug, Clone)]
 pub struct BufferTuner {
-    frames: Option<u32>,
-    began: Option<(std::time::Duration, u64)>,
+    choice: BufferChoice,
+    period: Option<Duration>,
+    began: Option<(Duration, u64)>,
     done: bool,
 }
 
 impl BufferTuner {
-    pub fn new(choice: BufferChoice) -> Self {
-        let frames = match choice {
-            BufferChoice::Fixed(f) => Some(f),
-            BufferChoice::DeviceDefault => None,
+    pub fn new(choice: BufferChoice, rate: u32) -> Self {
+        let period = match choice {
+            BufferChoice::Fixed(frames) if rate > 0 => {
+                Some(Duration::from_micros(u64::from(frames) * 1_000_000 / u64::from(rate)))
+            }
+            _ => None,
         };
         Self {
-            frames,
+            choice,
+            period,
             began: None,
-            done: frames.is_none(),
+            done: false,
         }
     }
 
@@ -74,26 +125,148 @@ impl BufferTuner {
         self.done
     }
 
-    pub fn observe(&mut self, now: std::time::Duration, underruns: u64) -> TuneVerdict {
-        let Some(frames) = self.frames.filter(|_| !self.done) else {
+    pub fn finish(&mut self) {
+        self.done = true;
+    }
+
+    pub fn window(&self, refill_gap: Option<Duration>) -> Duration {
+        settle_window(self.period, refill_gap)
+    }
+
+    pub fn observe(
+        &mut self,
+        now: Duration,
+        underruns: u64,
+        refill_gap: Option<Duration>,
+    ) -> TuneVerdict {
+        if self.done {
             return TuneVerdict::Wait;
-        };
+        }
         let (start, base) = *self.began.get_or_insert((now, underruns));
         let elapsed = now.saturating_sub(start);
-        if elapsed < SETTLE_WINDOW {
+        if elapsed < self.window(refill_gap) {
             return TuneVerdict::Wait;
         }
-        let in_window = underruns.saturating_sub(base);
-        if in_window <= MAX_UNDERRUNS_IN_WINDOW {
+        let heard = underruns.saturating_sub(base);
+        if heard == 0 {
             self.done = true;
-            return TuneVerdict::Settled { frames };
+            return TuneVerdict::Settled {
+                choice: self.choice,
+                underruns: 0,
+            };
         }
         TuneVerdict::StepUp {
-            frames,
+            choice: self.choice,
+            underruns: heard,
             reason: format!(
-                "{frames} frames underran {in_window} times in {} ms of playback",
+                "{:?} underran {heard} times in {} ms of playback",
+                self.choice,
                 elapsed.as_millis()
             ),
+        }
+    }
+}
+
+pub struct TuningSession<S> {
+    device: String,
+    range: Option<(u32, u32)>,
+    rate: u32,
+    policy: AudioBufferPolicy,
+    tuner: BufferTuner,
+    choice: BufferChoice,
+    sink: S,
+    build: Box<dyn FnMut(BufferChoice) -> Result<S, String> + Send>,
+}
+
+impl<S> TuningSession<S> {
+    pub fn new(
+        device: &str,
+        range: Option<(u32, u32)>,
+        rate: u32,
+        policy: AudioBufferPolicy,
+        choice: BufferChoice,
+        sink: S,
+        build: Box<dyn FnMut(BufferChoice) -> Result<S, String> + Send>,
+    ) -> Self {
+        Self {
+            device: device.to_string(),
+            range,
+            rate,
+            policy,
+            tuner: BufferTuner::new(choice, rate),
+            choice,
+            sink,
+            build,
+        }
+    }
+
+    pub fn sink(&self) -> &S {
+        &self.sink
+    }
+
+    pub fn choice(&self) -> BufferChoice {
+        self.choice
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.tuner.is_done()
+    }
+
+    pub fn tick(&mut self, now: Duration, underruns: u64, gap: Option<Duration>) -> Option<String> {
+        match self.tuner.observe(now, underruns, gap) {
+            TuneVerdict::Wait => None,
+            TuneVerdict::Settled { choice, underruns } => {
+                self.policy.record_trial(&self.device, choice, underruns);
+                Some(format!(
+                    "{}: {choice:?} ran {} ms without an underrun and is kept",
+                    self.device,
+                    self.tuner.window(gap).as_millis()
+                ))
+            }
+            TuneVerdict::StepUp {
+                choice,
+                underruns,
+                reason,
+            } => {
+                self.policy.record_trial(&self.device, choice, underruns);
+                match choice {
+                    BufferChoice::Fixed(frames) => {
+                        self.policy.note_refused(&self.device, frames, &reason)
+                    }
+                    BufferChoice::DeviceDefault => {
+                        self.policy.note_default_refused(&self.device, &reason)
+                    }
+                }
+                let next = self.policy.choose(&self.device, self.range).choice;
+                if next == choice {
+                    self.tuner.finish();
+                    return Some(format!(
+                        "{}: {reason}, and no other size is left to try",
+                        self.device
+                    ));
+                }
+                match (self.build)(next) {
+                    Ok(sink) => {
+                        self.sink = sink;
+                        self.choice = next;
+                        self.tuner = BufferTuner::new(next, self.rate);
+                        Some(format!(
+                            "{}: {reason}, stepping to {next:?}",
+                            self.device
+                        ))
+                    }
+                    Err(e) => {
+                        if let BufferChoice::Fixed(frames) = next {
+                            self.policy.note_refused(&self.device, frames, &e);
+                        }
+                        self.tuner.finish();
+                        Some(format!(
+                            "{}: {reason}, but {next:?} could not be built ({e}), staying",
+                            self.device
+                        ))
+                    }
+                }
+            }
         }
     }
 }
@@ -118,31 +291,77 @@ pub fn plan(
     history: &BufferHistory,
     refusals: &Refusals,
 ) -> Vec<BufferDecision> {
+    plan_hosted(device, range, history, refusals, None)
+}
+
+fn default_failed(device: &str, history: &BufferHistory, refusals: &Refusals) -> bool {
+    refusals.default_refused.is_some()
+        || history
+            .devices
+            .get(device)
+            .is_some_and(|t| t.iter().any(|t| t.frames == 0 && t.underruns > 0))
+}
+
+pub fn plan_hosted(
+    device: &str,
+    range: Option<(u32, u32)>,
+    history: &BufferHistory,
+    refusals: &Refusals,
+    server_floor: Option<u32>,
+) -> Vec<BufferDecision> {
     let default = |reason: String| BufferDecision {
         choice: BufferChoice::DeviceDefault,
         reason,
     };
+    let mut out: Vec<BufferDecision> = Vec::new();
+    if server_floor.is_some() && !default_failed(device, history, refusals) {
+        out.push(default(format!(
+            "{device}: a sound server owns this device, so its own default buffer is the first choice because the server picked its latency for a reason"
+        )));
+    }
     let Some((reported_min, reported_max)) = range else {
-        return vec![default(format!(
-            "{device} reports no buffer range, using its default buffer"
-        ))];
+        if out.is_empty() {
+            out.push(default(format!(
+                "{device} reports no buffer range, using its default buffer"
+            )));
+        }
+        return out;
     };
     let (min, max) = match refusals.accepted_range {
         Some((lo, hi)) => (reported_min.max(lo), reported_max.min(hi)),
         None => (reported_min, reported_max),
     };
-    let refused = |frames: u32| refusals.sizes.iter().any(|(f, _)| *f == frames);
-    let mut out: Vec<BufferDecision> = Vec::new();
+    let min = match server_floor {
+        Some(floor) => min.max(floor),
+        None => min,
+    };
+    let refused = |frames: u32| {
+        refusals.sizes.iter().any(|(f, _)| *f == frames)
+            || history
+                .devices
+                .get(device)
+                .is_some_and(|t| t.iter().any(|t| t.frames == frames && t.underruns > 0))
+    };
     if min <= max {
-        let first = decide(device, Some((min, max)), history);
-        let mut candidates = vec![first];
+        let mut candidates = Vec::new();
+        let measured = decide(device, Some((min, max)), history);
+        if server_floor.is_none() || history.devices.contains_key(device) {
+            candidates.push(measured);
+        }
         candidates.extend(ladder(min, max).into_iter().map(|frames| BufferDecision {
             choice: BufferChoice::Fixed(frames),
-            reason: format!("{device}: {frames} frames is the next size in its range"),
+            reason: match server_floor {
+                Some(floor) => format!(
+                    "{device}: {frames} frames, the ladder starts at {floor} frames so one producer refill gap fits in a callback"
+                ),
+                None => format!("{device}: {frames} frames is the next size in its range"),
+            },
         }));
         for c in candidates {
             let skip = match c.choice {
-                BufferChoice::Fixed(frames) => refused(frames) || out.iter().any(|o| o.choice == c.choice),
+                BufferChoice::Fixed(frames) => {
+                    refused(frames) || out.iter().any(|o| o.choice == c.choice)
+                }
                 BufferChoice::DeviceDefault => true,
             };
             if !skip {
@@ -150,9 +369,11 @@ pub fn plan(
             }
         }
     }
-    out.push(default(format!(
-        "{device}: every fixed size was refused or none is offered, using its default buffer"
-    )));
+    if server_floor.is_none() || out.is_empty() {
+        out.push(default(format!(
+            "{device}: every fixed size was refused or none is offered, using its default buffer"
+        )));
+    }
     out
 }
 
@@ -160,8 +381,53 @@ impl AudioBufferPolicy {
     pub fn from_history_file(path: Option<&Path>) -> Self {
         Self {
             history: load_history(path),
+            history_path: path.map(Path::to_path_buf),
             ..Self::default()
         }
+    }
+
+    pub fn with_server_floor(&self, floor: Option<u32>) -> Self {
+        Self {
+            server_floor: floor,
+            ..self.clone()
+        }
+    }
+
+    pub fn merged_history(&self) -> BufferHistory {
+        let mut all = self.history.clone();
+        let learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        for (device, trials) in &learned.devices {
+            all.devices.entry(device.clone()).or_default().extend(trials.iter().copied());
+        }
+        all
+    }
+
+    pub fn record_trial(&self, device: &str, choice: BufferChoice, underruns: u64) {
+        let frames = match choice {
+            BufferChoice::Fixed(f) => f,
+            BufferChoice::DeviceDefault => 0,
+        };
+        self.learned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .devices
+            .entry(device.to_string())
+            .or_default()
+            .push(Trial { frames, underruns });
+        if let Some(path) = &self.history_path {
+            if let Err(e) = save_history(path, &self.merged_history()) {
+                tracing::warn!("audio buffer history not saved: {e}");
+            }
+        }
+    }
+
+    pub fn note_default_refused(&self, device: &str, reason: &str) {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(device.to_string())
+            .or_default()
+            .default_refused = Some(reason.to_string());
     }
 
     pub fn from_environment() -> Self {
@@ -196,7 +462,13 @@ impl AudioBufferPolicy {
     }
 
     pub fn plan_for(&self, device: &str, range: Option<(u32, u32)>) -> Vec<BufferDecision> {
-        plan(device, range, &self.history, &self.refusals_of(device))
+        plan_hosted(
+            device,
+            range,
+            &self.merged_history(),
+            &self.refusals_of(device),
+            self.server_floor,
+        )
     }
 
     pub fn describe_plan(&self, device: &str, range: Option<(u32, u32)>) -> Vec<String> {
@@ -208,6 +480,9 @@ impl AudioBufferPolicy {
             .collect();
         for (frames, why) in &refusals.sizes {
             lines.push(format!("rejected Fixed({frames}): {why}"));
+        }
+        if let Some(why) = &refusals.default_refused {
+            lines.push(format!("rejected DeviceDefault: {why}"));
         }
         lines
     }
@@ -429,60 +704,145 @@ mod tests {
     }
 
     #[test]
-    fn a_size_that_underruns_is_stepped_up_the_ladder_until_the_device_keeps_up() {
-        use std::time::Duration;
-        let policy = AudioBufferPolicy::default();
-        let range = Some((128, 2048));
-        let threshold = 512u32;
-        let mut chosen = Vec::new();
-        let mut choice = policy.choose("tv", range).choice;
-        for _ in 0..8 {
-            let BufferChoice::Fixed(frames) = choice else { break };
-            chosen.push(frames);
-            let mut tuner = BufferTuner::new(choice);
-            let mut underruns = 0u64;
-            let mut verdict = TuneVerdict::Wait;
-            for second in 0..=8u64 {
-                if frames < threshold {
-                    underruns += 32;
-                }
-                verdict = tuner.observe(Duration::from_secs(second), underruns);
-                if verdict != TuneVerdict::Wait {
-                    break;
-                }
-            }
-            match verdict {
-                TuneVerdict::Settled { frames } => {
-                    assert!(frames >= threshold);
-                    break;
-                }
-                TuneVerdict::StepUp { frames, reason } => {
-                    assert!(reason.contains("underran"), "{reason}");
-                    policy.note_refused("tv", frames, &reason);
-                    choice = policy.choose("tv", range).choice;
-                }
-                TuneVerdict::Wait => panic!("no verdict in 8 s"),
-            }
-        }
-        assert_eq!(chosen, vec![128, 256, 512]);
-        assert!(policy
-            .describe_plan("tv", range)
-            .iter()
-            .any(|l| l.contains("rejected Fixed(256)") && l.contains("underran")));
+    fn the_window_scales_with_the_callback_period_and_the_measured_refill_gap() {
+        let ms = Duration::from_millis;
+        let small = settle_window(Some(ms(3)), Some(ms(20)));
+        let slow_refill = settle_window(Some(ms(3)), Some(ms(68)));
+        let long_period = settle_window(Some(ms(200)), Some(ms(68)));
+        assert_eq!(small, ms(2_000));
+        assert_eq!(slow_refill, ms(6_800));
+        assert_eq!(long_period, ms(20_000));
+        assert_eq!(settle_window(None, None), OBSERVED_TV_REFILL_GAP_P99 * REFILLS_OBSERVED);
+        assert_eq!(frames_covering(Some(ms(68)), 48_000), 3_264);
     }
 
     #[test]
-    fn a_device_default_buffer_and_a_clean_run_are_never_stepped() {
-        use std::time::Duration;
-        let mut t = BufferTuner::new(BufferChoice::DeviceDefault);
-        assert!(t.is_done());
-        assert_eq!(t.observe(Duration::from_secs(60), 9_999), TuneVerdict::Wait);
-        let mut t = BufferTuner::new(BufferChoice::Fixed(256));
-        assert_eq!(t.observe(Duration::from_secs(0), 5), TuneVerdict::Wait);
+    fn the_refill_gap_is_the_99th_percentile_of_what_was_seen() {
+        let mut g = GapTracker::default();
+        let mut t = Duration::ZERO;
+        assert!(g.p99().is_none());
+        for i in 0..300u64 {
+            t += if i % 50 == 0 { Duration::from_millis(68) } else { Duration::from_millis(20) };
+            g.note(t);
+        }
+        assert_eq!(g.p99(), Some(Duration::from_millis(68)));
+    }
+
+    #[test]
+    fn a_server_host_starts_at_its_default_buffer_then_a_ladder_that_covers_one_refill_gap() {
+        let policy = AudioBufferPolicy::default().with_server_floor(Some(frames_covering(Some(Duration::from_millis(68)), 48_000)));
+        let range = Some((1, 100_000));
+        let plan = policy.plan_for("pulse sink", range);
+        assert_eq!(plan[0].choice, BufferChoice::DeviceDefault);
+        assert!(plan[0].reason.contains("sound server"), "{}", plan[0].reason);
+        assert_eq!(plan[1].choice, BufferChoice::Fixed(3_264));
+        assert!(plan[1].reason.contains("refill gap"), "{}", plan[1].reason);
+        policy.note_default_refused("pulse sink", "underran");
+        assert_eq!(policy.choose("pulse sink", range).choice, BufferChoice::Fixed(3_264));
+        assert!(policy
+            .describe_plan("pulse sink", range)
+            .iter()
+            .any(|l| l.contains("rejected DeviceDefault")));
+        let hardware = AudioBufferPolicy::default().plan_for("alsa", range);
+        assert_eq!(hardware[0].choice, BufferChoice::Fixed(1));
+    }
+
+    fn fake_session(
+        threshold: u32,
+        policy: &AudioBufferPolicy,
+        builds: Arc<Mutex<Vec<BufferChoice>>>,
+    ) -> TuningSession<BufferChoice> {
+        let range = Some((128, 4096));
+        let first = policy.choose("tv", range).choice;
+        let log = builds.clone();
+        TuningSession::new(
+            "tv",
+            range,
+            48_000,
+            policy.clone(),
+            first,
+            first,
+            Box::new(move |c| {
+                log.lock().unwrap().push(c);
+                let _ = threshold;
+                Ok(c)
+            }),
+        )
+    }
+
+    fn run_fake(
+        session: &mut TuningSession<BufferChoice>,
+        threshold: u32,
+        seconds: u64,
+    ) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut underruns = 0u64;
+        for step in 0..seconds * 10 {
+            let now = Duration::from_millis(step * 100);
+            let below = match session.choice() {
+                BufferChoice::Fixed(f) => f < threshold,
+                BufferChoice::DeviceDefault => true,
+            };
+            if below {
+                underruns += 3;
+            }
+            if let Some(n) = session.tick(now, underruns, Some(Duration::from_millis(20))) {
+                notes.push(n);
+            }
+        }
+        notes
+    }
+
+    #[test]
+    fn a_sink_that_underruns_below_a_threshold_is_rebuilt_one_rung_up_until_it_settles() {
+        let dir = std::env::temp_dir().join(format!("lumina-tune-{}", std::process::id()));
+        let file = dir.join("h.tsv");
+        let policy = AudioBufferPolicy::from_history_file(Some(&file));
+        let builds = Arc::new(Mutex::new(Vec::new()));
+        let mut session = fake_session(512, &policy, builds.clone());
+        let notes = run_fake(&mut session, 512, 40);
         assert_eq!(
-            t.observe(Duration::from_secs(5), 7),
-            TuneVerdict::Settled { frames: 256 }
+            *builds.lock().unwrap(),
+            vec![BufferChoice::Fixed(256), BufferChoice::Fixed(512)]
         );
+        assert_eq!(session.choice(), BufferChoice::Fixed(512));
+        assert!(session.is_settled());
+        assert!(notes.iter().any(|n| n.contains("stepping to Fixed(256)")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("is kept")), "{notes:?}");
+        let saved = load_history(Some(&file));
+        let trials = &saved.devices["tv"];
+        assert!(trials.contains(&Trial { frames: 128, underruns: 3 * 20 }) || trials.iter().any(|t| t.frames == 128 && t.underruns > 0));
+        assert!(trials.contains(&Trial { frames: 512, underruns: 0 }));
+        let next_boot = AudioBufferPolicy::from_history_file(Some(&file));
+        assert_eq!(next_boot.choose("tv", Some((128, 4096))).choice, BufferChoice::Fixed(512));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_settled_device_is_not_stepped_again_and_a_failed_build_stays_put() {
+        let policy = AudioBufferPolicy::default();
+        let builds = Arc::new(Mutex::new(Vec::new()));
+        let mut session = fake_session(0, &policy, builds.clone());
+        let notes = run_fake(&mut session, 0, 30);
+        assert!(session.is_settled());
+        assert_eq!(session.choice(), BufferChoice::Fixed(128));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(builds.lock().unwrap().is_empty());
+        let range = Some((128, 4096));
+        let first = policy.choose("bad", range).choice;
+        let mut broken = TuningSession::new(
+            "bad",
+            range,
+            48_000,
+            policy.clone(),
+            first,
+            first,
+            Box::new(|_| Err("stream refused".to_string())),
+        );
+        let notes = run_fake(&mut broken, 1_000_000, 30);
+        assert!(broken.is_settled());
+        assert_eq!(broken.choice(), first);
+        assert!(notes.iter().any(|n| n.contains("could not be built")), "{notes:?}");
     }
 
     #[test]

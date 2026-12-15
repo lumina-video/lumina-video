@@ -827,8 +827,8 @@ mod cpal_impl {
     pub struct AudioPlayer {
         /// Shared audio handle for volume/mute/position control.
         handle: AudioHandle,
-        /// The cpal output stream (kept alive; audio stops when dropped).
-        _stream: cpal::Stream,
+        session: crate::audio_buffer::TuningSession<cpal::Stream>,
+        began: std::time::Instant,
         /// Device output sample rate in Hz.
         device_sample_rate: u32,
         channels: u16,
@@ -962,12 +962,24 @@ mod cpal_impl {
             // Sample rate is either the caller's override (MoQ content rate) or device native.
             // cpal/OS audio handles resampling if stream rate != device native rate.
             let device_name = crate::audio_output::device_name_of(&device);
+            let host_name = device.id().ok().map(|i| i.host().name()).unwrap_or("unknown");
+            let server_host = crate::audio_buffer::is_server_host(host_name);
+            let policy = &policy.with_server_floor(server_host.then(|| {
+                crate::audio_buffer::frames_covering(
+                    Some(crate::audio_buffer::OBSERVED_TV_REFILL_GAP_P99),
+                    stream_sample_rate,
+                )
+            }));
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
             handle.set_output_name(Some(device_name.clone()));
             let playing = Arc::new(AtomicBool::new(false));
+            let buffer_range = match supported_config.buffer_size() {
+                cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
+                cpal::SupportedBufferSize::Unknown => None,
+            };
             let mut first_attempt = true;
-            let (producer, stream) = loop {
+            let (producer, stream, template, chosen) = loop {
                 let stream_config = output_stream_config(
                     device_channels,
                     stream_sample_rate,
@@ -979,6 +991,7 @@ mod cpal_impl {
                 first_attempt = false;
                 tracing::info!("Audio buffer size: {:?}", stream_config.buffer_size);
                 let (producer, consumer) = audio_ring_buffer(ring_config.clone());
+                let template = consumer.successor();
                 match build_cpal_stream(
                     &device,
                     &stream_config,
@@ -988,9 +1001,19 @@ mod cpal_impl {
                     playing.clone(),
                     policy,
                 ) {
-                    Ok(stream) => break (producer, stream),
+                    Ok(stream) => {
+                        let chosen = match stream_config.buffer_size {
+                            cpal::BufferSize::Fixed(f) => crate::audio_buffer::BufferChoice::Fixed(f),
+                            cpal::BufferSize::Default => crate::audio_buffer::BufferChoice::DeviceDefault,
+                        };
+                        break (producer, stream, template, chosen);
+                    }
                     Err(error) => {
                         let cpal::BufferSize::Fixed(frames) = stream_config.buffer_size else {
+                            if server_host {
+                                policy.note_default_refused(&device_name, &error);
+                                continue;
+                            }
                             return Err(error);
                         };
                         if !is_buffer_size_error(&error) {
@@ -1003,6 +1026,56 @@ mod cpal_impl {
                     }
                 }
             };
+
+            let rebuild_device = device.clone();
+            let rebuild_handle = handle.clone();
+            let rebuild_playing = playing.clone();
+            let rebuild_policy = policy.clone();
+            let rebuild_name = device_name.clone();
+            let session = crate::audio_buffer::TuningSession::new(
+                &device_name,
+                buffer_range,
+                stream_sample_rate,
+                policy.clone(),
+                chosen,
+                stream,
+                Box::new(move |choice| {
+                    let was_playing = rebuild_playing.swap(false, Ordering::AcqRel);
+                    let config = cpal::StreamConfig {
+                        channels: device_channels,
+                        sample_rate: stream_sample_rate,
+                        buffer_size: match choice {
+                            crate::audio_buffer::BufferChoice::Fixed(f) => cpal::BufferSize::Fixed(f),
+                            crate::audio_buffer::BufferChoice::DeviceDefault => cpal::BufferSize::Default,
+                        },
+                    };
+                    let built = build_cpal_stream(
+                        &rebuild_device,
+                        &config,
+                        sample_format,
+                        template.successor(),
+                        rebuild_handle.clone(),
+                        rebuild_playing.clone(),
+                        &rebuild_policy,
+                    );
+                    match built {
+                        Ok(stream) => {
+                            tracing::info!("Audio stream on {rebuild_name} rebuilt with {choice:?}");
+                            if was_playing {
+                                if let Err(e) = stream.play() {
+                                    return Err(format!("cpal stream play failed: {e}"));
+                                }
+                            }
+                            rebuild_playing.store(was_playing, Ordering::Release);
+                            Ok(stream)
+                        }
+                        Err(e) => {
+                            rebuild_playing.store(was_playing, Ordering::Release);
+                            Err(e)
+                        }
+                    }
+                }),
+            );
 
             if stream_sample_rate != device_sample_rate {
                 tracing::info!(
@@ -1021,7 +1094,8 @@ mod cpal_impl {
 
             let player = Self {
                 handle,
-                _stream: stream,
+                session,
+                began: std::time::Instant::now(),
                 device_sample_rate: stream_sample_rate,
                 channels: device_channels,
                 state: AudioState::Paused,
@@ -1060,10 +1134,20 @@ mod cpal_impl {
             self.state
         }
 
+        pub fn tune(&mut self, refill_gap: Option<Duration>) -> Option<String> {
+            let note = self
+                .session
+                .tick(self.began.elapsed(), self.handle.underruns(), refill_gap);
+            if let Some(note) = &note {
+                tracing::info!("Audio buffer tuning: {note}");
+            }
+            note
+        }
+
         /// Starts audio playback.
         pub fn play(&mut self) {
             self.playing.store(true, Ordering::Release);
-            if let Err(e) = self._stream.play() {
+            if let Err(e) = self.session.sink().play() {
                 tracing::error!("cpal stream play failed: {e}");
                 self.handle
                     .report_start_failure(format!("cpal stream play failed: {e}"));
@@ -1076,7 +1160,7 @@ mod cpal_impl {
             self.playing.store(false, Ordering::Release);
             // pause() may not be supported on all platforms — the playing atomic
             // in the callback handles it by filling silence
-            let _ = self._stream.pause();
+            let _ = self.session.sink().pause();
             self.state = AudioState::Paused;
         }
     }

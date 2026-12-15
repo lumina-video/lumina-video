@@ -12,6 +12,7 @@ pub trait Transport: Send {
     fn play(&mut self);
     fn pause(&mut self);
     fn flush(&mut self) {}
+    fn tune(&mut self, _refill_gap: Option<Duration>) {}
 }
 
 #[cfg(any(
@@ -28,6 +29,10 @@ impl Transport for crate::audio::AudioPlayer {
     fn pause(&mut self) {
         crate::audio::AudioPlayer::pause(self)
     }
+
+    fn tune(&mut self, refill_gap: Option<Duration>) {
+        crate::audio::AudioPlayer::tune(self, refill_gap);
+    }
 }
 
 pub struct PacketAudio {
@@ -35,6 +40,8 @@ pub struct PacketAudio {
     feed: RingFeed,
     transport: Box<dyn Transport>,
     ended: bool,
+    refills: crate::audio_buffer::GapTracker,
+    began: std::time::Instant,
 }
 
 impl PacketAudio {
@@ -50,6 +57,8 @@ impl PacketAudio {
             feed: RingFeed::new(producer, handle, OUTPUT_RATE),
             transport,
             ended: false,
+            refills: crate::audio_buffer::GapTracker::default(),
+            began: std::time::Instant::now(),
         }
     }
 
@@ -103,6 +112,11 @@ impl PacketAudio {
         self.transport.play();
     }
 
+    pub fn tune(&mut self) {
+        let gap = self.refills.p99();
+        self.transport.tune(gap);
+    }
+
     pub fn pause(&mut self) {
         self.transport.pause();
     }
@@ -118,7 +132,10 @@ impl PacketAudio {
     fn drain_decoder(&mut self) -> Result<(), MediaError> {
         loop {
             match self.decoder.receive()? {
-                Receive::Item(samples) => self.feed.write(&samples),
+                Receive::Item(samples) => {
+                    self.refills.note(self.began.elapsed());
+                    self.feed.write(&samples)
+                }
                 Receive::NeedInput | Receive::Finished => return Ok(()),
             }
         }

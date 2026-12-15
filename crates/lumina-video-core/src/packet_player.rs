@@ -6,7 +6,13 @@ use crate::packet_audio::PacketAudio;
 use crate::read_ahead::{ReadAhead, ReadAheadFill};
 
 pub const PACKETS_PER_POLL: usize = 64;
-pub const MAX_SINK_BACKLOG: usize = 240;
+pub const SINK_BACKLOG_WINDOW: Duration = Duration::from_secs(1);
+pub const SINK_BACKLOG_FLOOR: usize = 32;
+
+pub fn sink_backlog_limit(frame_rate: Option<f32>) -> usize {
+    let fps = frame_rate.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(60.0);
+    ((fps * SINK_BACKLOG_WINDOW.as_secs_f32()).ceil() as usize).max(SINK_BACKLOG_FLOOR)
+}
 pub const DRAINED_US: i64 = i64::MAX / 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +103,7 @@ pub struct PacketPlayer<S: PacketSink> {
     audio_started: bool,
     held: Option<Packet>,
     video_queue: VecDeque<Packet>,
+    backlog_limit: usize,
     clock_noted: bool,
     silence: SilenceWatch,
     audio_packets: u64,
@@ -150,6 +157,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             .and_then(|i| info.streams.get(i))
             .map(|s| s.time_base)
             .unwrap_or((1, 1));
+        let backlog_limit = sink_backlog_limit(
+            info.best(crate::media_backend::StreamKind::Video)
+                .and_then(|v| v.frame_rate),
+        );
         PacketPlayer {
             demux: ReadAhead::spawn(inner),
             info,
@@ -164,6 +175,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             audio_started: false,
             held: None,
             video_queue: VecDeque::new(),
+            backlog_limit,
             clock_noted: false,
             silence: SilenceWatch::default(),
             audio_packets: 0,
@@ -275,7 +287,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         if packet.stream != sink.stream() {
             return Ok(None);
         }
-        if !self.video_queue.is_empty() || sink.backlog() > MAX_SINK_BACKLOG {
+        if !self.video_queue.is_empty() || sink.backlog() > self.backlog_limit {
             self.video_queue.push_back(packet);
             return Ok(None);
         }
@@ -305,7 +317,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             let Some(sink) = self.sink.as_mut() else {
                 break;
             };
-            if sink.backlog() > MAX_SINK_BACKLOG {
+            if sink.backlog() > self.backlog_limit {
                 break;
             }
             match sink.offer(packet)? {
@@ -329,7 +341,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.share_clock();
         self.flush_video_queue()?;
         for _ in 0..PACKETS_PER_POLL {
-            if self.demux_done || self.video_queue.len() > MAX_SINK_BACKLOG {
+            if self.demux_done || self.video_queue.len() > self.backlog_limit {
                 break;
             }
             let next = match self.held.take() {
@@ -411,6 +423,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.pump()?;
         self.drain_sink()?;
         self.watch_silence();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.tune();
+        }
         if self.first_presented && !self.paused {
             self.events
                 .push_back(PacketEvent::Position(secs_of(self.position_us)));
@@ -778,7 +793,7 @@ mod tests {
         let audio = PacketAudio::new(Box::new(Steady(0)), producer, AudioHandle::new(), Box::new(Null));
         let (d, _) = source(60);
         let log = Arc::new(Mutex::new(SinkLog {
-            backlog: MAX_SINK_BACKLOG + 1,
+            backlog: sink_backlog_limit(None) + 1,
             ..SinkLog::default()
         }));
         let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), Some((1, audio)));
@@ -794,6 +809,16 @@ mod tests {
             audio.fill_level(),
             audio.capacity()
         );
+    }
+
+    #[test]
+    fn the_sink_backlog_is_one_second_of_the_streams_own_frame_rate() {
+        assert_eq!(sink_backlog_limit(Some(24.0)), 32);
+        assert_eq!(sink_backlog_limit(Some(25.0)), 32);
+        assert_eq!(sink_backlog_limit(Some(59.94)), 60);
+        assert_eq!(sink_backlog_limit(Some(120.0)), 120);
+        assert_eq!(sink_backlog_limit(None), 60);
+        assert_eq!(sink_backlog_limit(Some(f32::NAN)), 60);
     }
 
     #[test]
