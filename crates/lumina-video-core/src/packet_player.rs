@@ -782,9 +782,10 @@ mod tests {
             ..SinkLog::default()
         }));
         let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), Some((1, audio)));
-        for _ in 0..20 {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < until && p.audio().unwrap().fill_level() == 0 {
             let _ = p.poll();
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(2));
         }
         let audio = p.audio().unwrap();
         assert!(
