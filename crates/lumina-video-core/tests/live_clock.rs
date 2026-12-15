@@ -183,10 +183,61 @@ fn assert_late_audio_clock(path: &str, samples: &[(f64, f64)]) {
 
 type ClockPath = fn(&Path, f64) -> Vec<(f64, f64)>;
 
-const CLOCK_PATHS: [(&str, ClockPath); 2] = [
-    ("packet player", run_clock),
-    ("core player", run_core_player_clock),
+struct PathEntry {
+    name: &'static str,
+    feed_owner: &'static str,
+    run: ClockPath,
+}
+
+const CLOCK_PATHS: [PathEntry; 2] = [
+    PathEntry {
+        name: "packet player",
+        feed_owner: "src/packet_audio.rs",
+        run: run_clock,
+    },
+    PathEntry {
+        name: "core player",
+        feed_owner: "src/frame_queue.rs",
+        run: run_core_player_clock,
+    },
 ];
+
+fn production_feed_owners() -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut owners = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let production = text.split("#[cfg(test)]").next().unwrap_or("");
+            if production.contains("RingFeed::new(") && !path.ends_with("ring_feed.rs") {
+                let relative = path.strip_prefix(root.parent().unwrap()).unwrap();
+                owners.push(relative.to_string_lossy().into_owned());
+            }
+        }
+    }
+    owners.sort();
+    owners
+}
+
+#[test]
+fn every_file_that_builds_an_audio_feed_has_a_clock_path_in_this_test() {
+    let mut listed: Vec<String> = CLOCK_PATHS.iter().map(|p| p.feed_owner.to_string()).collect();
+    listed.sort();
+    assert_eq!(
+        production_feed_owners(),
+        listed,
+        "a production file builds a RingFeed that no CLOCK_PATHS entry runs, or an entry names a file that no longer does; add the path to CLOCK_PATHS"
+    );
+}
 
 #[test]
 fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_at_zero_and_keeps_wall_pace_on_every_path() {
@@ -199,7 +250,8 @@ fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_
         return;
     };
     let mut failures = Vec::new();
-    for (name, run) in CLOCK_PATHS {
+    for path in CLOCK_PATHS {
+        let (name, run) = (path.name, path.run);
         let samples = run(&ts, 7.0);
         let outcome = std::panic::catch_unwind(|| assert_late_audio_clock(name, &samples));
         if let Err(e) = outcome {

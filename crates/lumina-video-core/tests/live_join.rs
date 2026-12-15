@@ -15,6 +15,7 @@ mod common;
 
 const SECONDS: u32 = 10;
 const JOIN_STEP_SECONDS: u32 = 3;
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 fn broadcast_ts(dir: &Path) -> Option<PathBuf> {
     broadcast_ts_with(dir, "aac")
@@ -102,7 +103,7 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
         if first_video.is_some() && clock.len() > 60 {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(POLL_INTERVAL);
     }
     stop.store(true, Ordering::Relaxed);
     std::fs::remove_dir_all(dir).ok();
@@ -125,15 +126,16 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
         clock.windows(2).all(|w| w[1].1 >= w[0].1),
         "the audio clock stepped backwards: {clock:?}"
     );
-    let callback = Duration::from_millis(100);
+    let callback = lumina_video_core::packet_audio::NULL_OUTPUT_PERIOD;
+    let read_interval = POLL_INTERVAL;
     let worst_step = clock
         .windows(2)
         .map(|w| w[1].1.saturating_sub(w[0].1).saturating_sub(w[1].0.saturating_sub(w[0].0)))
         .max()
         .unwrap_or_default();
     assert!(
-        worst_step <= callback + lead,
-        "the audio clock jumped by {worst_step:?} beyond the wall time between two reads, more than one callback period {callback:?} plus the padded lead {lead:?}"
+        worst_step <= callback + read_interval + lead,
+        "the audio clock jumped by {worst_step:?} beyond the wall time between two reads, more than the null output's callback period {callback:?} plus this test's read interval {read_interval:?} plus the padded lead {lead:?}"
     );
 }
 

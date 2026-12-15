@@ -35,6 +35,8 @@ impl Transport for crate::audio::AudioPlayer {
     }
 }
 
+pub const NULL_OUTPUT_PERIOD: Duration = Duration::from_millis(5);
+
 pub struct PacketAudio {
     decoder: Box<dyn AudioDecode>,
     feed: RingFeed,
@@ -215,7 +217,7 @@ pub(crate) struct NullOutput {
     target_os = "android"
 ))]
 impl NullOutput {
-    const TICK: Duration = Duration::from_millis(5);
+    const TICK: Duration = NULL_OUTPUT_PERIOD;
 
     pub(crate) fn spawn(
         consumer: crate::audio_ring_buffer::RingBufferConsumer,
