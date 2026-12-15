@@ -228,17 +228,17 @@ impl<S: PacketSink> PacketPlayer<S> {
 
     fn share_clock(&mut self) {
         let clock = self.audio_clock_us();
-        if !self.clock_noted
-            && let Some(c) = clock.filter(|c| *c < DRAINED_US)
-        {
-            self.clock_noted = true;
-            let base = self.audio.as_ref().and_then(|a| a.handle().audio_base_pts());
-            self.events.push_back(PacketEvent::Note(format!(
-                "audio clock ready at {c} us: origin {} us, audio base {:?}, last video position {} us",
-                self.origin.as_micros(),
-                base,
-                self.position_us
-            )));
+        if !self.clock_noted {
+            if let Some(c) = clock.filter(|c| *c < DRAINED_US) {
+                self.clock_noted = true;
+                let base = self.audio.as_ref().and_then(|a| a.handle().audio_base_pts());
+                self.events.push_back(PacketEvent::Note(format!(
+                    "audio clock ready at {c} us: origin {} us, audio base {:?}, last video position {} us",
+                    self.origin.as_micros(),
+                    base,
+                    self.position_us
+                )));
+            }
         }
         if let Some(sink) = self.sink.as_mut() {
             sink.set_clock(clock);
