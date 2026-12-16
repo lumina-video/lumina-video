@@ -95,7 +95,11 @@ impl FrameScheduler {
         self.clock.resume(wall);
         if let Some(frame) = &self.current_frame {
             self.clock.anchor_at_first_frame(wall, frame.pts);
+            self.open_audio();
         }
+    }
+
+    fn open_audio(&self) {
         if let Some(audio) = self.audio_handle.as_ref().filter(|a| a.is_available()) {
             if audio.playback_epoch().is_none() {
                 audio.start_playback_epoch();
@@ -133,7 +137,7 @@ impl FrameScheduler {
             audio.clear_native_position();
             audio.reset_samples_played();
             audio.clear_audio_base_pts();
-            if self.playback_requested && audio.is_available() {
+            if self.playback_requested && audio.is_available() && self.current_frame.is_some() {
                 audio.start_playback_epoch();
             }
         }
@@ -190,12 +194,14 @@ impl FrameScheduler {
             let frame = queue.pop()?;
             if self.playback_requested {
                 self.clock.anchor_at_first_frame(wall, frame.pts);
+                self.open_audio();
             }
             return Some(self.show(frame, wall));
         }
         if !self.playback_requested {
             return self.current_frame.clone();
         }
+        self.open_audio();
         self.clock.observe(wall, self.device());
         let Some(now) = self.clock.now(wall, self.device()) else {
             return self.current_frame.clone();
@@ -521,6 +527,26 @@ mod tests {
         assert!(rig.clock().abs_diff(paused) <= STEP);
         let worst = worst_offset(&mut rig, 50, ms(20));
         assert!(worst <= STEP + ms(20), "{worst:?}");
+    }
+
+    #[test]
+    fn audio_does_not_start_before_the_first_picture_after_a_seek() {
+        let mut rig = Rig::new(Duration::ZERO, Some(Duration::ZERO));
+        rig.decode(10);
+        rig.present();
+        rig.queue.flush();
+        rig.scheduler.seek_at(rig.wall, ms(90_000));
+        assert!(rig.audio.playback_epoch().is_none());
+        rig.advance(ms(400), false);
+        assert!(rig.present().is_none());
+        assert!(
+            rig.audio.playback_epoch().is_none(),
+            "audio opened before any picture"
+        );
+        rig.next_pts = ms(90_000);
+        rig.decode(5);
+        assert_eq!(rig.present(), Some(ms(90_000)));
+        assert!(rig.audio.playback_epoch().is_some());
     }
 
     #[test]

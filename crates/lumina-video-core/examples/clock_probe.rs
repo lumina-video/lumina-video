@@ -79,6 +79,22 @@ fn main() {
             last_pts = frame.pts;
             shown.push(t);
             let clock = player.audio_handle().position_for_sync();
+            if std::env::var_os("PROBE_FRAMES").is_some() {
+                eprintln!(
+                    "frame t_ms={:.1} pts_ms={:.1} audio_clock_ms={:.1} played={} queue={} raw_ms={:.1} base={:?} played_ms={} offset_us={} delay={:?} lead={:?}",
+                    t * 1000.0,
+                    frame.pts.as_secs_f64() * 1000.0,
+                    clock.as_secs_f64() * 1000.0,
+                    player.audio_handle().samples_played(),
+                    player.frame_queue().len(),
+                    player.audio_handle().position().as_secs_f64() * 1000.0,
+                    player.audio_handle().audio_base_pts(),
+                    player.audio_handle().samples_played_duration().as_millis(),
+                    player.audio_handle().stream_pts_offset_us(),
+                    player.audio_handle().output_delay(),
+                    player.audio_handle().audio_lead()
+                );
+            }
             if !clock.is_zero() {
                 offsets_ms.push(frame.pts.as_secs_f64() * 1000.0 - clock.as_secs_f64() * 1000.0);
             }

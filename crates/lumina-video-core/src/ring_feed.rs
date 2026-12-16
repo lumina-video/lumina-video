@@ -4,6 +4,12 @@ use std::time::Duration;
 use crate::audio::{AudioHandle, AudioSamples};
 use crate::audio_ring_buffer::{RingBufferMetrics, RingBufferProducer};
 
+enum Trim {
+    Keep,
+    Drop,
+    From(AudioSamples),
+}
+
 pub struct RingFeed {
     producer: RingBufferProducer,
     handle: AudioHandle,
@@ -92,6 +98,15 @@ impl RingFeed {
     }
 
     pub fn write(&mut self, samples: &AudioSamples) {
+        let trimmed;
+        let samples = match self.trim_before_start(samples) {
+            Trim::Drop => return,
+            Trim::Keep => samples,
+            Trim::From(t) => {
+                trimmed = t;
+                &trimmed
+            }
+        };
         if self.awaiting_first {
             self.awaiting_first = false;
             self.channels = usize::from(samples.channels).max(1);
@@ -107,7 +122,8 @@ impl RingFeed {
                     let frames = (lead.as_secs_f64() * f64::from(self.rate)).round() as usize;
                     self.lead_remaining = frames * self.channels;
                     self.handle.set_audio_lead(lead);
-                    self.handle.set_audio_base_pts(samples.pts.saturating_sub(lead));
+                    self.handle
+                        .set_audio_base_pts(samples.pts.saturating_sub(lead));
                 }
                 None => self.handle.set_audio_base_pts(samples.pts),
             }
@@ -118,6 +134,31 @@ impl RingFeed {
         } else {
             self.producer.write(&samples.data);
         }
+    }
+
+    fn trim_before_start(&self, samples: &AudioSamples) -> Trim {
+        let Some(start) = self.expected_start.filter(|_| self.awaiting_first) else {
+            return Trim::Keep;
+        };
+        let Some(early) = start.checked_sub(samples.pts).filter(|d| !d.is_zero()) else {
+            return Trim::Keep;
+        };
+        let channels = usize::from(samples.channels).max(1);
+        let rate = f64::from(samples.sample_rate.max(1));
+        let skip = (early.as_secs_f64() * rate).round() as usize * channels;
+        if skip >= samples.data.len() {
+            return Trim::Drop;
+        }
+        Trim::From(AudioSamples {
+            data: samples
+                .data
+                .get(skip..)
+                .map(<[f32]>::to_vec)
+                .unwrap_or_default(),
+            sample_rate: samples.sample_rate,
+            channels: samples.channels,
+            pts: start,
+        })
     }
 
     pub fn flush(&mut self) {
@@ -229,6 +270,21 @@ mod tests {
         assert!(f.awaiting_first());
         f.write(&block(Duration::from_secs(9), 10));
         assert_eq!(f.handle().audio_base_pts(), Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn audio_that_starts_before_the_seek_target_is_trimmed_to_the_target() {
+        let mut f = feed();
+        f.expect_start(Some(Duration::from_millis(4_492_000)));
+        f.write(&block(Duration::from_millis(4_491_328), 48_000 / 10));
+        assert!(f.awaiting_first());
+        assert_eq!(f.fill_level(), 0);
+        f.write(&block(Duration::from_millis(4_491_990), 960));
+        assert_eq!(
+            f.handle().audio_base_pts(),
+            Some(Duration::from_millis(4_492_000))
+        );
+        assert_eq!(f.fill_level(), 480 * 2);
     }
 
     #[test]
