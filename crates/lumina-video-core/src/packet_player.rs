@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::media_backend::{ContainerInfo, Demuxer, Packet};
+use crate::media_clock::{DeviceReading, MediaClock};
 use crate::packet_audio::PacketAudio;
 use crate::read_ahead::{ReadAhead, ReadAheadFill};
 
@@ -113,6 +114,8 @@ pub struct PacketPlayer<S: PacketSink> {
     video_ended: bool,
     audio_ended: bool,
     position_us: i64,
+    clock: MediaClock,
+    wall0: std::time::Instant,
     paused: bool,
     finished: bool,
     events: VecDeque<PacketEvent>,
@@ -187,6 +190,8 @@ impl<S: PacketSink> PacketPlayer<S> {
             started_at: std::time::Instant::now(),
             demux_done: false,
             position_us: start_us,
+            clock: MediaClock::new(),
+            wall0: std::time::Instant::now(),
             paused: false,
             finished: false,
             events,
@@ -229,22 +234,32 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.info.duration.map(|d| d.as_secs_f64()).unwrap_or(0.0)
     }
 
-    pub fn audio_clock_us(&self) -> Option<i64> {
+    fn device_reading(&self) -> Option<DeviceReading> {
         let audio = self.audio.as_ref()?;
-        if audio.is_drained() {
-            return Some(DRAINED_US);
-        }
         if !audio.clock_ready() {
             return None;
         }
-        let h = audio.handle();
-        h.audio_base_pts()?;
-        h.playback_epoch()?;
-        Some(h.position().as_micros() as i64 - self.origin.as_micros() as i64)
+        let reading = audio.handle().consumed_reading()?;
+        Some(DeviceReading {
+            position: reading.position.saturating_sub(self.origin),
+            drained: false,
+        })
+    }
+
+    pub fn media_clock_us(&mut self) -> Option<i64> {
+        if self.audio.as_ref().is_some_and(|a| a.is_drained()) {
+            return Some(DRAINED_US);
+        }
+        let wall = self.wall0.elapsed();
+        let device = self.device_reading();
+        self.clock.observe(wall, device);
+        self.clock
+            .now(wall, device)
+            .map(|t| t.as_micros() as i64)
     }
 
     fn share_clock(&mut self) {
-        let clock = self.audio_clock_us();
+        let clock = self.media_clock_us();
         if !self.clock_noted {
             if let Some(c) = clock.filter(|c| *c < DRAINED_US) {
                 self.clock_noted = true;
@@ -279,7 +294,7 @@ impl<S: PacketSink> PacketPlayer<S> {
                 self.audio_started = true;
                 audio.start();
             }
-            if self.sink.is_none() && self.audio_clock_us().is_none() {
+            if self.sink.is_none() && self.device_reading().is_none() {
                 if let Some(p) = packet_us(&packet, self.audio_time_base, self.origin) {
                     self.position_us = p;
                 }
@@ -298,6 +313,8 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         match sink.offer(&packet)? {
             Offer::Taken { pts_us } => {
+                self.clock
+                    .anchor_at_first_frame(self.wall0.elapsed(), Duration::from_micros(pts_us.max(0) as u64));
                 if self.audio.is_none() {
                     self.position_us = pts_us;
                 }
@@ -329,6 +346,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             }
             match sink.offer(packet)? {
                 Offer::Taken { pts_us } => {
+                    self.clock.anchor_at_first_frame(
+                        self.wall0.elapsed(),
+                        Duration::from_micros(pts_us.max(0) as u64),
+                    );
                     if self.audio.is_none() {
                         self.position_us = pts_us;
                     }
@@ -484,6 +505,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             a.flush();
         }
         self.held = None;
+        self.clock.clear();
         self.video_queue.clear();
         self.clock_noted = false;
         self.demux_done = false;
@@ -1019,13 +1041,14 @@ mod tests {
         let mut p: PacketPlayer<FakeSink> = PacketPlayer::new(d, 0, None, Some((1, audio)));
         p.route(packet(1, 0, true)).unwrap();
         pump.fill_with(&mut vec![0.0f32; 6_000 * 2], true, |s| s);
-        assert_eq!(p.audio_clock_us(), Some(125_000));
+        assert_eq!(p.media_clock_us(), Some(125_000));
         p.seek(100.0).unwrap();
         blocks.lock().unwrap().push_back(100);
         assert!(p.route(packet(1, 100_000_000, true)).unwrap().is_none());
-        assert_eq!(p.audio_clock_us(), None);
-        pump.fill_with(&mut [0.0f32; 2], true, |s| s);
-        assert_eq!(p.audio_clock_us(), Some(100_000_000));
+        assert_eq!(p.media_clock_us(), None);
+        pump.fill_with(&mut [0.0f32; 480], true, |s| s);
+        let clock = p.media_clock_us().unwrap();
+        assert!((100_000_000..100_100_000).contains(&clock), "{clock}");
     }
 
     #[test]

@@ -280,7 +280,14 @@ impl AudioHandle {
     }
 
     pub fn device_reading(&self) -> Option<crate::media_clock::DeviceReading> {
-        if !self.is_available() || self.playback_epoch().is_none() {
+        if !self.is_available() {
+            return None;
+        }
+        self.consumed_reading()
+    }
+
+    pub fn consumed_reading(&self) -> Option<crate::media_clock::DeviceReading> {
+        if self.playback_epoch().is_none() {
             return None;
         }
         let consumed = self.is_using_native_position() || self.samples_played() > 0;
