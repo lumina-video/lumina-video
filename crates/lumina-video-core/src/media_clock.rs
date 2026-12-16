@@ -179,7 +179,9 @@ impl PtsContinuity {
         };
         let delta = mapped - last;
         let period = self.period_us.unwrap_or(0);
-        let reach = period.saturating_mul(lookahead_frames as i64 + 1).max(period);
+        let reach = period
+            .saturating_mul(lookahead_frames as i64 + 1)
+            .max(period);
         let backwards = delta < -reach;
         let forwards = period > 0 && delta > reach;
         let mapped = if backwards || forwards {
@@ -281,16 +283,17 @@ mod tests {
 
     #[test]
     fn audio_first_the_clock_is_the_first_audio_pts_plus_what_the_device_consumed() {
-        let mut rig = Rig::new(Some(ms(4492_000)), 25);
+        let mut rig = Rig::new(Some(ms(4_492_000)), 25);
         rig.device.callback(RATE / 2);
-        rig.clock.anchor_at_first_frame(rig.wall, ms(4492_000));
+        rig.clock.anchor_at_first_frame(rig.wall, ms(4_492_000));
         let t = rig.now().unwrap();
         assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Device);
-        assert_eq!(t, ms(4492_500));
+        assert_eq!(t, ms(4_492_500));
     }
 
     #[test]
-    fn video_first_the_wall_clock_runs_from_the_first_frame_until_the_device_consumes_its_first_sample() {
+    fn video_first_the_wall_clock_runs_from_the_first_frame_until_the_device_consumes_its_first_sample(
+    ) {
         let mut rig = Rig::new(Some(ms(36_000)), 25);
         rig.clock.anchor_at_first_frame(rig.wall, ms(36_000));
         rig.tick(400, false);
@@ -319,13 +322,16 @@ mod tests {
 
     #[test]
     fn resume_at_4492_s_with_nonzero_start_timestamps_follows_the_device() {
-        let mut rig = Rig::new(Some(ms(4492_000)), 24);
-        rig.clock.seek(rig.wall, ms(4492_000), false);
+        let mut rig = Rig::new(Some(ms(4_492_000)), 24);
+        rig.clock.seek(rig.wall, ms(4_492_000), false);
         for _ in 0..100 {
             rig.tick(10, true);
         }
         let t = rig.now().unwrap();
-        assert!(t.abs_diff(ms(4493_000)) <= tolerance(ms(10), rig.period), "{t:?}");
+        assert!(
+            t.abs_diff(ms(4_493_000)) <= tolerance(ms(10), rig.period),
+            "{t:?}"
+        );
     }
 
     #[test]
@@ -339,7 +345,8 @@ mod tests {
     }
 
     #[test]
-    fn when_the_audio_ends_before_the_video_the_clock_carries_on_from_the_wall_at_the_last_device_position() {
+    fn when_the_audio_ends_before_the_video_the_clock_carries_on_from_the_wall_at_the_last_device_position(
+    ) {
         let mut rig = Rig::new(Some(ms(0)), 25);
         rig.tick(5_000, true);
         let last = rig.now().unwrap();
@@ -350,7 +357,13 @@ mod tests {
         let after = rig.clock.now(rig.wall, Some(drained)).unwrap();
         assert_eq!(after, last + ms(1_000));
         rig.clock.seek(rig.wall, ms(0), false);
-        assert_eq!(rig.clock.source(Some(DeviceReading { drained: false, ..drained })), ClockSource::Device);
+        assert_eq!(
+            rig.clock.source(Some(DeviceReading {
+                drained: false,
+                ..drained
+            })),
+            ClockSource::Device
+        );
     }
 
     #[test]
@@ -421,16 +434,25 @@ mod tests {
         rig.device = FakeDevice::new(Some(ms(90_000)));
         rig.tick(40, true);
         let t = rig.now().unwrap();
-        assert!(t.abs_diff(ms(90_040)) <= tolerance(ms(40), rig.period), "{t:?}");
+        assert!(
+            t.abs_diff(ms(90_040)) <= tolerance(ms(40), rig.period),
+            "{t:?}"
+        );
     }
 
     #[test]
     fn the_gate_shows_when_the_clock_reaches_the_pts_skips_a_late_one_and_waits_for_an_early_one() {
         let period = ms(40);
         let clock = ms(1_000);
-        assert_eq!(frame_gate(ms(1_000), Some(ms(1_040)), clock), FrameGate::Show);
+        assert_eq!(
+            frame_gate(ms(1_000), Some(ms(1_040)), clock),
+            FrameGate::Show
+        );
         assert_eq!(frame_gate(ms(960), Some(ms(1_000)), clock), FrameGate::Skip);
-        assert_eq!(frame_gate(ms(1_000) + period, Some(ms(1_080)), clock), FrameGate::Wait);
+        assert_eq!(
+            frame_gate(ms(1_000) + period, Some(ms(1_080)), clock),
+            FrameGate::Wait
+        );
         assert_eq!(frame_gate(ms(800), None, clock), FrameGate::Show);
     }
 
@@ -439,7 +461,8 @@ mod tests {
         let pts = [0u64, 80, 40, 160, 120, 200];
         let mut order: Vec<u64> = pts.to_vec();
         order.sort_unstable();
-        let mut queue: std::collections::VecDeque<Duration> = order.iter().map(|p| ms(*p)).collect();
+        let mut queue: std::collections::VecDeque<Duration> =
+            order.iter().map(|p| ms(*p)).collect();
         let mut shown = Vec::new();
         for step in 0..=6u64 {
             let clock = ms(step * 40);
@@ -461,8 +484,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_late_frames_shows_only_the_newest_due_frame() {
-        let mut queue: std::collections::VecDeque<Duration> =
-            (0..50).map(|i| ms(i * 40)).collect();
+        let mut queue: std::collections::VecDeque<Duration> = (0..50).map(|i| ms(i * 40)).collect();
         let clock = ms(1_000);
         let mut shown = 0;
         while let Some(&head) = queue.front() {
@@ -525,7 +547,7 @@ mod tests {
     fn a_start_at_4492_s_is_not_a_discontinuity() {
         let mut c = PtsContinuity::default();
         for i in 0..20u64 {
-            c.map(ms(4492_000 + i * 42), 4);
+            c.map(ms(4_492_000 + i * 42), 4);
         }
         assert_eq!(c.jumps(), 0);
     }

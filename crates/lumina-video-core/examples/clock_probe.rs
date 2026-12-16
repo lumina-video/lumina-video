@@ -56,7 +56,8 @@ fn main() {
         if audio_first_ms.is_none() && player.audio_handle().samples_played() > 0 {
             audio_first_ms = Some(began.elapsed().as_secs_f64() * 1000.0);
         }
-        if std::env::var_os("PROBE_TICK").is_some() && last_tick.elapsed() >= Duration::from_secs(1) {
+        if std::env::var_os("PROBE_TICK").is_some() && last_tick.elapsed() >= Duration::from_secs(1)
+        {
             last_tick = Instant::now();
             eprintln!(
                 "t={:.0}s queue={} shown={} position={:.2} played={}",

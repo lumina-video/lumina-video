@@ -181,7 +181,11 @@ impl FrameScheduler {
         self.get_next_frame_at(queue, self.wall())
     }
 
-    pub fn get_next_frame_at(&mut self, queue: &FrameQueue, wall: Duration) -> Option<Arc<VideoFrame>> {
+    pub fn get_next_frame_at(
+        &mut self,
+        queue: &FrameQueue,
+        wall: Duration,
+    ) -> Option<Arc<VideoFrame>> {
         if self.current_frame.is_none() {
             let frame = queue.pop()?;
             if self.playback_requested {
@@ -234,8 +238,11 @@ impl FrameScheduler {
         self.frame_serial += 1;
         self.stalled = false;
         if let Some(device) = self.device() {
-            self.sync_metrics
-                .set_sync_externally_managed(self.audio_handle.as_ref().is_some_and(|a| a.is_using_native_position()));
+            self.sync_metrics.set_sync_externally_managed(
+                self.audio_handle
+                    .as_ref()
+                    .is_some_and(|a| a.is_using_native_position()),
+            );
             self.sync_metrics.record_frame(frame.pts, device.position);
         }
         self.track_recovery_frame();
@@ -438,7 +445,11 @@ mod tests {
         }
         assert!(worst_window <= 3, "{worst_window} frames inside 100 ms");
         let shown = rig.present().unwrap();
-        assert!(rig.clock().abs_diff(shown) <= STEP + ms(20), "{shown:?} against {:?}", rig.clock());
+        assert!(
+            rig.clock().abs_diff(shown) <= STEP + ms(20),
+            "{shown:?} against {:?}",
+            rig.clock()
+        );
     }
 
     #[test]

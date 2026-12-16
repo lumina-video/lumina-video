@@ -88,7 +88,8 @@ fn no_retired_time_decision_comes_back() {
 fn only_the_media_clock_and_its_users_read_the_wall_for_media_time() {
     for (path, text) in production_sources() {
         let name = path.to_string_lossy().into_owned();
-        let decides = text.contains("playback_start_time") || text.contains("playback_start_position");
+        let decides =
+            text.contains("playback_start_time") || text.contains("playback_start_position");
         assert!(!decides, "{name} keeps its own playback start anchor");
     }
 }
