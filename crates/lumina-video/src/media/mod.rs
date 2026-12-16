@@ -132,7 +132,7 @@ pub mod web_video;
 // =============================================================================
 
 // Re-export main types
-pub use audio::{AudioConfig, AudioHandle, AudioPlayer, AudioSamples, AudioState, AudioSync};
+pub use audio::{AudioConfig, AudioHandle, AudioPlayer, AudioSamples, AudioState};
 pub use subtitles::{SubtitleCue, SubtitleError, SubtitleStyle, SubtitleTrack};
 pub use video::{
     CpuFrame, DecodedFrame, HwAccelType, PixelFormat, Plane, VideoDecoderBackend, VideoError,

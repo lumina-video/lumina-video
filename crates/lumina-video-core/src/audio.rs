@@ -8,7 +8,7 @@
 //! The audio system consists of:
 //! - `AudioDecoder`: Extracts audio frames from video stream via FFmpeg
 //! - `AudioPlayer`: Handles audio output via cpal with a lock-free ring buffer
-//! - `AudioSync`: Synchronizes audio playback with video presentation
+//! - `MediaClock`: the one playback clock, driven by the samples the device consumed
 //!
 //! Audio serves as the master clock for A/V sync - video frames are
 //! presented relative to the audio playback position.
@@ -766,50 +766,6 @@ impl AudioHandle {
 impl Default for AudioHandle {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Audio synchronization helper.
-///
-/// Uses audio playback position as the master clock for video frame timing.
-/// When audio is not available, falls back to wall-clock time.
-pub struct AudioSync {
-    /// Audio handle for getting playback position
-    audio: AudioHandle,
-    /// Whether to use audio as master clock
-    use_audio_clock: bool,
-    /// Fallback start time when audio is not available
-    fallback_start: std::time::Instant,
-}
-
-impl AudioSync {
-    /// Creates a new audio sync helper.
-    pub fn new(audio: AudioHandle) -> Self {
-        Self {
-            audio,
-            use_audio_clock: true,
-            fallback_start: std::time::Instant::now(),
-        }
-    }
-
-    /// Returns the current playback position for frame timing.
-    pub fn position(&self) -> Duration {
-        if self.use_audio_clock && self.audio.is_available() {
-            self.audio.position()
-        } else {
-            // Fallback to wall-clock time from start
-            self.fallback_start.elapsed()
-        }
-    }
-
-    /// Sets whether to use audio as the master clock.
-    pub fn set_use_audio_clock(&mut self, use_audio: bool) {
-        self.use_audio_clock = use_audio;
-    }
-
-    /// Returns whether audio clock is being used.
-    pub fn using_audio_clock(&self) -> bool {
-        self.use_audio_clock && self.audio.is_available()
     }
 }
 

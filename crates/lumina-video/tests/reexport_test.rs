@@ -6,7 +6,7 @@
 // Core types accessible via lumina_video:: (compile-time import check)
 #[allow(unused_imports)]
 use lumina_video::{
-    AudioConfig, AudioHandle, AudioPlayer, AudioSamples, AudioState, AudioSync, CpuFrame,
+    AudioConfig, AudioHandle, AudioPlayer, AudioSamples, AudioState, CpuFrame,
     DecodedFrame, HwAccelType, PixelFormat, Plane, VideoControls, VideoControlsConfig,
     VideoControlsResponse, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata,
     VideoPlayerHandle, VideoState,
