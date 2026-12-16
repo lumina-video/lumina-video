@@ -14,7 +14,6 @@ pub struct DeviceReading {
 #[derive(Debug)]
 pub struct MediaClock {
     anchor: Option<Anchor>,
-    source: ClockSource,
     frozen: Option<Duration>,
     rate: f32,
 }
@@ -35,14 +34,17 @@ impl MediaClock {
     pub fn new() -> Self {
         Self {
             anchor: None,
-            source: ClockSource::Wall,
             frozen: None,
             rate: 1.0,
         }
     }
 
-    pub fn source(&self) -> ClockSource {
-        self.source
+    pub fn source(&self, device: Option<DeviceReading>) -> ClockSource {
+        if device.is_some() && self.frozen.is_none() {
+            ClockSource::Device
+        } else {
+            ClockSource::Wall
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -53,12 +55,12 @@ impl MediaClock {
         self.anchor.is_some()
     }
 
-    pub fn set_rate(&mut self, wall: Duration, device: Option<DeviceReading>, rate: f32) {
+    pub fn set_rate(&mut self, wall: Duration, rate: f32) {
         if !rate.is_finite() || rate <= 0.0 {
             return;
         }
-        if let Some(now) = self.now(wall, device) {
-            if self.source == ClockSource::Wall && self.frozen.is_none() {
+        if let Some(now) = self.now(wall, None) {
+            if self.frozen.is_none() {
                 self.anchor = Some(Anchor { wall, media: now });
             }
         }
@@ -75,7 +77,6 @@ impl MediaClock {
     }
 
     pub fn seek(&mut self, wall: Duration, target: Duration, paused: bool) {
-        self.source = ClockSource::Wall;
         self.anchor = Some(Anchor {
             wall,
             media: target,
@@ -85,7 +86,6 @@ impl MediaClock {
 
     pub fn clear(&mut self) {
         self.anchor = None;
-        self.source = ClockSource::Wall;
         self.frozen = None;
     }
 
@@ -95,27 +95,20 @@ impl MediaClock {
         }
     }
 
-    pub fn resume(&mut self, wall: Duration, device: Option<DeviceReading>) {
+    pub fn resume(&mut self, wall: Duration) {
         if let Some(at) = self.frozen.take() {
             self.anchor = Some(Anchor { wall, media: at });
-            if device.is_some() && self.source == ClockSource::Device {
-                self.source = ClockSource::Wall;
-            }
         }
     }
 
-    pub fn now(&mut self, wall: Duration, device: Option<DeviceReading>) -> Option<Duration> {
+    pub fn now(&self, wall: Duration, device: Option<DeviceReading>) -> Option<Duration> {
         if let Some(at) = self.frozen {
             return Some(at);
         }
         if let Some(reading) = device {
-            self.source = ClockSource::Device;
             return Some(reading.position);
         }
         let anchor = self.anchor?;
-        if self.source == ClockSource::Device {
-            return Some(anchor.media);
-        }
         let elapsed = wall.saturating_sub(anchor.wall);
         Some(anchor.media + elapsed.mul_f32(self.rate))
     }
@@ -273,7 +266,7 @@ mod tests {
         rig.device.callback(RATE / 2);
         rig.clock.anchor_at_first_frame(rig.wall, ms(4492_000));
         let t = rig.now().unwrap();
-        assert_eq!(rig.clock.source(), ClockSource::Device);
+        assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Device);
         assert_eq!(t, ms(4492_500));
     }
 
@@ -283,10 +276,10 @@ mod tests {
         rig.clock.anchor_at_first_frame(rig.wall, ms(36_000));
         rig.tick(400, false);
         assert_eq!(rig.now(), Some(ms(36_400)));
-        assert_eq!(rig.clock.source(), ClockSource::Wall);
+        assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Wall);
         rig.tick(10, true);
         let handed = rig.now().unwrap();
-        assert_eq!(rig.clock.source(), ClockSource::Device);
+        assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Device);
         assert_eq!(handed, ms(36_010));
     }
 
@@ -373,7 +366,7 @@ mod tests {
         rig.clock.pause(rig.wall, rig.device.reading());
         rig.tick(3_000, false);
         assert_eq!(rig.now(), Some(at));
-        rig.clock.resume(rig.wall, rig.device.reading());
+        rig.clock.resume(rig.wall);
         rig.tick(100, true);
         let later = rig.now().unwrap();
         assert!(later >= at);
@@ -384,11 +377,11 @@ mod tests {
         let mut rig = Rig::new(Some(ms(5_000)), 25);
         rig.tick(500, true);
         rig.now();
-        assert_eq!(rig.clock.source(), ClockSource::Device);
+        assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Device);
         rig.device = FakeDevice::new(None);
         rig.clock.seek(rig.wall, ms(90_000), false);
         assert_eq!(rig.now(), Some(ms(90_000)));
-        assert_eq!(rig.clock.source(), ClockSource::Wall);
+        assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Wall);
         rig.tick(200, false);
         assert_eq!(rig.now(), Some(ms(90_200)));
         rig.device = FakeDevice::new(Some(ms(90_000)));
