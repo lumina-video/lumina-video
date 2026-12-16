@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use lumina_video_core::frame_queue::{FrameQueue, FrameScheduler};
+use lumina_video_core::frame_queue::FrameQueue;
+use lumina_video_core::frame_scheduler::FrameScheduler;
 use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoFrame};
 
 fn frame() -> VideoFrame {

@@ -26,7 +26,8 @@ use crate::audio::AudioHandle;
     )
 ))]
 use crate::frame_queue::AudioThread;
-use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
+use crate::frame_queue::{DecodeThread, FrameQueue};
+use crate::frame_scheduler::FrameScheduler;
 #[cfg(target_os = "ios")]
 use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
@@ -909,11 +910,6 @@ impl CorePlayer {
         if let Some(fps) = thread.frame_rate() {
             if fps > 0.0 {
                 metadata.frame_rate = fps;
-                if metadata.duration.is_none() {
-                    self.scheduler.set_frame_rate_pacing(fps);
-                } else {
-                    self.scheduler.clear_frame_rate_pacing();
-                }
             }
         }
     }

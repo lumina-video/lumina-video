@@ -279,6 +279,19 @@ impl AudioHandle {
             .store(i64::from(ms) * 1000, Ordering::Relaxed);
     }
 
+    pub fn device_reading(&self) -> Option<crate::media_clock::DeviceReading> {
+        if !self.is_available() || self.playback_epoch().is_none() {
+            return None;
+        }
+        let consumed = self.is_using_native_position() || self.samples_played() > 0;
+        if !consumed || (self.audio_base_pts().is_none() && !self.is_using_native_position()) {
+            return None;
+        }
+        Some(crate::media_clock::DeviceReading {
+            position: self.position_for_sync(),
+        })
+    }
+
     pub fn underruns(&self) -> u64 {
         self.inner.underruns.load(Ordering::Relaxed)
     }

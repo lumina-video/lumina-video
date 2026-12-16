@@ -105,6 +105,7 @@ pub mod audio_ring_buffer;
 pub mod frame_order;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_queue;
+pub mod frame_scheduler;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;
 #[cfg(not(target_arch = "wasm32"))]
