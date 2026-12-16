@@ -57,6 +57,7 @@ pub mod display_probe;
 pub mod ffmpeg_media;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod media_clock;
 pub mod media_decoder;
 pub mod media_info;
 #[cfg(any(
