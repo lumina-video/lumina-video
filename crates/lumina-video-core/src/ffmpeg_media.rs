@@ -410,10 +410,14 @@ impl Demuxer for FfmpegDemuxer {
 
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
         let ts = position.as_micros() as i64;
-        self.input
+        let kept = self.enable_every_stream();
+        let result = self
+            .input
             .seek(ts, ..ts)
             .or_else(|_| self.input.seek(ts, ..))
-            .map_err(|e| MediaError::Seek(format!("{e}")))
+            .map_err(|e| MediaError::Seek(format!("{e}")));
+        self.restore_streams(kept);
+        result
     }
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
@@ -431,6 +435,34 @@ impl Demuxer for FfmpegDemuxer {
             }
         }
         Ok(())
+    }
+}
+
+impl FfmpegDemuxer {
+    fn enable_every_stream(&mut self) -> Vec<ffi::AVDiscard> {
+        // SAFETY: self.input owns an opened AVFormatContext whose streams table has nb_streams valid entries, and discard is a plain field avformat reads per packet.
+        unsafe {
+            let ctx = self.input.as_mut_ptr();
+            (0..(*ctx).nb_streams as usize)
+                .map(|i| {
+                    let stream = *(*ctx).streams.add(i);
+                    let was = (*stream).discard;
+                    (*stream).discard = ffi::AVDiscard::AVDISCARD_DEFAULT;
+                    was
+                })
+                .collect()
+        }
+    }
+
+    fn restore_streams(&mut self, kept: Vec<ffi::AVDiscard>) {
+        // SAFETY: the same context and stream count as enable_every_stream, which produced one entry per stream.
+        unsafe {
+            let ctx = self.input.as_mut_ptr();
+            for (i, was) in kept.into_iter().enumerate() {
+                let stream = *(*ctx).streams.add(i);
+                (*stream).discard = was;
+            }
+        }
     }
 }
 

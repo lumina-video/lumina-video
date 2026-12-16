@@ -204,6 +204,31 @@ fn seek_lands_on_the_requested_frame_not_the_keyframe() {
 }
 
 #[test]
+fn a_seek_with_only_the_audio_active_still_returns_only_audio_packets_near_the_target() {
+    use lumina_video_core::media_backend::StreamKind;
+    let Some((_dir, mkv)) = fixture() else { return };
+    let providers = providers();
+    let mut demuxer = providers.demuxer.open(mkv.to_str().unwrap()).expect("open");
+    let info = demuxer.info().clone();
+    let audio = info.best(StreamKind::Audio).expect("audio").clone();
+    demuxer.set_active_streams(&[audio.index]).unwrap();
+    demuxer.seek(Duration::from_millis(4_000)).unwrap();
+    let mut first = None;
+    for _ in 0..40 {
+        let Some(p) = demuxer.read().unwrap() else { break };
+        assert_eq!(p.stream, audio.index, "a discarded stream came back after the seek");
+        let us = lumina_video_core::media_backend::ticks_to_us(
+            p.pts.or(p.dts).unwrap_or(0),
+            audio.time_base,
+        )
+        .unwrap_or(0);
+        first.get_or_insert(us);
+    }
+    let first = first.expect("no audio packet after the seek");
+    assert!((3_000_000..=4_500_000).contains(&first), "{first}");
+}
+
+#[test]
 fn speed_is_validated_and_recorded() {
     let Some((_dir, mkv)) = fixture() else { return };
     let mut d = open(&mkv);
