@@ -74,6 +74,67 @@ pub fn serve_with_rate(
     serve_inner(root, stop, bytes_per_second, None)
 }
 
+pub fn serve_ranged(
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    starts: Arc<std::sync::Mutex<Vec<usize>>>,
+    sent: Arc<AtomicUsize>,
+) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = Arc::new(std::fs::read(&path).unwrap());
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let body = Arc::clone(&body);
+            let starts = Arc::clone(&starts);
+            let sent = Arc::clone(&sent);
+            std::thread::spawn(move || {
+                stream.set_nonblocking(false).ok();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let start = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(body.len());
+                if let Ok(mut s) = starts.lock() {
+                    s.push(start);
+                }
+                let total = body.len();
+                let head = if start > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        total - 1,
+                        total - start
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                for part in body.get(start..).unwrap_or(&[]).chunks(16 * 1024) {
+                    if stream.write_all(part).is_err() {
+                        break;
+                    }
+                    sent.fetch_add(part.len(), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    port
+}
+
 fn serve_inner(
     root: PathBuf,
     stop: Arc<AtomicBool>,

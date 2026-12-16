@@ -204,28 +204,78 @@ fn seek_lands_on_the_requested_frame_not_the_keyframe() {
 }
 
 #[test]
-fn a_seek_with_only_the_audio_active_still_returns_only_audio_packets_near_the_target() {
+fn an_audio_only_seek_over_http_jumps_by_the_index_instead_of_reading_the_file() {
     use lumina_video_core::media_backend::StreamKind;
-    let Some((_dir, mkv)) = fixture() else { return };
-    let providers = providers();
-    let mut demuxer = providers.demuxer.open(mkv.to_str().unwrap()).expect("open");
-    let info = demuxer.info().clone();
-    let audio = info.best(StreamKind::Audio).expect("audio").clone();
-    demuxer.set_active_streams(&[audio.index]).unwrap();
-    demuxer.seek(Duration::from_millis(4_000)).unwrap();
-    let mut first = None;
-    for _ in 0..40 {
-        let Some(p) = demuxer.read().unwrap() else { break };
-        assert_eq!(p.stream, audio.index, "a discarded stream came back after the seek");
-        let us = lumina_video_core::media_backend::ticks_to_us(
-            p.pts.or(p.dts).unwrap_or(0),
-            audio.time_base,
-        )
-        .unwrap_or(0);
-        first.get_or_insert(us);
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    if !common::ffmpeg_available() {
+        return;
     }
-    let first = first.expect("no audio packet after the seek");
-    assert!((3_000_000..=4_500_000).contains(&first), "{first}");
+    let dir = common::scratch_dir("audio-seek-http");
+    let mkv = dir.join("long.mkv");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=120"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=120",
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "50",
+            "-b:v",
+            "800k",
+        ])
+        .args(["-c:a", "aac", "-b:a", "64k"])
+        .arg(&mkv)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        common::fixture_failed("long mkv");
+        return;
+    }
+    let size = std::fs::metadata(&mkv).unwrap().len() as usize;
+    let stop = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let port = common::serve_ranged(mkv.clone(), stop.clone(), starts.clone(), sent.clone());
+    let url = format!("http://127.0.0.1:{port}/long.mkv");
+    let mut demuxer = providers().demuxer.open(&url).expect("open");
+    let audio = demuxer
+        .info()
+        .best(StreamKind::Audio)
+        .expect("audio")
+        .clone();
+    demuxer.set_active_streams(&[audio.index]).unwrap();
+    let opened = starts.lock().unwrap().len();
+    std::thread::sleep(Duration::from_millis(200));
+    let before = sent.load(Ordering::Relaxed);
+    demuxer.seek(Duration::from_secs(110)).unwrap();
+    let packet = demuxer.read().unwrap().expect("a packet after the seek");
+    std::thread::sleep(Duration::from_millis(200));
+    let read = sent.load(Ordering::Relaxed) - before;
+    stop.store(true, Ordering::Relaxed);
+    let after: Vec<usize> = starts
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(opened)
+        .copied()
+        .collect();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(
+        packet.stream, audio.index,
+        "a discarded stream came back after the seek"
+    );
+    assert!(
+        read < size / 2,
+        "the seek to 110 of 120 s streamed {read} of {size} bytes (range starts {after:?}), it walked the file instead of using the index"
+    );
 }
 
 #[test]
