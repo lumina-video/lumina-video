@@ -192,6 +192,7 @@ impl FrameScheduler {
         if !self.playback_requested {
             return self.current_frame.clone();
         }
+        self.clock.observe(wall, self.device());
         let Some(now) = self.clock.now(wall, self.device()) else {
             return self.current_frame.clone();
         };

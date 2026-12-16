@@ -9,12 +9,14 @@ pub enum ClockSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceReading {
     pub position: Duration,
+    pub drained: bool,
 }
 
 #[derive(Debug)]
 pub struct MediaClock {
     anchor: Option<Anchor>,
     frozen: Option<Duration>,
+    ran_out: bool,
     rate: f32,
 }
 
@@ -35,12 +37,26 @@ impl MediaClock {
         Self {
             anchor: None,
             frozen: None,
+            ran_out: false,
             rate: 1.0,
         }
     }
 
+    pub fn observe(&mut self, wall: Duration, device: Option<DeviceReading>) {
+        if self.ran_out || self.frozen.is_some() {
+            return;
+        }
+        if let Some(reading) = device.filter(|d| d.drained) {
+            self.ran_out = true;
+            self.anchor = Some(Anchor {
+                wall,
+                media: reading.position,
+            });
+        }
+    }
+
     pub fn source(&self, device: Option<DeviceReading>) -> ClockSource {
-        if device.is_some() && self.frozen.is_none() {
+        if device.is_some() && self.frozen.is_none() && !self.ran_out {
             ClockSource::Device
         } else {
             ClockSource::Wall
@@ -77,6 +93,7 @@ impl MediaClock {
     }
 
     pub fn seek(&mut self, wall: Duration, target: Duration, paused: bool) {
+        self.ran_out = false;
         self.anchor = Some(Anchor {
             wall,
             media: target,
@@ -87,6 +104,7 @@ impl MediaClock {
     pub fn clear(&mut self) {
         self.anchor = None;
         self.frozen = None;
+        self.ran_out = false;
     }
 
     pub fn pause(&mut self, wall: Duration, device: Option<DeviceReading>) {
@@ -105,7 +123,7 @@ impl MediaClock {
         if let Some(at) = self.frozen {
             return Some(at);
         }
-        if let Some(reading) = device {
+        if let Some(reading) = device.filter(|_| !self.ran_out) {
             return Some(reading.position);
         }
         let anchor = self.anchor?;
@@ -217,6 +235,7 @@ mod tests {
             let played = Duration::from_secs_f64(self.consumed_frames as f64 / RATE as f64);
             Some(DeviceReading {
                 position: base + played.saturating_sub(self.latency),
+                drained: false,
             })
         }
     }
@@ -317,6 +336,21 @@ mod tests {
         rig.device.latency = ms(80);
         rig.device.callback(RATE / 100);
         assert_eq!(rig.now().unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn when_the_audio_ends_before_the_video_the_clock_carries_on_from_the_wall_at_the_last_device_position() {
+        let mut rig = Rig::new(Some(ms(0)), 25);
+        rig.tick(5_000, true);
+        let last = rig.now().unwrap();
+        let mut drained = rig.device.reading().unwrap();
+        drained.drained = true;
+        rig.clock.observe(rig.wall, Some(drained));
+        rig.tick(1_000, false);
+        let after = rig.clock.now(rig.wall, Some(drained)).unwrap();
+        assert_eq!(after, last + ms(1_000));
+        rig.clock.seek(rig.wall, ms(0), false);
+        assert_eq!(rig.clock.source(Some(DeviceReading { drained: false, ..drained })), ClockSource::Device);
     }
 
     #[test]

@@ -289,6 +289,7 @@ impl AudioHandle {
         }
         Some(crate::media_clock::DeviceReading {
             position: self.position_for_sync(),
+            drained: self.status().ended && self.is_audio_stalled(),
         })
     }
 
