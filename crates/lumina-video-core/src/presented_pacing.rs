@@ -1,6 +1,5 @@
 pub const VIDEO_LATE_US: i64 = 120_000;
 pub const VIDEO_LEAD_US: i64 = 100_000;
-pub const MAX_ADJUST: f64 = 0.005;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
