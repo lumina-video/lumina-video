@@ -324,33 +324,12 @@ pub struct MediaVideoDecoder {
     packets_since_key: u32,
     key_interval_packets: u32,
     adaptive: Option<Adaptive>,
-    pending: Option<VideoFrame>,
-    anchor: Option<(Instant, Duration)>,
-    speed: f32,
-    paced: bool,
 }
 
-const PACING_LEAD: Duration = Duration::from_millis(300);
 const MAX_PENDING_HDR10_PLUS: usize = 64;
-const PACING_SLICE: Duration = Duration::from_millis(10);
 const HARDWARE_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const H264_MAX_DPB_FRAMES: u32 = 16;
 const HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT: u32 = 3 * H264_MAX_DPB_FRAMES;
-
-fn pacing_wait(
-    anchor: Option<(Instant, Duration)>,
-    pts: Duration,
-    speed: f32,
-    now: Instant,
-) -> Option<Duration> {
-    let (wall, base) = anchor?;
-    let media_ahead = pts.saturating_sub(base);
-    let due = wall + media_ahead.div_f32(speed.max(0.01));
-    let release_at = due.checked_sub(PACING_LEAD).unwrap_or(wall);
-    release_at
-        .checked_duration_since(now)
-        .filter(|d| !d.is_zero())
-}
 
 impl MediaVideoDecoder {
     pub fn open(url: &str, providers: Arc<MediaProviders>) -> Result<Self, VideoError> {
@@ -459,10 +438,6 @@ impl MediaVideoDecoder {
             packets_since_key: 0,
             key_interval_packets: 0,
             adaptive,
-            pending: None,
-            anchor: None,
-            speed: 1.0,
-            paced: false,
         })
     }
 
@@ -689,32 +664,9 @@ impl MediaVideoDecoder {
 }
 
 impl MediaVideoDecoder {
-    pub fn paced(mut self) -> Self {
-        self.paced = true;
-        self
-    }
-
     pub fn without_software_fallback(mut self) -> Self {
         self.software_fallback = false;
         self
-    }
-
-    fn release(&mut self, frame: VideoFrame) -> Option<VideoFrame> {
-        if !self.paced {
-            return Some(frame);
-        }
-        let now = Instant::now();
-        if self.anchor.is_none() {
-            self.anchor = Some((now, frame.pts));
-        }
-        match pacing_wait(self.anchor, frame.pts, self.speed, now) {
-            Some(wait) => {
-                std::thread::sleep(wait.min(PACING_SLICE));
-                self.pending = Some(frame);
-                None
-            }
-            None => Some(frame),
-        }
     }
 
     fn seek_raw(&mut self, position: Duration) -> Result<(), VideoError> {
@@ -759,8 +711,6 @@ impl MediaVideoDecoder {
             .map_err(video_error)?;
         self.decoder = decoder;
         self.discard_until = resume.or(self.discard_until);
-        self.pending = None;
-        self.anchor = None;
         self.eof = false;
         self.eof_sent = false;
         self.hardware_disabled = true;
@@ -925,28 +875,18 @@ impl VideoDecoderBackend for MediaVideoDecoder {
     }
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
-        if let Some(frame) = self.pending.take() {
-            return Ok(self.release(frame));
-        }
-        match self.decode_raw()? {
-            Some(frame) => Ok(self.release(frame)),
-            None => Ok(None),
-        }
+        self.decode_raw()
     }
 
     fn pause(&mut self) -> Result<(), VideoError> {
-        self.anchor = None;
         Ok(())
     }
 
     fn resume(&mut self) -> Result<(), VideoError> {
-        self.anchor = None;
         Ok(())
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
-        self.pending = None;
-        self.anchor = None;
         self.seek_raw(position)
     }
 
@@ -955,7 +895,7 @@ impl VideoDecoderBackend for MediaVideoDecoder {
     }
 
     fn is_eof(&self) -> bool {
-        self.eof && self.pending.is_none()
+        self.eof
     }
 
     fn hw_accel_type(&self) -> HwAccelType {
@@ -1058,8 +998,6 @@ impl VideoDecoderBackend for MediaVideoDecoder {
 
     fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
         validate_speed(speed).map_err(VideoError::Generic)?;
-        self.speed = speed;
-        self.anchor = self.last_pts.map(|p| (Instant::now(), p));
         self.media.update(|m| m.speed = speed);
         Ok(())
     }
@@ -2325,28 +2263,6 @@ mod tests {
             twice, once,
             "a second pass eats the text, so the pipeline must strip once"
         );
-    }
-
-    #[test]
-    fn pacing_waits_until_the_frame_is_nearly_due() {
-        let t0 = Instant::now();
-        let anchor = Some((t0, Duration::from_secs(10)));
-        assert!(pacing_wait(None, Duration::from_secs(11), 1.0, t0).is_none());
-        let wait = pacing_wait(anchor, Duration::from_millis(11_000), 1.0, t0).unwrap();
-        assert!(wait > Duration::from_millis(650) && wait <= Duration::from_millis(700));
-        assert!(pacing_wait(anchor, Duration::from_millis(10_200), 1.0, t0).is_none());
-        let later = t0 + Duration::from_millis(800);
-        assert!(pacing_wait(anchor, Duration::from_millis(11_000), 1.0, later).is_none());
-    }
-
-    #[test]
-    fn pacing_scales_with_speed() {
-        let t0 = Instant::now();
-        let anchor = Some((t0, Duration::ZERO));
-        let normal = pacing_wait(anchor, Duration::from_secs(4), 1.0, t0).unwrap();
-        let double = pacing_wait(anchor, Duration::from_secs(4), 2.0, t0).unwrap();
-        assert!(double < normal);
-        assert!(double > Duration::from_millis(1600) && double <= Duration::from_millis(1700));
     }
 
     #[test]

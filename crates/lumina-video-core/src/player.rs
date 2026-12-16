@@ -415,7 +415,7 @@ impl CorePlayer {
                         ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
                         Arc::clone(&init_cancel),
                     )
-                    .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
+                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>),
                     None => Err(VideoError::DecoderInit(
                         "no media backend is built, enable the ffmpeg feature".to_string(),
                     )),
@@ -431,9 +431,8 @@ impl CorePlayer {
                         tracing::info!("Using FFmpeg on Windows: {reason}");
                         #[cfg(feature = "ffmpeg")]
                         {
-                            crate::video_decoder::FfmpegDecoder::new(&url).map(|d| {
-                                Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
-                            })
+                            crate::video_decoder::FfmpegDecoder::new(&url)
+                                .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
                         }
                         #[cfg(not(feature = "ffmpeg"))]
                         {

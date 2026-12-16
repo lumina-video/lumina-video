@@ -89,13 +89,6 @@ mod real_impl {
         pub fn is_hw_accel_active(&self) -> bool {
             !self.inner.decode_path().is_software()
         }
-
-        pub fn into_paced(self) -> Self {
-            Self {
-                inner: self.inner.paced(),
-                hw_config: self.hw_config,
-            }
-        }
     }
 
     impl VideoDecoderBackend for FfmpegDecoder {
@@ -224,10 +217,6 @@ mod placeholder_impl {
 
         pub fn is_hw_accel_active(&self) -> bool {
             false
-        }
-
-        pub fn into_paced(self) -> Self {
-            self
         }
 
         fn generate_test_frame(&self) -> CpuFrame {
