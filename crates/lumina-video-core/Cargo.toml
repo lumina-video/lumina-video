@@ -13,7 +13,7 @@ bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "c5a68d5e9020c8129876209dbb353ccb5dd5ee01", optional = true }
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "0e0f0fa865dc330e8328c66270cced65a1f7d8ea", optional = true }
 
 # Android native decoder + zero-copy
 [target.'cfg(target_os = "android")'.dependencies]

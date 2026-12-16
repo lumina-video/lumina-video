@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "hwmedia"
 version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=c5a68d5e9020c8129876209dbb353ccb5dd5ee01#c5a68d5e9020c8129876209dbb353ccb5dd5ee01"
+source = "git+https://github.com/v0l/hwmedia?rev=0e0f0fa865dc330e8328c66270cced65a1f7d8ea#0e0f0fa865dc330e8328c66270cced65a1f7d8ea"
 dependencies = [
  "cudarc",
  "js-sys",
